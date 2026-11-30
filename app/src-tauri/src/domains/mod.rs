@@ -14,6 +14,7 @@ pub mod icons;
 pub mod preview;
 pub mod remote;
 pub mod remote_push;
+pub mod remote_ws;
 pub mod sandbox;
 pub mod search;
 pub mod secrets;

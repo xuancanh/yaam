@@ -17,7 +17,6 @@
 //! explicit warning surfaced in Settings. For exposure beyond the LAN, front it
 //! with an encrypted tunnel (Cloudflare Tunnel / Tailscale serve) instead.
 use axum::body::Bytes;
-use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -28,7 +27,6 @@ use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use futures_util::SinkExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -56,6 +54,9 @@ pub struct RemoteCommand {
     /// response: a repeat of a recent one is acknowledged, not queued twice
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cid: String,
+    /// server-populated authenticated device id (never trusted from client JSON)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device_id: String,
 }
 
 /// A device that completed the pairing handshake. Persisted by the desktop
@@ -81,7 +82,7 @@ const PENDING_PAIR_TTL_MS: u64 = 10 * 60 * 1000;
 const MAX_COMMANDS: usize = 128;
 const MAX_COMMAND_TEXT_BYTES: usize = 128 * 1024;
 const MAX_COMMAND_ID_BYTES: usize = 256;
-const MAX_RESPONSES: usize = 16;
+pub(super) const MAX_RESPONSES: usize = 16;
 const MAX_RESPONSE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// Phone photos are downscaled to JPEG client-side; this is a backstop.
 const MAX_UPLOAD_BYTES: usize = 12 * 1024 * 1024;
@@ -107,7 +108,7 @@ fn valid_command(cmd: &RemoteCommand) -> bool {
 pub struct RemoteShared {
     token: Mutex<String>,
     /// Latest full snapshot JSON wrapped in Arc for zero-copy fanout to WS/SSE.
-    snapshot: Mutex<Arc<String>>,
+    pub(super) snapshot: Mutex<Arc<String>>,
     /// Session ids present in the latest published snapshot — updated once in
     /// `remote_publish` so `/api/term` and `/api/ws` never JSON-parse under lock.
     published_sessions: Mutex<HashSet<String>>,
@@ -115,7 +116,7 @@ pub struct RemoteShared {
     /// used to compute minimal section deltas for `/api/ws` clients.
     snap_sections: Mutex<HashMap<String, String>>,
     /// `(snap_ver, patch_json)` for the latest incremental section diff.
-    last_patch: Mutex<(u64, Arc<String>)>,
+    pub(super) last_patch: Mutex<(u64, Arc<String>)>,
     commands: Mutex<Vec<RemoteCommand>>,
     devices: Mutex<HashMap<String, PairedDevice>>,
     pending: Mutex<Vec<PairRequest>>,
@@ -124,31 +125,31 @@ pub struct RemoteShared {
     /// device owns it and the base URL token alone can never recover it
     unclaimed: Mutex<HashMap<String, String>>,
     /// bumped on every publish — SSE subscribers wake and resend the snapshot
-    snap_tx: tokio::sync::watch::Sender<u64>,
+    pub(super) snap_tx: tokio::sync::watch::Sender<u64>,
     /// rpc answers keyed by request id (fs/git browsing) — small and capped,
     /// storing (inserted_at_ms, json) so eviction drops only the oldest entries
-    responses: Mutex<HashMap<String, (u64, String)>>,
+    pub(super) responses: Mutex<HashMap<String, (u64, String)>>,
     /// bumped on every rpc answer — long-polling pickups wake on it
-    resp_tx: tokio::sync::watch::Sender<u64>,
+    pub(super) resp_tx: tokio::sync::watch::Sender<u64>,
     /// signalled when a command is queued, so the desktop's long-poll drain
     /// applies it at once instead of on its next timer tick
     cmd_notify: tokio::sync::Notify,
     /// ms timestamp of the last authenticated device request — lets the
     /// desktop skip building snapshots while no phone is actually connected
-    last_seen: std::sync::atomic::AtomicU64,
+    pub(super) last_seen: std::sync::atomic::AtomicU64,
     /// ms timestamp of the last "app is on screen" heartbeat from a phone;
     /// pushes are suppressed while someone is looking at the companion
     /// device id -> ms of its last "on screen" heartbeat. Per device: with one
     /// global value, a second phone hiding re-enabled alerts while the first
     /// was still open in front of the user.
-    visible_at: Mutex<HashMap<String, u64>>,
+    pub(super) visible_at: Mutex<HashMap<String, u64>>,
     /// push subscriptions + VAPID key, loaded from disk on first use
     push: Mutex<Option<super::remote_push::PushFile>>,
     /// bumped whenever credentials change (stop, token rotation, device list).
     /// Auth is checked when a stream opens; every open SSE stream also
     /// re-checks on this signal and ends once its device is no longer valid,
     /// so a revoked phone or a stopped server cuts live streams too.
-    auth_tx: tokio::sync::watch::Sender<u64>,
+    pub(super) auth_tx: tokio::sync::watch::Sender<u64>,
     /// client ids of recently queued commands (dedupe of resends)
     recent_cids: Mutex<std::collections::VecDeque<String>>,
 }
@@ -191,7 +192,7 @@ impl Default for RemoteManager {
     }
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -276,26 +277,26 @@ const APP: &str = include_str!("remote-app.html");
 include!(concat!(env!("OUT_DIR"), "/remote_assets.rs"));
 
 #[derive(Deserialize, Default)]
-struct AuthQuery {
+pub(super) struct AuthQuery {
     #[serde(default)]
-    t: String,
+    pub(super) t: String,
     #[serde(default)]
-    d: String,
+    pub(super) d: String,
     #[serde(default)]
-    device: String,
+    pub(super) device: String,
     /// session id for the terminal byte stream
     #[serde(default)]
-    id: String,
+    pub(super) id: String,
     /// rpc pickup: hold the request open up to this many ms for the answer
     /// instead of making the phone poll
     #[serde(default)]
-    wait: u64,
+    pub(super) wait: u64,
     /// presence heartbeat: 1 = companion on screen, 0 = hidden
     #[serde(default)]
-    v: u8,
+    pub(super) v: u8,
     /// WebSocket compression flag: 1 = client supports binary [0x02][gzip] frames
     #[serde(default)]
-    z: u8,
+    pub(super) z: u8,
 }
 
 fn token_eq(a: &str, b: &str) -> bool {
@@ -322,7 +323,7 @@ fn check_base(shared: &RemoteShared, q: &AuthQuery) -> bool {
 /// must not lock out devices that are already paired: they keep working until
 /// revoked. An empty server token means the remote is stopped, which ends
 /// every device's access.
-fn device_valid(shared: &RemoteShared, q: &AuthQuery) -> bool {
+pub(super) fn device_valid(shared: &RemoteShared, q: &AuthQuery) -> bool {
     !shared.token.lock().unwrap().is_empty()
         && !q.d.is_empty()
         && shared.devices.lock().unwrap().values().any(|dev| token_eq(&dev.token, &q.d))
@@ -354,7 +355,7 @@ fn check_device(shared: &RemoteShared, q: &AuthQuery) -> bool {
     ok
 }
 
-type Shared = State<Arc<RemoteShared>>;
+pub(super) type Shared = State<Arc<RemoteShared>>;
 
 fn accepts_gzip(headers: &HeaderMap) -> bool {
     headers
@@ -363,7 +364,7 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.split(',').any(|p| p.trim().starts_with("gzip")))
 }
 
-fn gzip_bytes(data: &[u8], level: Compression) -> Option<Vec<u8>> {
+pub(super) fn gzip_bytes(data: &[u8], level: Compression) -> Option<Vec<u8>> {
     let mut enc = GzEncoder::new(Vec::with_capacity(data.len() / 4), level);
     enc.write_all(data).ok()?;
     enc.finish().ok()
@@ -526,11 +527,49 @@ async fn rpc_result(State(s): Shared, headers: HeaderMap, Query(q): Query<AuthQu
     }
 }
 
+/// Fixed-byte terminal keys safe to write directly to the PTY in Rust without
+/// bouncing through the desktop React WebView. Arrow keys are intentionally
+/// excluded because they depend on desktop xterm's DECCKM cursor mode.
+fn direct_key_bytes(key: &str) -> Option<&'static [u8]> {
+    Some(match key {
+        "enter" => b"\r",
+        "esc" => b"\x1b",
+        "tab" => b"\t",
+        "shift+tab" => b"\x1b[Z",
+        "backspace" => b"\x7f",
+        "ctrl+c" => b"\x03",
+        "ctrl+d" => b"\x04",
+        "ctrl+z" => b"\x1a",
+        "ctrl+l" => b"\x0c",
+        "ctrl+r" => b"\x12",
+        "ctrl+a" => b"\x01",
+        "ctrl+e" => b"\x05",
+        "pgup" => b"\x1b[5~",
+        "pgdn" => b"\x1b[6~",
+        "home" => b"\x1b[H",
+        "end" => b"\x1b[F",
+        "1" => b"1",
+        "2" => b"2",
+        "3" => b"3",
+        _ => return None,
+    })
+}
+
 /// Shared command validation, device-scoped cid dedupe, and enqueue logic used
 /// by both `POST /api/command` and `/api/ws`. Returns `Ok(duplicate)`.
-fn enqueue_command(s: &RemoteShared, dev: &str, cmd: RemoteCommand) -> Result<bool, (StatusCode, &'static str)> {
+pub(super) fn enqueue_command(s: &RemoteShared, dev: &str, mut cmd: RemoteCommand) -> Result<bool, (StatusCode, &'static str)> {
     if !valid_command(&cmd) {
         return Err((StatusCode::BAD_REQUEST, "invalid or oversized command"));
+    }
+    // Always overwrite device_id server-side from the authenticated token.
+    cmd.device_id = dev.to_string();
+    // Fast path: fixed-byte terminal keys bypass the desktop WebView entirely.
+    if cmd.kind == "session_key" && !cmd.id.is_empty() && session_is_published(s, &cmd.id) {
+        if let Some(bytes) = direct_key_bytes(&cmd.text) {
+            if crate::domains::session::try_write_direct(&cmd.id, bytes) {
+                return Ok(false);
+            }
+        }
     }
     // Hold `commands` while checking+recording `recent_cids` so concurrent
     // retries with the same cid cannot both slip past the dedupe check.
@@ -628,7 +667,7 @@ async fn stream_term(
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
-fn session_is_published(s: &RemoteShared, id: &str) -> bool {
+pub(super) fn session_is_published(s: &RemoteShared, id: &str) -> bool {
     if s.published_sessions.lock().unwrap().contains(id) {
         return true;
     }
@@ -636,278 +675,6 @@ fn session_is_published(s: &RemoteShared, id: &str) -> bool {
     // `remote_publish`.
     let snap = s.snapshot.lock().unwrap().clone();
     snapshot_lists_session(&snap, id)
-}
-
-/// Binary WebSocket frame tags:
-/// - `0x01`: raw PTY bytes `[0x01][u8 id_len][id utf8][pty bytes...]`
-/// - `0x02`: gzip-compressed JSON text frame `[0x02][gzip bytes...]`
-const WS_BIN_PTY: u8 = 0x01;
-const WS_BIN_GZIP_JSON: u8 = 0x02;
-
-fn encode_ws_pty_frame(id: &str, bytes: &[u8]) -> WsMessage {
-    let id_b = id.as_bytes();
-    let id_len = id_b.len().min(255);
-    let mut out = Vec::with_capacity(2 + id_len + bytes.len());
-    out.push(WS_BIN_PTY);
-    out.push(id_len as u8);
-    out.extend_from_slice(&id_b[..id_len]);
-    out.extend_from_slice(bytes);
-    WsMessage::Binary(Bytes::from(out))
-}
-
-fn encode_ws_json_frame(json: String, use_gzip: bool) -> WsMessage {
-    if use_gzip && json.len() > 2048 {
-        if let Some(gz) = gzip_bytes(json.as_bytes(), Compression::fast()) {
-            if gz.len() + 1 < json.len() {
-                let mut out = Vec::with_capacity(1 + gz.len());
-                out.push(WS_BIN_GZIP_JSON);
-                out.extend_from_slice(&gz);
-                return WsMessage::Binary(Bytes::from(out));
-            }
-        }
-    }
-    WsMessage::Text(json.into())
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum WsClientMsg {
-    Cmd {
-        #[serde(default, rename = "reqId")]
-        req_id: String,
-        cmd: RemoteCommand,
-    },
-    TermSub {
-        id: String,
-    },
-    TermUnsub,
-    Presence {
-        v: u8,
-    },
-    Ping,
-}
-
-/// Unified multiplexed WebSocket (`/api/ws`): carries snapshot deltas, binary
-/// PTY frames (no base64), commands, RPC answers, and presence over a single
-/// persistent connection — bypassing HTTP/1.1's 6-connection limit and per-tap
-/// HTTP overhead.
-async fn ws_handler(
-    State(s): Shared,
-    Query(q): Query<AuthQuery>,
-    ws: WebSocketUpgrade,
-) -> Result<Response, StatusCode> {
-    let Some(dev_id) = device_id(&s, &q) else {
-        return Err(StatusCode::FORBIDDEN);
-    };
-    let use_gzip = q.z == 1;
-    let auth_t = q.t;
-    let auth_d = q.d;
-    Ok(ws.on_upgrade(move |socket| handle_ws(s, dev_id, auth_t, auth_d, use_gzip, socket)))
-}
-
-async fn handle_ws(
-    s: Arc<RemoteShared>,
-    dev_id: String,
-    auth_t: String,
-    auth_d: String,
-    use_gzip: bool,
-    socket: WebSocket,
-) {
-    let (mut ws_tx, mut ws_rx) = futures_util::StreamExt::split(socket);
-    let mut snap_rx = s.snap_tx.subscribe();
-    let mut resp_rx = s.resp_tx.subscribe();
-    let mut auth_rx = s.auth_tx.subscribe();
-
-    // Send initial full snapshot immediately on connect.
-    let mut last_snap_ver = *snap_rx.borrow_and_update();
-    let initial = s.snapshot.lock().unwrap().clone();
-    if !initial.is_empty() {
-        let msg = format!("{{\"type\":\"snap\",\"data\":{initial}}}");
-        if ws_tx.send(encode_ws_json_frame(msg, use_gzip)).await.is_err() {
-            return;
-        }
-    }
-
-    let mut term_sub: Option<(String, BroadcastStream<Vec<u8>>)> = None;
-    let mut pending_rpcs: HashSet<String> = HashSet::new();
-    let mut ping_iv = tokio::time::interval(std::time::Duration::from_secs(12));
-    ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ping_iv.reset();
-
-    loop {
-        // Poll active terminal stream only when subscribed.
-        let next_term = async {
-            match term_sub.as_mut() {
-                Some((_, rx)) => Some(rx.next().await),
-                None => std::future::pending().await,
-            }
-        };
-
-        tokio::select! {
-            res = auth_rx.changed() => {
-                let q = AuthQuery { t: auth_t.clone(), d: auth_d.clone(), ..AuthQuery::default() };
-                if res.is_err() || !device_valid(&s, &q) {
-                    let _ = ws_tx.send(WsMessage::Close(None)).await;
-                    break;
-                }
-            }
-            res = snap_rx.changed() => {
-                if res.is_err() { break; }
-                let ver = *snap_rx.borrow_and_update();
-                let frame = {
-                    let patch_guard = s.last_patch.lock().unwrap();
-                    if last_snap_ver > 0 && ver == last_snap_ver.wrapping_add(1) && patch_guard.0 == ver && !patch_guard.1.is_empty() {
-                        format!("{{\"type\":\"snap_patch\",\"patch\":{}}}", patch_guard.1)
-                    } else {
-                        drop(patch_guard);
-                        let snap = s.snapshot.lock().unwrap().clone();
-                        if snap.is_empty() {
-                            String::new()
-                        } else {
-                            format!("{{\"type\":\"snap\",\"data\":{snap}}}")
-                        }
-                    }
-                };
-                last_snap_ver = ver;
-                if !frame.is_empty() && ws_tx.send(encode_ws_json_frame(frame, use_gzip)).await.is_err() {
-                    break;
-                }
-            }
-            res = resp_rx.changed() => {
-                if res.is_err() { break; }
-                let _ = resp_rx.borrow_and_update();
-                if !pending_rpcs.is_empty() {
-                    let mut ready: Vec<(String, String)> = Vec::new();
-                    {
-                        let mut map = s.responses.lock().unwrap();
-                        pending_rpcs.retain(|id| {
-                            if let Some((_, json)) = map.remove(id) {
-                                ready.push((id.clone(), json));
-                                false
-                            } else {
-                                true
-                            }
-                        });
-                    }
-                    for (id, json) in ready {
-                        let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".into());
-                        let msg = format!("{{\"type\":\"rpc_res\",\"id\":{id_json},\"json\":{json}}}");
-                        if ws_tx.send(encode_ws_json_frame(msg, use_gzip)).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
-            Some(item) = next_term => {
-                let term_id = term_sub.as_ref().map(|(id, _)| id.clone()).unwrap_or_default();
-                match item {
-                    Some(Ok(bytes)) => {
-                        if ws_tx.send(encode_ws_pty_frame(&term_id, &bytes)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Err(_)) => {
-                        // Broadcast lagged: transparently re-subscribe onto a
-                        // fresh ring backlog instead of dropping the WebSocket.
-                        if let Some((backlog, rx)) = crate::domains::session::tap_subscribe(&term_id) {
-                            let reset = serde_json::json!({ "type": "term_reset", "id": term_id }).to_string();
-                            if ws_tx.send(WsMessage::Text(reset.into())).await.is_err() {
-                                break;
-                            }
-                            if !backlog.is_empty() && ws_tx.send(encode_ws_pty_frame(&term_id, &backlog)).await.is_err() {
-                                break;
-                            }
-                            term_sub = Some((term_id, BroadcastStream::new(rx)));
-                        } else {
-                            let closed = serde_json::json!({ "type": "term_closed", "id": term_id }).to_string();
-                            let _ = ws_tx.send(WsMessage::Text(closed.into())).await;
-                            term_sub = None;
-                        }
-                    }
-                    None => {
-                        let closed = serde_json::json!({ "type": "term_closed", "id": term_id }).to_string();
-                        let _ = ws_tx.send(WsMessage::Text(closed.into())).await;
-                        term_sub = None;
-                    }
-                }
-            }
-            _ = ping_iv.tick() => {
-                s.last_seen.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-                if ws_tx.send(WsMessage::Text("{\"type\":\"pong\"}".into())).await.is_err() {
-                    break;
-                }
-            }
-            incoming = futures_util::StreamExt::next(&mut ws_rx) => {
-                match incoming {
-                    Some(Ok(WsMessage::Text(txt))) => {
-                        s.last_seen.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-                        let Ok(msg) = serde_json::from_str::<WsClientMsg>(&txt) else { continue };
-                        match msg {
-                            WsClientMsg::Cmd { req_id, cmd } => {
-                                let is_rpc = cmd.kind.starts_with("rpc_");
-                                let rpc_id = cmd.id.clone();
-                                let ack = match enqueue_command(&s, &dev_id, cmd) {
-                                    Ok(dup) => {
-                                        if is_rpc && !rpc_id.is_empty() {
-                                            if pending_rpcs.len() >= MAX_RESPONSES {
-                                                pending_rpcs.clear();
-                                            }
-                                            pending_rpcs.insert(rpc_id);
-                                        }
-                                        serde_json::json!({ "type": "cmd_ack", "reqId": req_id, "ok": true, "duplicate": dup })
-                                    }
-                                    Err((code, err)) => {
-                                        serde_json::json!({ "type": "cmd_ack", "reqId": req_id, "ok": false, "status": code.as_u16(), "error": err })
-                                    }
-                                };
-                                if !req_id.is_empty() && ws_tx.send(WsMessage::Text(ack.to_string().into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                            WsClientMsg::TermSub { id } => {
-                                if !id.is_empty() && session_is_published(&s, &id) {
-                                    if let Some((backlog, rx)) = crate::domains::session::tap_subscribe(&id) {
-                                        let reset = serde_json::json!({ "type": "term_reset", "id": id }).to_string();
-                                        if ws_tx.send(WsMessage::Text(reset.into())).await.is_err() {
-                                            break;
-                                        }
-                                        if !backlog.is_empty() && ws_tx.send(encode_ws_pty_frame(&id, &backlog)).await.is_err() {
-                                            break;
-                                        }
-                                        term_sub = Some((id, BroadcastStream::new(rx)));
-                                        continue;
-                                    }
-                                }
-                                term_sub = None;
-                                let closed = serde_json::json!({ "type": "term_closed", "id": id }).to_string();
-                                if ws_tx.send(WsMessage::Text(closed.into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                            WsClientMsg::TermUnsub => {
-                                term_sub = None;
-                            }
-                            WsClientMsg::Presence { v } => {
-                                let mut seen = s.visible_at.lock().unwrap();
-                                if v == 1 { seen.insert(dev_id.clone(), now_ms()); }
-                                else { seen.remove(&dev_id); }
-                            }
-                            WsClientMsg::Ping => {
-                                if ws_tx.send(WsMessage::Text("{\"type\":\"pong\"}".into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Some(Ok(WsMessage::Ping(p))) => {
-                        if ws_tx.send(WsMessage::Pong(p)).await.is_err() { break; }
-                    }
-                    Some(Ok(WsMessage::Pong(_))) | Some(Ok(WsMessage::Binary(_))) => {}
-                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
-                }
-            }
-        }
-    }
 }
 
 fn snapshot_lists_session(snapshot: &str, id: &str) -> bool {
@@ -1019,7 +786,7 @@ fn with_push<R>(s: &RemoteShared, f: impl FnOnce(&mut super::remote_push::PushFi
 }
 
 /// The paired device behind this request's device token.
-fn device_id(s: &RemoteShared, q: &AuthQuery) -> Option<String> {
+pub(super) fn device_id(s: &RemoteShared, q: &AuthQuery) -> Option<String> {
     if !check_device(s, q) {
         return None;
     }
@@ -1218,7 +985,7 @@ fn router(shared: Arc<RemoteShared>) -> Router {
         .route("/api/pair/request", post(pair_request).route_layer(base_gate()))
         .route("/api/pair/status", get(pair_status))
         .route("/api/state", get(state))
-        .route("/api/ws", get(ws_handler))
+        .route("/api/ws", get(super::remote_ws::ws_handler))
         .route("/api/stream", get(stream_state))
         .route("/api/term", get(stream_term))
         .route("/api/command", post(command).route_layer(gate()))
@@ -1422,7 +1189,9 @@ fn diff_snapshot_sections(
     (sessions, next_sections, patch_json)
 }
 
-#[tauri::command]
+// Off the main thread: parsing & diffing large workspace snapshots runs on
+// Tokio's blocking pool so 5 Hz streaming publishes never stutter desktop UI.
+#[tauri::command(async)]
 pub fn remote_publish(state: tauri::State<'_, RemoteManager>, json: String) {
     {
         let snap = state.shared.snapshot.lock().unwrap();
@@ -1759,6 +1528,7 @@ mod tests {
                 text: "Yes".into(),
                 ok: true,
                 cid: String::new(),
+                device_id: String::new(),
             }));
         }
     }
@@ -1833,7 +1603,7 @@ mod tests {
         let (code, _) = command(
             State(s.clone()),
             Query(q("base", "guess", "")),
-            Json(RemoteCommand { kind: "chat_send".into(), id: "c1".into(), agent_id: String::new(), text: "hi".into(), ok: false, cid: String::new() }),
+            Json(RemoteCommand { kind: "chat_send".into(), id: "c1".into(), agent_id: String::new(), text: "hi".into(), ok: false, cid: String::new(), device_id: String::new() }),
         )
         .await;
         assert_eq!(code, StatusCode::FORBIDDEN);
@@ -1849,7 +1619,7 @@ mod tests {
         );
         let auth = || Query(q("base", "devtok", ""));
         let make = |kind: &str, text: String| RemoteCommand {
-            kind: kind.into(), id: "master".into(), agent_id: String::new(), text, ok: false, cid: String::new(),
+            kind: kind.into(), id: "master".into(), agent_id: String::new(), text, ok: false, cid: String::new(), device_id: String::new(),
         };
 
         let (code, _) = command(State(s.clone()), auth(), Json(make("unknown", String::new()))).await;
@@ -2018,6 +1788,8 @@ mod tests {
 
     #[test]
     fn ws_binary_frames_encode_pty_and_gzip_json() {
+        use super::super::remote_ws::{encode_ws_json_frame, encode_ws_pty_frame, WS_BIN_GZIP_JSON, WS_BIN_PTY};
+        use axum::extract::ws::Message as WsMessage;
         let WsMessage::Binary(pty) = encode_ws_pty_frame("sess-1", b"hello\r\n") else {
             panic!("expected binary frame");
         };
@@ -2224,7 +1996,7 @@ mod tests {
             "dev1".into(),
             PairedDevice { id: "dev1".into(), name: "phone".into(), token: "devtok".into(), at: 1 },
         );
-        let cmd = || RemoteCommand { kind: "master_send".into(), id: "master".into(), agent_id: String::new(), text: "hi".into(), ok: false, cid: "c-1".into() };
+        let cmd = || RemoteCommand { kind: "master_send".into(), id: "master".into(), agent_id: String::new(), text: "hi".into(), ok: false, cid: "c-1".into(), device_id: String::new() };
         let (a, _) = command(State(s.clone()), Query(q("base", "devtok", "")), Json(cmd())).await;
         let (b, _) = command(State(s.clone()), Query(q("base", "devtok", "")), Json(cmd())).await;
         assert_eq!((a, b), (StatusCode::OK, StatusCode::OK));

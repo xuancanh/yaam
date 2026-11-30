@@ -19,13 +19,71 @@ use tauri::{AppHandle, Emitter, Manager, State};
 // live chunks — no desktop-webview round trip, so every screen stays in sync
 // even while the desktop UI is busy.
 
-const TAP_RING_CAP: usize = 200_000;
+// Bounded so a phone opening a terminal replays quickly: this is base64'd
+// over the tunnel and parsed by the phone's xterm before the screen shows.
+const TAP_RING_CAP: usize = 128 * 1024;
 const TAP_CHANNEL_CAP: usize = 512;
 
 struct SessionTap {
     generation: u64,
     ring: std::collections::VecDeque<u8>,
+    /// terminal modes in effect where the ring starts (fed what it trims)
+    start_modes: ModeTracker,
     tx: tokio::sync::broadcast::Sender<Vec<u8>>,
+}
+
+/// DEC private modes a replay has to restore. The ring is bounded, so the
+/// `CSI ? 1049 h` (alternate screen) and mouse-tracking switches a long-running
+/// TUI sent at startup are usually trimmed away; replayed without them, the
+/// phone painted TUI frames into its normal buffer (scrollback full of stale
+/// frames) and never saw mouse mode.
+#[derive(Default)]
+struct ModeTracker {
+    /// 0 ground, 1 after ESC, 2 after CSI, 3 in `CSI ?` params
+    state: u8,
+    params: Vec<u8>,
+    modes: std::collections::BTreeMap<u16, bool>,
+}
+
+/// Modes where the last one set wins (xterm keeps one of each group).
+const MODE_GROUPS: &[&[u16]] = &[&[47, 1047, 1049], &[9, 1000, 1002, 1003], &[1005, 1006, 1015]];
+const TRACKED_MODES: &[u16] = &[1, 7, 25, 47, 1047, 1049, 9, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 2004];
+
+impl ModeTracker {
+    fn feed(&mut self, bytes: impl IntoIterator<Item = u8>) {
+        for b in bytes {
+            self.state = match (self.state, b) {
+                (_, 0x1b) => 1,
+                (1, b'[') => 2,
+                (1, b'c') => { self.modes.clear(); 0 } // RIS: full reset
+                (2, b'?') => { self.params.clear(); 3 }
+                (3, b'0'..=b'9' | b';') if self.params.len() < 32 => { self.params.push(b); 3 }
+                (3, b'h' | b'l') => { self.apply(b == b'h'); 0 }
+                _ => 0,
+            };
+        }
+    }
+
+    fn apply(&mut self, on: bool) {
+        let params = std::mem::take(&mut self.params);
+        for p in params.split(|&c| c == b';') {
+            let Some(mode) = std::str::from_utf8(p).ok().and_then(|t| t.parse::<u16>().ok()) else { continue };
+            if !TRACKED_MODES.contains(&mode) { continue; }
+            if let Some(group) = MODE_GROUPS.iter().find(|g| g.contains(&mode)) {
+                for m in group.iter() { self.modes.remove(m); }
+            }
+            self.modes.insert(mode, on);
+        }
+    }
+
+    /// Escape sequences that recreate the tracked modes on a fresh terminal.
+    fn prefix(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (mode, on) in &self.modes {
+            out.extend_from_slice(format!("\x1b[?{mode}{}", if *on { 'h' } else { 'l' }).as_bytes());
+        }
+        out
+    }
 }
 
 fn taps() -> &'static Mutex<HashMap<String, SessionTap>> {
@@ -37,6 +95,7 @@ fn tap_start(id: &str, generation: u64) {
     taps().lock().unwrap().insert(id.to_string(), SessionTap {
         generation,
         ring: std::collections::VecDeque::new(),
+        start_modes: ModeTracker::default(),
         tx: tokio::sync::broadcast::channel(TAP_CHANNEL_CAP).0,
     });
 }
@@ -47,7 +106,8 @@ pub(crate) fn tap_push(id: &str, generation: u64, bytes: &[u8]) {
     tap.ring.extend(bytes.iter().copied());
     let excess = tap.ring.len().saturating_sub(TAP_RING_CAP);
     if excess > 0 {
-        tap.ring.drain(..excess);
+        let SessionTap { ring, start_modes, .. } = tap;
+        start_modes.feed(ring.drain(..excess));
     }
     // no phone is streaming this session: skip the copy (the ring above is
     // what a later subscriber replays)
@@ -56,11 +116,40 @@ pub(crate) fn tap_push(id: &str, generation: u64, bytes: &[u8]) {
     }
 }
 
+/// What a connecting device replays: the modes in effect where the ring
+/// starts, then the ring from its first line or escape boundary (a trimmed
+/// ring can start mid escape sequence, which would print as garbage).
+fn tap_backlog(tap: &SessionTap) -> Vec<u8> {
+    let trimmed = tap.ring.len() >= TAP_RING_CAP;
+    let skip = if trimmed {
+        tap.ring.iter().take(4096).position(|&b| b == b'\n' || b == 0x1b)
+            .map(|i| if tap.ring[i] == b'\n' { i + 1 } else { i })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut out = tap.start_modes.prefix();
+    out.extend(tap.ring.iter().skip(skip).copied());
+    out
+}
+
+fn direct_inputs() -> &'static Mutex<HashMap<String, mpsc::SyncSender<Vec<u8>>>> {
+    static INPUTS: OnceLock<Mutex<HashMap<String, mpsc::SyncSender<Vec<u8>>>>> = OnceLock::new();
+    INPUTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Non-blocking direct write into a live PTY's input channel, bypassing the
+/// desktop React webview for fixed-byte remote terminal keys (Ctrl-C, Esc, etc.).
+pub(crate) fn try_write_direct(id: &str, bytes: &[u8]) -> bool {
+    let tx = direct_inputs().lock().unwrap().get(id).cloned();
+    tx.is_some_and(|tx| tx.try_send(bytes.to_vec()).is_ok())
+}
+
 /// Ring backlog + live receiver for one session's raw terminal output.
 pub fn tap_subscribe(id: &str) -> Option<(Vec<u8>, tokio::sync::broadcast::Receiver<Vec<u8>>)> {
     let map = taps().lock().unwrap();
     let tap = map.get(id)?;
-    Some((tap.ring.iter().copied().collect(), tap.tx.subscribe()))
+    Some((tap_backlog(tap), tap.tx.subscribe()))
 }
 
 pub(crate) fn tap_remove(id: &str) {
@@ -407,6 +496,7 @@ impl SessionManager {
             .next_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tap_start(&id, generation);
+        direct_inputs().lock().unwrap().insert(id.clone(), input.clone());
         {
             let mut sessions = self.sessions.lock().unwrap();
             // Reusing a live id: explicitly shut the old process down first.
@@ -544,6 +634,7 @@ impl SessionManager {
     /// Remove a managed session and shut its child down gracefully (SIGTERM,
     /// then SIGKILL after a grace period) so CLIs can flush session files.
     pub fn kill(&self, id: &str) {
+        direct_inputs().lock().unwrap().remove(id);
         if let Some(handle) = self.sessions.lock().unwrap().remove(id) {
             shutdown_process(handle.pid, handle.exited, handle.killer);
         }
@@ -827,7 +918,7 @@ pub async fn detect_cli_session(
 mod tests {
     use super::{
         coalesce_output, derive_session_id, resolve_login_executable, select_session_id,
-        session_launch_spec, tap_remove, tap_start, tap_subscribe, valid_session_id,
+        session_launch_spec, tap_push, tap_remove, tap_start, tap_subscribe, valid_session_id, ModeTracker, TAP_RING_CAP,
         SessionHandle, SessionManager, INPUT_QUEUE_CAP,
     };
     use std::path::{Path, PathBuf};
@@ -960,6 +1051,38 @@ mod tests {
     /// Resolve a guaranteed system shell through an explicit path.
     fn resolves_absolute_terminal_shell() {
         assert_eq!(resolve_login_executable("/bin/sh").unwrap(), "/bin/sh");
+    }
+
+    #[test]
+    fn mode_tracker_keeps_the_last_mode_of_each_group() {
+        let mut t = ModeTracker::default();
+        t.feed(b"\x1b[?1049h\x1b[?1000;1006hjunk\x1b[?2004h\x1b[?1003h\x1b[?25l".iter().copied());
+        assert_eq!(String::from_utf8(t.prefix()).unwrap(), "\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?1049h\x1b[?2004h");
+        // a mouse mode turned off wins over the earlier one turned on
+        t.feed(b"\x1b[?1000l".iter().copied());
+        assert!(!String::from_utf8(t.prefix()).unwrap().contains("1003h"));
+        // split across feeds, then a full reset
+        t.feed(b"\x1b[?10".iter().copied());
+        t.feed(b"49l".iter().copied());
+        assert!(String::from_utf8(t.prefix()).unwrap().contains("\x1b[?1049l"));
+        t.feed(b"\x1bc".iter().copied());
+        assert!(t.prefix().is_empty());
+    }
+
+    #[test]
+    fn trimmed_backlog_restores_modes_and_starts_on_a_boundary() {
+        let id = format!("tap-trim-{}", std::process::id());
+        tap_start(&id, 7);
+        tap_push(&id, 7, b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        let frame = b"\x1b[Hframe line\r\n".repeat(TAP_RING_CAP / 10);
+        tap_push(&id, 7, &frame);
+        let (backlog, _rx) = tap_subscribe(&id).unwrap();
+        let text = String::from_utf8_lossy(&backlog);
+        assert!(text.starts_with("\x1b[?1000h\x1b[?1006h\x1b[?1049h"), "{}", &text[..40]);
+        let body = &text["\x1b[?1000h\x1b[?1006h\x1b[?1049h".len()..];
+        assert!(body.starts_with('\x1b') || body.starts_with("frame"), "{}", &body[..20]);
+        assert!(backlog.len() <= TAP_RING_CAP + 64);
+        tap_remove(&id);
     }
 
     #[test]
