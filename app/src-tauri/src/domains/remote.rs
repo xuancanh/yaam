@@ -17,19 +17,23 @@
 //! explicit warning surfaced in Settings. For exposure beyond the LAN, front it
 //! with an encrypted tunnel (Cloudflare Tunnel / Tailscale serve) instead.
 use axum::body::Bytes;
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Query, State};
-use axum::http::{header, HeaderValue, Request, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::Html;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use futures_util::SinkExt;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex};
+use std::io::Write;
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::StreamExt;
 
@@ -102,7 +106,16 @@ fn valid_command(cmd: &RemoteCommand) -> bool {
 
 pub struct RemoteShared {
     token: Mutex<String>,
-    snapshot: Mutex<String>,
+    /// Latest full snapshot JSON wrapped in Arc for zero-copy fanout to WS/SSE.
+    snapshot: Mutex<Arc<String>>,
+    /// Session ids present in the latest published snapshot — updated once in
+    /// `remote_publish` so `/api/term` and `/api/ws` never JSON-parse under lock.
+    published_sessions: Mutex<HashSet<String>>,
+    /// Top-level JSON key -> raw serialized value from the previous publish,
+    /// used to compute minimal section deltas for `/api/ws` clients.
+    snap_sections: Mutex<HashMap<String, String>>,
+    /// `(snap_ver, patch_json)` for the latest incremental section diff.
+    last_patch: Mutex<(u64, Arc<String>)>,
     commands: Mutex<Vec<RemoteCommand>>,
     devices: Mutex<HashMap<String, PairedDevice>>,
     pending: Mutex<Vec<PairRequest>>,
@@ -146,7 +159,10 @@ impl Default for RemoteShared {
     fn default() -> Self {
         Self {
             token: Mutex::new(String::new()),
-            snapshot: Mutex::new(String::new()),
+            snapshot: Mutex::new(Arc::new(String::new())),
+            published_sessions: Mutex::new(HashSet::new()),
+            snap_sections: Mutex::new(HashMap::new()),
+            last_patch: Mutex::new((0, Arc::new(String::new()))),
             commands: Mutex::new(Vec::new()),
             devices: Mutex::new(HashMap::new()),
             pending: Mutex::new(Vec::new()),
@@ -275,6 +291,9 @@ struct AuthQuery {
     /// presence heartbeat: 1 = companion on screen, 0 = hidden
     #[serde(default)]
     v: u8,
+    /// WebSocket compression flag: 1 = client supports binary [0x02][gzip] frames
+    #[serde(default)]
+    z: u8,
 }
 
 fn token_eq(a: &str, b: &str) -> bool {
@@ -335,8 +354,59 @@ fn check_device(shared: &RemoteShared, q: &AuthQuery) -> bool {
 
 type Shared = State<Arc<RemoteShared>>;
 
-async fn app_page() -> Html<&'static str> {
-    Html(APP)
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|p| p.trim().starts_with("gzip")))
+}
+
+fn gzip_bytes(data: &[u8], level: Compression) -> Option<Vec<u8>> {
+    let mut enc = GzEncoder::new(Vec::with_capacity(data.len() / 4), level);
+    enc.write_all(data).ok()?;
+    enc.finish().ok()
+}
+
+fn json_http_response(status: StatusCode, body: String, gzip: bool) -> Response {
+    if gzip && body.len() > 1024 {
+        if let Some(gz) = gzip_bytes(body.as_bytes(), Compression::fast()) {
+            return Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                .header(header::CONTENT_ENCODING, "gzip")
+                .header(header::VARY, "Accept-Encoding")
+                .body(axum::body::Body::from(gz))
+                .unwrap();
+        }
+    }
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .body(axum::body::Body::from(body))
+        .unwrap()
+}
+
+async fn app_page(headers: HeaderMap) -> Response {
+    if accepts_gzip(&headers) {
+        static APP_GZIP: OnceLock<Vec<u8>> = OnceLock::new();
+        let gz = APP_GZIP.get_or_init(|| {
+            gzip_bytes(APP.as_bytes(), Compression::default()).unwrap_or_default()
+        });
+        if !gz.is_empty() {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .header(header::CONTENT_ENCODING, "gzip")
+                .header(header::VARY, "Accept-Encoding")
+                .body(axum::body::Body::from(gz.as_slice()))
+                .unwrap();
+        }
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(axum::body::Body::from(APP))
+        .unwrap()
 }
 
 /// The companion carries bearer credentials in its URL and exposes powerful
@@ -424,41 +494,41 @@ async fn pair_status(State(s): Shared, Query(q): Query<AuthQuery>) -> (StatusCod
     }
 }
 
-async fn state(State(s): Shared, Query(q): Query<AuthQuery>) -> (StatusCode, [(header::HeaderName, &'static str); 1], String) {
-    let ct = [(header::CONTENT_TYPE, "application/json; charset=utf-8")];
+async fn state(State(s): Shared, headers: HeaderMap, Query(q): Query<AuthQuery>) -> Response {
+    let gz = accepts_gzip(&headers);
     if !check_device(&s, &q) {
-        return (StatusCode::FORBIDDEN, ct, "{\"error\":\"not paired\"}".into());
+        return json_http_response(StatusCode::FORBIDDEN, "{\"error\":\"not paired\"}".into(), false);
     }
     let snap = s.snapshot.lock().unwrap().clone();
-    (StatusCode::OK, ct, if snap.is_empty() { "{}".into() } else { snap })
+    let body = if snap.is_empty() { "{}".into() } else { (*snap).clone() };
+    json_http_response(StatusCode::OK, body, gz)
 }
 
 /// One-shot rpc result pickup: the phone polls with its request id until the
 /// desktop answered via remote_respond; the answer is consumed on read.
-async fn rpc_result(State(s): Shared, Query(q): Query<AuthQuery>) -> (StatusCode, [(header::HeaderName, &'static str); 1], String) {
-    let ct = [(header::CONTENT_TYPE, "application/json; charset=utf-8")];
+async fn rpc_result(State(s): Shared, headers: HeaderMap, Query(q): Query<AuthQuery>) -> Response {
+    let gz = accepts_gzip(&headers);
     if !check_device(&s, &q) {
-        return (StatusCode::FORBIDDEN, ct, "{\"error\":\"not paired\"}".into());
+        return json_http_response(StatusCode::FORBIDDEN, "{\"error\":\"not paired\"}".into(), false);
     }
     // subscribe BEFORE the first look so an answer landing in between still wakes us
     let mut rx = s.resp_tx.subscribe();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(q.wait.min(10_000));
     loop {
         if let Some((_, json)) = s.responses.lock().unwrap().remove(&q.id) {
-            return (StatusCode::OK, ct, format!("{{\"ready\":true,\"json\":{json}}}"));
+            return json_http_response(StatusCode::OK, format!("{{\"ready\":true,\"json\":{json}}}"), gz);
         }
         if tokio::time::timeout_at(deadline, rx.changed()).await.map_or(true, |r| r.is_err()) {
-            return (StatusCode::OK, ct, "{\"ready\":false}".into());
+            return json_http_response(StatusCode::OK, "{\"ready\":false}".into(), false);
         }
     }
 }
 
-async fn command(State(s): Shared, Query(q): Query<AuthQuery>, Json(cmd): Json<RemoteCommand>) -> (StatusCode, Json<serde_json::Value>) {
-    let Some(dev) = device_id(&s, &q) else {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "not paired" })));
-    };
+/// Shared command validation, device-scoped cid dedupe, and enqueue logic used
+/// by both `POST /api/command` and `/api/ws`. Returns `Ok(duplicate)`.
+fn enqueue_command(s: &RemoteShared, dev: &str, cmd: RemoteCommand) -> Result<bool, (StatusCode, &'static str)> {
     if !valid_command(&cmd) {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "invalid or oversized command" })));
+        return Err((StatusCode::BAD_REQUEST, "invalid or oversized command"));
     }
     // Hold `commands` while checking+recording `recent_cids` so concurrent
     // retries with the same cid cannot both slip past the dedupe check.
@@ -467,22 +537,33 @@ async fn command(State(s): Shared, Query(q): Query<AuthQuery>, Json(cmd): Json<R
         let scoped_cid = format!("{dev}:{}", cmd.cid);
         let mut recent = s.recent_cids.lock().unwrap();
         if recent.contains(&scoped_cid) {
-            return (StatusCode::OK, Json(serde_json::json!({ "ok": true, "duplicate": true })));
+            return Ok(true);
         }
         if commands.len() >= MAX_COMMANDS {
-            return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": "command queue is full" })));
+            return Err((StatusCode::TOO_MANY_REQUESTS, "command queue is full"));
         }
         recent.push_back(scoped_cid);
         while recent.len() > RECENT_CIDS {
             recent.pop_front();
         }
     } else if commands.len() >= MAX_COMMANDS {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": "command queue is full" })));
+        return Err((StatusCode::TOO_MANY_REQUESTS, "command queue is full"));
     }
     commands.push(cmd);
     drop(commands);
     s.cmd_notify.notify_one();
-    (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
+    Ok(false)
+}
+
+async fn command(State(s): Shared, Query(q): Query<AuthQuery>, Json(cmd): Json<RemoteCommand>) -> (StatusCode, Json<serde_json::Value>) {
+    let Some(dev) = device_id(&s, &q) else {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "not paired" })));
+    };
+    match enqueue_command(&s, &dev, cmd) {
+        Ok(true) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "duplicate": true }))),
+        Ok(false) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))),
+        Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))),
+    }
 }
 
 /// SSE: push the snapshot to every paired device the moment it is published —
@@ -498,7 +579,7 @@ async fn stream_state(
     let snaps = WatchStream::new(s.snap_tx.subscribe())
         .map(move |_| {
             let snap = shared.snapshot.lock().unwrap().clone();
-            Ok(Event::default().data(if snap.is_empty() { "{}".to_string() } else { snap }))
+            Ok(Event::default().data(if snap.is_empty() { "{}".to_string() } else { (*snap).clone() }))
         });
     // Named `ping` events let the phone refresh its liveness timer without
     // polling full /api/state every 15s on an idle fleet (SSE comments do not
@@ -525,10 +606,9 @@ async fn stream_term(
     if !check_device(&s, &q) || q.id.is_empty() {
         return Err(StatusCode::FORBIDDEN);
     }
-    // only a session the phone is shown (the active workspace's, as published
-    // in the snapshot), the same scope its commands are held to: any session
-    // id used to stream, including other workspaces' and archived ones
-    if !snapshot_lists_session(&s.snapshot.lock().unwrap(), &q.id) {
+    // O(1) check against the published session id set (updated in remote_publish)
+    // instead of JSON-parsing the full snapshot under a mutex.
+    if !session_is_published(&s, &q.id) {
         return Err(StatusCode::NOT_FOUND);
     }
     let Some((backlog, rx)) = crate::domains::session::tap_subscribe(&q.id) else {
@@ -544,6 +624,288 @@ async fn stream_term(
         .map(|bytes| Ok(Event::default().data(B64.encode(bytes))));
     let stream = futures_util::StreamExt::take_until(first.chain(live), revoked(s.clone(), q.t.clone(), q.d.clone()));
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+fn session_is_published(s: &RemoteShared, id: &str) -> bool {
+    if s.published_sessions.lock().unwrap().contains(id) {
+        return true;
+    }
+    // Fallback for unit tests that mutate `s.snapshot` directly without calling
+    // `remote_publish`.
+    let snap = s.snapshot.lock().unwrap().clone();
+    snapshot_lists_session(&snap, id)
+}
+
+/// Binary WebSocket frame tags:
+/// - `0x01`: raw PTY bytes `[0x01][u8 id_len][id utf8][pty bytes...]`
+/// - `0x02`: gzip-compressed JSON text frame `[0x02][gzip bytes...]`
+const WS_BIN_PTY: u8 = 0x01;
+const WS_BIN_GZIP_JSON: u8 = 0x02;
+
+fn encode_ws_pty_frame(id: &str, bytes: &[u8]) -> WsMessage {
+    let id_b = id.as_bytes();
+    let id_len = id_b.len().min(255);
+    let mut out = Vec::with_capacity(2 + id_len + bytes.len());
+    out.push(WS_BIN_PTY);
+    out.push(id_len as u8);
+    out.extend_from_slice(&id_b[..id_len]);
+    out.extend_from_slice(bytes);
+    WsMessage::Binary(Bytes::from(out))
+}
+
+fn encode_ws_json_frame(json: String, use_gzip: bool) -> WsMessage {
+    if use_gzip && json.len() > 2048 {
+        if let Some(gz) = gzip_bytes(json.as_bytes(), Compression::fast()) {
+            if gz.len() + 1 < json.len() {
+                let mut out = Vec::with_capacity(1 + gz.len());
+                out.push(WS_BIN_GZIP_JSON);
+                out.extend_from_slice(&gz);
+                return WsMessage::Binary(Bytes::from(out));
+            }
+        }
+    }
+    WsMessage::Text(json.into())
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WsClientMsg {
+    Cmd {
+        #[serde(default, rename = "reqId")]
+        req_id: String,
+        cmd: RemoteCommand,
+    },
+    TermSub {
+        id: String,
+    },
+    TermUnsub,
+    Presence {
+        v: u8,
+    },
+    Ping,
+}
+
+/// Unified multiplexed WebSocket (`/api/ws`): carries snapshot deltas, binary
+/// PTY frames (no base64), commands, RPC answers, and presence over a single
+/// persistent connection — bypassing HTTP/1.1's 6-connection limit and per-tap
+/// HTTP overhead.
+async fn ws_handler(
+    State(s): Shared,
+    Query(q): Query<AuthQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, StatusCode> {
+    let Some(dev_id) = device_id(&s, &q) else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let use_gzip = q.z == 1;
+    let auth_t = q.t;
+    let auth_d = q.d;
+    Ok(ws.on_upgrade(move |socket| handle_ws(s, dev_id, auth_t, auth_d, use_gzip, socket)))
+}
+
+async fn handle_ws(
+    s: Arc<RemoteShared>,
+    dev_id: String,
+    auth_t: String,
+    auth_d: String,
+    use_gzip: bool,
+    socket: WebSocket,
+) {
+    let (mut ws_tx, mut ws_rx) = futures_util::StreamExt::split(socket);
+    let mut snap_rx = s.snap_tx.subscribe();
+    let mut resp_rx = s.resp_tx.subscribe();
+    let mut auth_rx = s.auth_tx.subscribe();
+
+    // Send initial full snapshot immediately on connect.
+    let mut last_snap_ver = *snap_rx.borrow_and_update();
+    let initial = s.snapshot.lock().unwrap().clone();
+    if !initial.is_empty() {
+        let msg = format!("{{\"type\":\"snap\",\"data\":{initial}}}");
+        if ws_tx.send(encode_ws_json_frame(msg, use_gzip)).await.is_err() {
+            return;
+        }
+    }
+
+    let mut term_sub: Option<(String, BroadcastStream<Vec<u8>>)> = None;
+    let mut pending_rpcs: HashSet<String> = HashSet::new();
+    let mut ping_iv = tokio::time::interval(std::time::Duration::from_secs(12));
+    ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_iv.reset();
+
+    loop {
+        // Poll active terminal stream only when subscribed.
+        let next_term = async {
+            match term_sub.as_mut() {
+                Some((_, rx)) => Some(rx.next().await),
+                None => std::future::pending().await,
+            }
+        };
+
+        tokio::select! {
+            res = auth_rx.changed() => {
+                let q = AuthQuery { t: auth_t.clone(), d: auth_d.clone(), ..AuthQuery::default() };
+                if res.is_err() || !device_valid(&s, &q) {
+                    let _ = ws_tx.send(WsMessage::Close(None)).await;
+                    break;
+                }
+            }
+            res = snap_rx.changed() => {
+                if res.is_err() { break; }
+                let ver = *snap_rx.borrow_and_update();
+                let frame = {
+                    let patch_guard = s.last_patch.lock().unwrap();
+                    if last_snap_ver > 0 && ver == last_snap_ver.wrapping_add(1) && patch_guard.0 == ver && !patch_guard.1.is_empty() {
+                        format!("{{\"type\":\"snap_patch\",\"patch\":{}}}", patch_guard.1)
+                    } else {
+                        drop(patch_guard);
+                        let snap = s.snapshot.lock().unwrap().clone();
+                        if snap.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{{\"type\":\"snap\",\"data\":{snap}}}")
+                        }
+                    }
+                };
+                last_snap_ver = ver;
+                if !frame.is_empty() && ws_tx.send(encode_ws_json_frame(frame, use_gzip)).await.is_err() {
+                    break;
+                }
+            }
+            res = resp_rx.changed() => {
+                if res.is_err() { break; }
+                let _ = resp_rx.borrow_and_update();
+                if !pending_rpcs.is_empty() {
+                    let mut ready: Vec<(String, String)> = Vec::new();
+                    {
+                        let mut map = s.responses.lock().unwrap();
+                        pending_rpcs.retain(|id| {
+                            if let Some((_, json)) = map.remove(id) {
+                                ready.push((id.clone(), json));
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    for (id, json) in ready {
+                        let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".into());
+                        let msg = format!("{{\"type\":\"rpc_res\",\"id\":{id_json},\"json\":{json}}}");
+                        if ws_tx.send(encode_ws_json_frame(msg, use_gzip)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            Some(item) = next_term => {
+                let term_id = term_sub.as_ref().map(|(id, _)| id.clone()).unwrap_or_default();
+                match item {
+                    Some(Ok(bytes)) => {
+                        if ws_tx.send(encode_ws_pty_frame(&term_id, &bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Err(_)) => {
+                        // Broadcast lagged: transparently re-subscribe onto a
+                        // fresh ring backlog instead of dropping the WebSocket.
+                        if let Some((backlog, rx)) = crate::domains::session::tap_subscribe(&term_id) {
+                            let reset = serde_json::json!({ "type": "term_reset", "id": term_id }).to_string();
+                            if ws_tx.send(WsMessage::Text(reset.into())).await.is_err() {
+                                break;
+                            }
+                            if !backlog.is_empty() && ws_tx.send(encode_ws_pty_frame(&term_id, &backlog)).await.is_err() {
+                                break;
+                            }
+                            term_sub = Some((term_id, BroadcastStream::new(rx)));
+                        } else {
+                            let closed = serde_json::json!({ "type": "term_closed", "id": term_id }).to_string();
+                            let _ = ws_tx.send(WsMessage::Text(closed.into())).await;
+                            term_sub = None;
+                        }
+                    }
+                    None => {
+                        let closed = serde_json::json!({ "type": "term_closed", "id": term_id }).to_string();
+                        let _ = ws_tx.send(WsMessage::Text(closed.into())).await;
+                        term_sub = None;
+                    }
+                }
+            }
+            _ = ping_iv.tick() => {
+                s.last_seen.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+                if ws_tx.send(WsMessage::Text("{\"type\":\"pong\"}".into())).await.is_err() {
+                    break;
+                }
+            }
+            incoming = futures_util::StreamExt::next(&mut ws_rx) => {
+                match incoming {
+                    Some(Ok(WsMessage::Text(txt))) => {
+                        s.last_seen.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+                        let Ok(msg) = serde_json::from_str::<WsClientMsg>(&txt) else { continue };
+                        match msg {
+                            WsClientMsg::Cmd { req_id, cmd } => {
+                                let is_rpc = cmd.kind.starts_with("rpc_");
+                                let rpc_id = cmd.id.clone();
+                                let ack = match enqueue_command(&s, &dev_id, cmd) {
+                                    Ok(dup) => {
+                                        if is_rpc && !rpc_id.is_empty() {
+                                            if pending_rpcs.len() >= MAX_RESPONSES {
+                                                pending_rpcs.clear();
+                                            }
+                                            pending_rpcs.insert(rpc_id);
+                                        }
+                                        serde_json::json!({ "type": "cmd_ack", "reqId": req_id, "ok": true, "duplicate": dup })
+                                    }
+                                    Err((code, err)) => {
+                                        serde_json::json!({ "type": "cmd_ack", "reqId": req_id, "ok": false, "status": code.as_u16(), "error": err })
+                                    }
+                                };
+                                if !req_id.is_empty() && ws_tx.send(WsMessage::Text(ack.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            WsClientMsg::TermSub { id } => {
+                                if !id.is_empty() && session_is_published(&s, &id) {
+                                    if let Some((backlog, rx)) = crate::domains::session::tap_subscribe(&id) {
+                                        let reset = serde_json::json!({ "type": "term_reset", "id": id }).to_string();
+                                        if ws_tx.send(WsMessage::Text(reset.into())).await.is_err() {
+                                            break;
+                                        }
+                                        if !backlog.is_empty() && ws_tx.send(encode_ws_pty_frame(&id, &backlog)).await.is_err() {
+                                            break;
+                                        }
+                                        term_sub = Some((id, BroadcastStream::new(rx)));
+                                        continue;
+                                    }
+                                }
+                                term_sub = None;
+                                let closed = serde_json::json!({ "type": "term_closed", "id": id }).to_string();
+                                if ws_tx.send(WsMessage::Text(closed.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            WsClientMsg::TermUnsub => {
+                                term_sub = None;
+                            }
+                            WsClientMsg::Presence { v } => {
+                                let mut seen = s.visible_at.lock().unwrap();
+                                if v == 1 { seen.insert(dev_id.clone(), now_ms()); }
+                                else { seen.remove(&dev_id); }
+                            }
+                            WsClientMsg::Ping => {
+                                if ws_tx.send(WsMessage::Text("{\"type\":\"pong\"}".into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(p))) => {
+                        if ws_tx.send(WsMessage::Pong(p)).await.is_err() { break; }
+                    }
+                    Some(Ok(WsMessage::Pong(_))) | Some(Ok(WsMessage::Binary(_))) => {}
+                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
+                }
+            }
+        }
+    }
 }
 
 fn snapshot_lists_session(snapshot: &str, id: &str) -> bool {
@@ -821,6 +1183,7 @@ fn router(shared: Arc<RemoteShared>) -> Router {
         .route("/api/pair/request", post(pair_request).route_layer(base_gate()))
         .route("/api/pair/status", get(pair_status))
         .route("/api/state", get(state))
+        .route("/api/ws", get(ws_handler))
         .route("/api/stream", get(stream_state))
         .route("/api/term", get(stream_term))
         .route("/api/command", post(command).route_layer(gate()))
@@ -929,7 +1292,9 @@ pub fn remote_start(state: tauri::State<'_, RemoteManager>, port: Option<u16>, t
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let shared = state.shared.clone();
         std::thread::spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            // Two worker threads so push disk I/O or gzip compression never
+            // stalls live WebSocket / SSE terminal frames.
+            let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
                 Ok(rt) => rt,
                 Err(e) => {
                     log::error!("remote server runtime failed: {e}");
@@ -965,7 +1330,10 @@ pub fn remote_stop(state: tauri::State<'_, RemoteManager>) {
         let _ = tx.send(());
     }
     state.shared.token.lock().unwrap().clear();
-    state.shared.snapshot.lock().unwrap().clear();
+    *state.shared.snapshot.lock().unwrap() = Arc::new(String::new());
+    state.shared.published_sessions.lock().unwrap().clear();
+    state.shared.snap_sections.lock().unwrap().clear();
+    *state.shared.last_patch.lock().unwrap() = (0, Arc::new(String::new()));
     state.shared.commands.lock().unwrap().clear();
     state.shared.pending.lock().unwrap().clear();
     state.shared.recent_cids.lock().unwrap().clear();
@@ -979,18 +1347,64 @@ pub fn remote_stop(state: tauri::State<'_, RemoteManager>) {
     // paired devices stay in memory; the durable copy lives in frontend settings
 }
 
+/// Parse a published snapshot once to extract:
+/// 1) the set of published session ids (for O(1) `/api/term` & `/api/ws` checks),
+/// 2) top-level key -> serialized JSON map, and
+/// 3) a compact JSON object containing ONLY the top-level keys that changed
+///    relative to `prev` (so streaming chat/master deltas don't re-send
+///    unchanged tasks/sessions/approvals over `/api/ws`).
+fn diff_snapshot_sections(
+    json: &str,
+    prev: &HashMap<String, String>,
+) -> (HashSet<String>, HashMap<String, String>, String) {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(json) else {
+        return (HashSet::new(), HashMap::new(), String::new());
+    };
+    let sessions: HashSet<String> = map
+        .get("sessions")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.get("id").and_then(|id| id.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut next_sections = HashMap::with_capacity(map.len());
+    let mut patch_map = serde_json::Map::new();
+    for (k, v) in map {
+        let raw = serde_json::to_string(&v).unwrap_or_default();
+        let changed = prev.get(&k).map_or(true, |old| *old != raw);
+        if changed {
+            patch_map.insert(k.clone(), v);
+        }
+        next_sections.insert(k, raw);
+    }
+    let patch_json = if !prev.is_empty() && !patch_map.is_empty() && patch_map.len() < next_sections.len() {
+        serde_json::to_string(&serde_json::Value::Object(patch_map)).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    (sessions, next_sections, patch_json)
+}
+
 #[tauri::command]
 pub fn remote_publish(state: tauri::State<'_, RemoteManager>, json: String) {
     {
-        let mut snap = state.shared.snapshot.lock().unwrap();
+        let snap = state.shared.snapshot.lock().unwrap();
         // most store changes don't touch what the phone sees — an identical
         // snapshot must not wake every stream and re-render every phone
-        if *snap == json {
+        if **snap == json {
             return;
         }
-        *snap = json;
     }
-    state.shared.snap_tx.send_modify(|v| *v = v.wrapping_add(1));
+    let prev_sections = state.shared.snap_sections.lock().unwrap().clone();
+    let (sessions, next_sections, patch_json) = diff_snapshot_sections(&json, &prev_sections);
+    let next_ver = state.shared.snap_tx.borrow().wrapping_add(1);
+    *state.shared.snapshot.lock().unwrap() = Arc::new(json);
+    *state.shared.published_sessions.lock().unwrap() = sessions;
+    *state.shared.snap_sections.lock().unwrap() = next_sections;
+    *state.shared.last_patch.lock().unwrap() = (next_ver, Arc::new(patch_json));
+    state.shared.snap_tx.send_replace(next_ver);
 }
 
 /// Whether any phone is plausibly watching: a live SSE subscriber, or an
@@ -1232,7 +1646,7 @@ mod tests {
     }
 
     fn q(t: &str, d: &str, device: &str) -> AuthQuery {
-        AuthQuery { t: t.into(), d: d.into(), device: device.into(), id: String::new(), wait: 0, v: 0 }
+        AuthQuery { t: t.into(), d: d.into(), device: device.into(), id: String::new(), wait: 0, v: 0, z: 0 }
     }
 
     #[test]
@@ -1351,8 +1765,8 @@ mod tests {
         assert_eq!(body.0["status"], "paired");
         assert!(body.0.get("token").is_none(), "device token must be handed out exactly once");
         // and the device token now opens the API
-        let (code, _, _) = state(State(s.clone()), Query(q("base", &dev.token, ""))).await;
-        assert_eq!(code, StatusCode::OK);
+        let res = state(State(s.clone()), HeaderMap::new(), Query(q("base", &dev.token, ""))).await;
+        assert_eq!(res.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -1375,8 +1789,10 @@ mod tests {
     #[tokio::test]
     async fn unpaired_devices_cannot_read_state_or_queue_commands() {
         let s = shared_with("base");
-        *s.snapshot.lock().unwrap() = "{\"secret\":1}".into();
-        let (code, _, body) = state(State(s.clone()), Query(q("base", "guess", ""))).await;
+        *s.snapshot.lock().unwrap() = Arc::new("{\"secret\":1}".into());
+        let res = state(State(s.clone()), HeaderMap::new(), Query(q("base", "guess", ""))).await;
+        let code = res.status();
+        let body = String::from_utf8(axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap().to_vec()).unwrap();
         assert_eq!(code, StatusCode::FORBIDDEN);
         assert!(!body.contains("secret"));
         let (code, _) = command(
@@ -1494,23 +1910,28 @@ mod tests {
             "dev1".into(),
             PairedDevice { id: "dev1".into(), name: "phone".into(), token: "devtok".into(), at: 1 },
         );
+        let read_body = |res: Response| async move {
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        };
         s.responses.lock().unwrap().insert("req1".into(), (now_ms(), "{\"entries\":[]}".into()));
         // wrong device token → 403, answer NOT consumed
         let mut q403 = q("base", "guess", "");
         q403.id = "req1".into();
-        let (code, _, _) = rpc_result(State(s.clone()), Query(q403)).await;
+        let (code, _) = read_body(rpc_result(State(s.clone()), HeaderMap::new(), Query(q403)).await).await;
         assert_eq!(code, StatusCode::FORBIDDEN);
         assert!(s.responses.lock().unwrap().contains_key("req1"));
         // paired device reads it once
         let mut qok = q("base", "devtok", "");
         qok.id = "req1".into();
-        let (code, _, body) = rpc_result(State(s.clone()), Query(qok)).await;
+        let (code, body) = read_body(rpc_result(State(s.clone()), HeaderMap::new(), Query(qok)).await).await;
         assert_eq!(code, StatusCode::OK);
         assert!(body.contains("\"ready\":true"));
         assert!(body.contains("entries"));
         let mut qagain = q("base", "devtok", "");
         qagain.id = "req1".into();
-        let (_, _, body) = rpc_result(State(s.clone()), Query(qagain)).await;
+        let (_, body) = read_body(rpc_result(State(s.clone()), HeaderMap::new(), Query(qagain)).await).await;
         assert!(body.contains("\"ready\":false"), "consumed on first read");
     }
 
@@ -1531,7 +1952,8 @@ mod tests {
             s2.resp_tx.send_modify(|v| *v += 1);
         });
         let started = std::time::Instant::now();
-        let (_, _, body) = rpc_result(State(s.clone()), Query(qw)).await;
+        let res = rpc_result(State(s.clone()), HeaderMap::new(), Query(qw)).await;
+        let body = String::from_utf8(axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap().to_vec()).unwrap();
         answer.await.unwrap();
         assert!(body.contains("\"ready\":true"), "{body}");
         assert!(started.elapsed() < std::time::Duration::from_millis(1_500));
@@ -1539,8 +1961,53 @@ mod tests {
         let mut qt = q("base", "devtok", "");
         qt.id = "none".into();
         qt.wait = 30;
-        let (_, _, body) = rpc_result(State(s.clone()), Query(qt)).await;
+        let res = rpc_result(State(s.clone()), HeaderMap::new(), Query(qt)).await;
+        let body = String::from_utf8(axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap().to_vec()).unwrap();
         assert!(body.contains("\"ready\":false"));
+    }
+
+    #[test]
+    fn diff_snapshot_sections_emits_only_changed_keys() {
+        let snap1 = r#"{"workspaceId":"w1","sessions":[{"id":"s1"}],"chats":[{"id":"c1","msgs":["a"]}],"tasks":[1,2,3]}"#;
+        let (sess1, sec1, patch1) = diff_snapshot_sections(snap1, &HashMap::new());
+        assert!(sess1.contains("s1"));
+        assert!(patch1.is_empty(), "initial publish has no previous sections");
+
+        let snap2 = r#"{"workspaceId":"w1","sessions":[{"id":"s1"}],"chats":[{"id":"c1","msgs":["a","b"]}],"tasks":[1,2,3]}"#;
+        let (sess2, _, patch2) = diff_snapshot_sections(snap2, &sec1);
+        assert!(sess2.contains("s1"));
+        assert!(patch2.contains("\"chats\""), "changed section included: {patch2}");
+        assert!(!patch2.contains("\"tasks\""), "unchanged section omitted: {patch2}");
+        assert!(!patch2.contains("\"sessions\""), "unchanged section omitted: {patch2}");
+    }
+
+    #[test]
+    fn ws_binary_frames_encode_pty_and_gzip_json() {
+        let WsMessage::Binary(pty) = encode_ws_pty_frame("sess-1", b"hello\r\n") else {
+            panic!("expected binary frame");
+        };
+        assert_eq!(pty[0], WS_BIN_PTY);
+        assert_eq!(pty[1], 6);
+        assert_eq!(&pty[2..8], b"sess-1");
+        assert_eq!(&pty[8..], b"hello\r\n");
+
+        let big = format!("{{\"type\":\"snap\",\"data\":\"{}\"}}", "abc ".repeat(1000));
+        let WsMessage::Binary(gz) = encode_ws_json_frame(big.clone(), true) else {
+            panic!("expected compressed binary frame");
+        };
+        assert_eq!(gz[0], WS_BIN_GZIP_JSON);
+        assert!(gz.len() < big.len() / 5, "expected strong gzip compression");
+    }
+
+    #[tokio::test]
+    async fn app_page_serves_precompressed_gzip_when_accepted() {
+        let mut h = HeaderMap::new();
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
+        let res = app_page(h).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
+        let bytes = axum::body::to_bytes(res.into_body(), 2 * 1024 * 1024).await.unwrap();
+        assert!(bytes.len() < APP.len() / 2, "gzipped html should be <50% of raw");
     }
 
     #[test]

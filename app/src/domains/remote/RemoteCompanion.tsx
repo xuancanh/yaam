@@ -248,11 +248,11 @@ export function RemoteCompanion() {
       return !!prev && prev.tasks === st.tasks && prev.messages === st.messages && prev.approvals === st.pendingToolApprovals
         && prev.busy === st.masterBusy && prev.ws === st.activeWorkspace && sameAgentsIgnoringOutput(prev.agents, st.agents)
     }
-    const checkAlerts = () => {
+    const checkAlerts = (prebuilt?: ReturnType<typeof buildRemoteSnapshot>) => {
       if (!pushSubs) return
       const st = useAppStore.getState()
       if (alertKeys && alertInputsSame(st)) return
-      const snap = buildRemoteSnapshot(st)
+      const snap = prebuilt ?? buildRemoteSnapshot(st)
       const cur = pushCandidates(snap)
       const keys = new Set(cur.keys())
       // first look, or a workspace switch: everything reads as new, but none
@@ -268,17 +268,22 @@ export function RemoteCompanion() {
 
     const publish = () => {
       if (dead) return
-      checkAlerts()
       // skip snapshot building entirely while no phone is connected, or the
       // desktop pays that tax on every store change for nobody
       void remoteActive().then(active => {
         if (dead) return
         if (!active || !wasActive) lastPublished = '' // a reconnecting phone needs a send
         wasActive = active
-        if (!active) return
+        if (!active) {
+          checkAlerts()
+          return
+        }
+        // Build the snapshot once and share it with push alert checking.
+        const snap = buildRemoteSnapshot(useAppStore.getState(), snapTermFor, snapFlowFor)
+        checkAlerts(snap)
         // ts zeroed: a clock in the payload would make every publish unique
         // and defeat the server's skip-identical-snapshot check
-        const json = JSON.stringify({ ...buildRemoteSnapshot(useAppStore.getState(), snapTermFor, snapFlowFor), ts: 0 })
+        const json = JSON.stringify({ ...snap, ts: 0 })
         // the same bytes again: skip the IPC hop and the server's compare
         if (json === lastPublished) return
         lastPublished = json
