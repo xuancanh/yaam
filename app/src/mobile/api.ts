@@ -92,18 +92,47 @@ export function apiUrl(path: string, params: Record<string, string> = {}): strin
   return `${path}?${q.toString()}`
 }
 
-async function getJson<T>(path: string, params: Record<string, string> = {}): Promise<T> {
-  const res = await fetch(apiUrl(path, params))
+const FETCH_TIMEOUT_MS = 10_000
+
+async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = FETCH_TIMEOUT_MS): Promise<Response> {
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...init, signal: ac.signal })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** True when the desktop was never reached: network drop, timeout, or an
+ *  upstream/gateway error from a tunnel/proxy (Cloudflare 502/503/504/520–530)
+ *  while the desktop is asleep or restarting. */
+function isTransientGatewayError(e: unknown): boolean {
+  if (e instanceof TypeError) return true
+  if (e instanceof DOMException && (e.name === 'AbortError' || e.name === 'TimeoutError')) return true
+  if (e instanceof Error) {
+    if (e.name === 'AbortError' || e.name === 'TimeoutError') return true
+    const m = /HTTP (\d{3})/.exec(e.message)
+    if (m) {
+      const code = Number(m[1])
+      if (code === 502 || code === 503 || code === 504 || (code >= 520 && code <= 530)) return true
+    }
+  }
+  return false
+}
+
+async function getJson<T>(path: string, params: Record<string, string> = {}, timeoutMs = FETCH_TIMEOUT_MS): Promise<T> {
+  const res = await fetchWithTimeout(apiUrl(path, params), {}, timeoutMs)
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   return (await res.json()) as T
 }
 
-async function postJson<T>(path: string, body: unknown, params: Record<string, string> = {}): Promise<T> {
-  const res = await fetch(apiUrl(path, params), {
+async function postJson<T>(path: string, body: unknown, params: Record<string, string> = {}, timeoutMs = FETCH_TIMEOUT_MS): Promise<T> {
+  const res = await fetchWithTimeout(apiUrl(path, params), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
-  })
+  }, timeoutMs)
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   return (await res.json()) as T
 }
@@ -114,8 +143,9 @@ export async function ping(): Promise<boolean> {
 }
 
 /** 'unreachable' (no answer at all: the desktop is asleep, off the network,
- *  or the app is launching offline from its cached shell) is not the same as
- *  'bad' (the desktop answered and refused this link's token). */
+ *  behind a tunnel returning 502/503/504/530, or launching offline from its
+ *  cached shell) is not the same as 'bad' (the desktop answered and refused
+ *  this link's token). */
 export async function pingStatus(): Promise<'ok' | 'bad' | 'unreachable'> {
   try {
     // a paired phone also proves itself with its device token, so a rotated
@@ -124,7 +154,7 @@ export async function pingStatus(): Promise<'ok' | 'bad' | 'unreachable'> {
     await getJson<{ ok: boolean }>('/api/ping', d ? { d } : {})
     return 'ok'
   } catch (e) {
-    return e instanceof TypeError ? 'unreachable' : 'bad'
+    return isTransientGatewayError(e) ? 'unreachable' : 'bad'
   }
 }
 
@@ -138,7 +168,11 @@ export async function requestPairing(name: string): Promise<string> {
 
 /** Poll until the desktop approves; stores the minted token when it arrives. */
 export async function pairingStatus(): Promise<'pending' | 'paired' | 'unknown' | 'lost'> {
-  const res = await getJson<{ status: string; token?: string }>('/api/pair/status', { device: deviceId() })
+  const d = deviceToken()
+  const res = await getJson<{ status: string; token?: string }>(
+    '/api/pair/status',
+    d ? { device: deviceId(), d } : { device: deviceId() },
+  )
   if (res.status === 'paired') {
     if (res.token) storeDeviceToken(res.token)
     // The desktop hands a device token out exactly once. If that answer was
@@ -226,9 +260,9 @@ async function postCommand(cmd: CommandInput): Promise<void> {
   await postJson('/api/command', { agent_id: '', text: '', ok: false, ...cmd }, { d: deviceToken() })
 }
 
-/** fetch rejects (TypeError) only when the request never got an answer —
- *  an HTTP error status means the desktop saw it and said no */
-const unreachable = (e: unknown) => e instanceof TypeError
+/** fetch rejects (TypeError/timeout) or tunnel returns 502/503/504/520-530 when
+ *  the desktop never saw the request — keep the message queued for retry */
+const unreachable = (e: unknown) => isTransientGatewayError(e)
 /** the desktop's queue is momentarily full: try again later, don't drop */
 const busy = (e: unknown) => e instanceof Error && e.message.includes('429')
 
@@ -286,8 +320,8 @@ export async function rpc<T>(kind: string, payload: string, timeoutMs = 15_000):
   while (Date.now() < deadline) {
     if (!first) await new Promise(r => setTimeout(r, 150))
     first = false
-    const wait = String(Math.max(0, Math.min(8_000, deadline - Date.now())))
-    const res = await fetch(apiUrl('/api/rpc', { d: deviceToken(), id, wait }))
+    const waitMs = Math.max(0, Math.min(8_000, deadline - Date.now()))
+    const res = await fetchWithTimeout(apiUrl('/api/rpc', { d: deviceToken(), id, wait: String(waitMs) }), {}, waitMs + 5_000)
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const body = (await res.json()) as { ready: boolean; json?: T & { error?: string } }
     if (body.ready && body.json) {
@@ -345,6 +379,7 @@ export type PushSupport = 'ok' | 'insecure' | 'ios-browser' | 'unsupported'
 export function pushSupport(): PushSupport {
   if (typeof window === 'undefined') return 'unsupported'
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent)
+    || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
   const standalone = (navigator as Navigator & { standalone?: boolean }).standalone === true
     || window.matchMedia?.('(display-mode: standalone)').matches
   if (!window.isSecureContext) return 'insecure'

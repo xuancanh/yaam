@@ -2,7 +2,7 @@
 // bridge: the phone queues a request, the desktop answers with its normal
 // native adapters (path-scoped to session working folders), and the result
 // renders here. Markdown files render rich; diffs get the usual +/- coloring.
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Markdown } from '../components/Markdown'
 import { CodeLines, DiffLines, IMG_MIME, MEDIA_MIME, isMarkdown, isWorkbook, viewKind } from '../shared/file-preview'
 import { renderWorkbook } from '../shared/office-render'
@@ -77,37 +77,47 @@ export function FilesBrowser({ root, onAttach }: {
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
 
+  const seqRef = useRef(0)
+
   const load = useCallback((dir: string) => {
+    const seq = ++seqRef.current
     setBusy(true)
     setErr('')
     setFile(null)
     rpc<{ entries: FsEntry[] }>('rpc_fs_list', dir)
-      .then(r => { setEntries(r.entries.filter(e => e.name !== '.git')); setPath(dir) })
-      .catch(e => setErr(e instanceof Error ? e.message : String(e)))
-      .finally(() => setBusy(false))
+      .then(r => { if (seq === seqRef.current) { setEntries(r.entries.filter(e => e.name !== '.git')); setPath(dir) } })
+      .catch(e => { if (seq === seqRef.current) setErr(e instanceof Error ? e.message : String(e)) })
+      .finally(() => { if (seq === seqRef.current) setBusy(false) })
   }, [])
 
   useEffect(() => { load(root) }, [root, load])
 
   const openFile = (p: string) => {
+    const seq = ++seqRef.current
     setBusy(true)
     setErr('')
     const kind = viewKind(p)
     const name = p.slice(p.lastIndexOf('/') + 1)
     let req: Promise<void>
     if (kind === 'image' || kind === 'pdf' || kind === 'video' || kind === 'audio') {
-      req = rpc<{ b64: string }>('rpc_fs_b64', p).then(r => setFile({ path: p, b64: r.b64, kind }))
+      req = rpc<{ b64: string }>('rpc_fs_b64', p).then(r => { if (seq === seqRef.current) setFile({ path: p, b64: r.b64, kind }) })
     } else if (kind === 'office' && isWorkbook(name)) {
       // rich workbook: fetch raw bytes and render sheet tables (dependency-free
       // parser); if that fails, fall back to the extracted-text view
       req = rpc<{ b64: string }>('rpc_fs_b64', p).then(async r => {
-        try { setFile({ path: p, office: await renderWorkbook(b64ToBytes(r.b64)), kind }) }
-        catch { const t = await rpc<{ text: string }>('rpc_fs_read', p); setFile({ path: p, text: t.text, kind }) }
+        try {
+          const office = await renderWorkbook(b64ToBytes(r.b64))
+          if (seq === seqRef.current) setFile({ path: p, office, kind })
+        } catch {
+          const t = await rpc<{ text: string }>('rpc_fs_read', p)
+          if (seq === seqRef.current) setFile({ path: p, text: t.text, kind })
+        }
       })
     } else {
-      req = rpc<{ text: string }>('rpc_fs_read', p).then(r => setFile({ path: p, text: r.text, kind }))
+      req = rpc<{ text: string }>('rpc_fs_read', p).then(r => { if (seq === seqRef.current) setFile({ path: p, text: r.text, kind }) })
     }
-    req.catch(e => setErr(e instanceof Error ? e.message : String(e))).finally(() => setBusy(false))
+    req.catch(e => { if (seq === seqRef.current) setErr(e instanceof Error ? e.message : String(e)) })
+      .finally(() => { if (seq === seqRef.current) setBusy(false) })
   }
 
   if (file) {
@@ -135,6 +145,7 @@ export function FilesBrowser({ root, onAttach }: {
                 const bytes = Uint8Array.from(atob(file.b64!), c => c.charCodeAt(0))
                 const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }))
                 window.open(url, '_blank')
+                setTimeout(() => URL.revokeObjectURL(url), 60_000)
               }}
             >
               📄 Open PDF
@@ -192,23 +203,31 @@ const STATUS_COLOR: Record<string, string> = { '??': 'var(--green)', A: 'var(--g
 export function GitReview({ root }: { root: string }) {
   const [status, setStatus] = useState<{ root: string; branch: string; files: GitFile[] } | null>(null)
   const [diff, setDiff] = useState<{ path: string; text: string } | null>(null)
+  const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
+  const seqRef = useRef(0)
 
   const load = useCallback(() => {
+    const seq = ++seqRef.current
+    setBusy(true)
     setErr('')
     rpc<{ root: string; branch: string; files: GitFile[] }>('rpc_git_status', root)
-      .then(setStatus)
-      .catch(e => setErr(e instanceof Error ? e.message : String(e)))
+      .then(r => { if (seq === seqRef.current) setStatus(r) })
+      .catch(e => { if (seq === seqRef.current) setErr(e instanceof Error ? e.message : String(e)) })
+      .finally(() => { if (seq === seqRef.current) setBusy(false) })
   }, [root])
 
   useEffect(() => { load() }, [load])
 
   const openDiff = (f: GitFile, staged: boolean) => {
     if (!status) return
+    const seq = ++seqRef.current
+    setBusy(true)
     setErr('')
     rpc<{ diff: string }>('rpc_git_diff', JSON.stringify({ root: status.root, path: f.path, staged }))
-      .then(r => setDiff({ path: f.path, text: r.diff || '(no diff)' }))
-      .catch(e => setErr(e instanceof Error ? e.message : String(e)))
+      .then(r => { if (seq === seqRef.current) setDiff({ path: f.path, text: r.diff || '(no diff)' }) })
+      .catch(e => { if (seq === seqRef.current) setErr(e instanceof Error ? e.message : String(e)) })
+      .finally(() => { if (seq === seqRef.current) setBusy(false) })
   }
 
   if (diff) {
@@ -241,7 +260,11 @@ export function GitReview({ root }: { root: string }) {
 
   return (
     <div>
-      <div className="meta mono" style={{ marginBottom: 8 }}>{status.root} · ⎇ {status.branch || 'detached'}</div>
+      <div className="row" style={{ marginBottom: 8 }}>
+        <div className="meta mono" style={{ flex: 1, minWidth: 0 }}>{status.root} · ⎇ {status.branch || 'detached'}</div>
+        <button className="back" style={{ fontSize: 12 }} disabled={busy} onClick={load}>{busy ? '…' : '↻ Refresh'}</button>
+      </div>
+      {busy && <div className="meta" style={{ marginBottom: 6 }}>Loading…</div>}
       <div className="section" style={{ marginTop: 4 }}>STAGED · {staged.length}</div>
       {staged.length ? staged.map(f => row(f, true)) : <div className="empty" style={{ padding: '8px 0' }}>nothing staged</div>}
       <div className="section">CHANGES · {unstaged.length}</div>

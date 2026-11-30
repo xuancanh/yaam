@@ -55,6 +55,7 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
   const termRef = useRef<Terminal | null>(null)
   const lastRef = useRef<string>('')
   const [live, setLive] = useState(true)
+  const [reconnectSeq, setReconnectSeq] = useState(0)
   const liveRef = useRef(live)
   liveRef.current = live
   const resetScrollRef = useRef<() => void>(() => {})
@@ -89,25 +90,48 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
     // GPU rendering: the DOM renderer re-lays-out a span per row on every
     // scroll step, which is what made touch scrolling stutter. One terminal
     // is on screen at a time, so a single WebGL context is safe here.
-    try {
-      const gl = new WebglAddon()
-      gl.onContextLoss(() => gl.dispose()) // xterm falls back to the DOM renderer
-      term.loadAddon(gl)
-    } catch { /* no WebGL (old webview) — DOM renderer still works */ }
+    // On iOS Safari, backgrounding drops the WebGL context: re-attach on wake.
+    let glLost = false
+    const attachWebgl = () => {
+      try {
+        const gl = new WebglAddon()
+        gl.onContextLoss(() => { glLost = true; gl.dispose() })
+        term.loadAddon(gl)
+        glLost = false
+      } catch { /* no WebGL (old webview) — DOM renderer still works */ }
+    }
+    attachWebgl()
+    const onVisWebgl = () => {
+      if (document.visibilityState === 'visible' && glLost) attachWebgl()
+    }
+    document.addEventListener('visibilitychange', onVisWebgl)
     termRef.current = term
     // exclusive terminal focus: viewing this terminal steals it — the desktop
     // resizes the REAL PTY (and its own xterm) to our dimensions, so the byte
     // stream is laid out for this screen. Leaving hands it back (blur).
     let focusTimer: ReturnType<typeof setTimeout> | null = null
+    let claimed = false
     const claimFocus = () => {
       if (focusTimer) clearTimeout(focusTimer)
+      // the first claim goes out at once (the PTY resize and the app's
+      // redraw then overlap the backlog download); later ones are debounced
+      // because a keyboard or rotation animation refits many times
       focusTimer = setTimeout(() => {
+        // When the virtual keyboard pops up in Fit mode, the terminal container
+        // collapses to ~10–14 rows; forwarding that tiny height to the desktop
+        // PTY crushes running TUIs (Claude/Codex/vim) only to reflow back 2s
+        // later when the user taps Send. Keep the previous PTY size while typing.
+        const focusedEl = document.activeElement?.tagName
+        const keyboardOpen = (focusedEl === 'TEXTAREA' || focusedEl === 'INPUT')
+          && (hostRef.current?.clientHeight ?? 999) < 200
+        if (claimed && !mirrorRef.current && keyboardOpen) return
+        claimed = true
         // snap: the desktop serializes this screen into snapshots ONLY while
         // our live byte stream is down (it is the fallback, not the feed)
         const snap = !liveRef.current
         const claim = mirrorRef.current ? { snap, mirror: true } : { rows: term.rows, cols: term.cols, snap }
-        void sendCommand({ kind: 'session_focus', id: sessionId, text: JSON.stringify(claim) })
-      }, 250)
+        void sendCommand({ kind: 'session_focus', id: sessionId, text: JSON.stringify(claim) }).catch(() => {})
+      }, claimed ? 250 : 0)
     }
     // mirror mode: the screen is wider than the phone; a sideways drag pans it
     let panX = 0
@@ -140,6 +164,19 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
       const next = mirrorRef.current ? Math.max(minPan(), Math.min(0, panX)) : 0
       if (next !== panX) { panX = next; paint() }
     }
+    // FitAddon always reserves 14px for a desktop scrollbar when there is
+    // scrollback; the phone draws none, so that was ~2 empty columns at the
+    // right edge. Same rows, columns from the full width.
+    const fitPhone = () => {
+      const dims = fit.proposeDimensions()
+      const host = hostRef.current
+      if (!dims || !host) return
+      const cellW = (term as unknown as { _core?: { _renderService?: { dimensions?: { css?: { cell?: { width?: number } } } } } })
+        ._core?._renderService?.dimensions?.css?.cell?.width
+      const cols = cellW && host.clientWidth ? Math.max(20, Math.floor(host.clientWidth / cellW)) : dims.cols
+      const rows = Math.max(8, dims.rows)
+      if (cols !== term.cols || rows !== term.rows) term.resize(cols, rows)
+    }
     const refit = () => {
       try {
         if (mirrorRef.current) {
@@ -171,7 +208,7 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
           }
         } else {
           if (term.options.fontSize !== BASE_FONT) term.options.fontSize = BASE_FONT
-          fit.fit()
+          fitPhone()
         }
         term.scrollToBottom()
         measure()
@@ -207,6 +244,8 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
     const DECEL = 0.998 // velocity kept per ms
     const MAX_V = 7 // px per ms
     let tracking = false
+    let activePointer: number | null = null
+    let downAt = 0
     let axis: 'x' | 'y' | null = null
     let startX = 0
     let startY = 0
@@ -241,25 +280,31 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
       if (term.modes.mouseTrackingMode !== 'none') return 'mouse'
       return term.buffer.active.type === 'alternate' ? 'keys' : null
     }
-    // At most ONE scroll request in flight. Movement made meanwhile is merged
-    // into the next request when it returns, so updates pace themselves to
-    // the network: firing every 35ms regardless queued requests behind the
-    // browser's per-host connection limit over a slow link, and the app only
-    // caught up after the finger had lifted. There is no fake preview offset:
-    // the screen moves when the app redraws (a preview "acknowledged" by every
-    // spinner redraw jagged the whole screen up and down).
+    // At most TWO scroll requests in flight, the second at least 30ms after
+    // the first. Movement made meanwhile is merged into the next request, so
+    // updates pace themselves to the network: firing every 35ms regardless
+    // queued requests behind the browser's per-host connection limit and the
+    // app only caught up after the finger lifted, while strictly one at a time
+    // left the app a full round trip behind the finger. There is no fake
+    // preview offset: the screen moves when the app redraws (a preview
+    // "acknowledged" by every spinner redraw jagged the whole screen).
     let appAcc = 0 // app steps not yet sent
-    let appBusy = false
+    let appInFlight = 0
+    let appSentAt = 0
+    let appRetry: ReturnType<typeof setTimeout> | null = null
     const sendAppScroll = () => {
-      if (appBusy) return
+      if (appInFlight >= 2 || appRetry) return
       const n = Math.trunc(appAcc)
       if (!n) return
+      const wait = appInFlight ? 30 - (performance.now() - appSentAt) : 0
+      if (wait > 0) { appRetry = setTimeout(() => { appRetry = null; sendAppScroll() }, wait); return }
       appAcc -= n
-      appBusy = true
+      appInFlight++
+      appSentAt = performance.now()
       sendCommand({ kind: 'session_scroll', id: sessionId, text: String(n) })
         .catch(() => {})
         .finally(() => {
-          appBusy = false
+          appInFlight--
           if (Math.abs(appAcc) >= 1) sendAppScroll()
         })
     }
@@ -334,9 +379,14 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
     }
     const onDown = (e: PointerEvent) => {
       if (e.pointerType === 'mouse') return // desktop keeps native wheel/select
+      // Ignore secondary fingers so multi-touch never causes scroll jumps or
+      // accidental tapClick events inside mouse-reporting TUIs.
+      if (activePointer !== null) return
       if (raf) { cancelAnimationFrame(raf); raf = 0 } // grab a live fling
       measure() // once per gesture: cell size and pan bounds
+      activePointer = e.pointerId
       tracking = true
+      downAt = e.timeStamp
       gestureRef.current = true
       axis = null
       startX = lastX = e.clientX
@@ -348,7 +398,7 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
       try { host.setPointerCapture(e.pointerId) } catch { /* unsupported */ }
     }
     const onMove = (e: PointerEvent) => {
-      if (!tracking) return
+      if (!tracking || e.pointerId !== activePointer) return
       // high-rate touch screens deliver several positions per event: they all
       // feed the velocity estimate
       const points = e.getCoalescedEvents?.() ?? []
@@ -373,9 +423,25 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
       carry += dLines
       queue()
     }
+    // a tap (no drag) on an app that tracks the mouse clicks the cell under
+    // the finger, so TUI buttons and menus work from the phone
+    const tapClick = (e: PointerEvent) => {
+      if (e.timeStamp - downAt > 600) return
+      const tracksMouse = term.modes.mouseTrackingMode !== 'none' || appScrollRef.current === 'mouse'
+      const el = m.el ?? screenOf()
+      if (!tracksMouse || !el) return
+      const r = el.getBoundingClientRect() // includes the pan/lift transform
+      if (!r.width || !r.height) return
+      const col = Math.floor((e.clientX - r.left) / (r.width / term.cols)) + 1
+      const row = Math.floor((e.clientY - r.top) / (r.height / term.rows)) + 1
+      if (col < 1 || row < 1 || col > term.cols || row > term.rows) return
+      void sendCommand({ kind: 'session_click', id: sessionId, text: JSON.stringify({ col, row }) }).catch(() => {})
+    }
     const onUp = (e: PointerEvent) => {
-      if (!tracking) return
+      if (!tracking || e.pointerId !== activePointer) return
       tracking = false
+      activePointer = null
+      if (!axis && e.type === 'pointerup') tapClick(e)
       if (axis !== 'y') { gestureRef.current = false; return }
       vel = releaseSpeed(e.timeStamp) / m.cell
       if (raf) cancelAnimationFrame(raf)
@@ -406,23 +472,42 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
     host.addEventListener('pointercancel', onUp)
     host.addEventListener('touchmove', onTouchMove, { passive: false })
     return () => {
+      document.removeEventListener('visibilitychange', onVisWebgl)
       host.removeEventListener('pointerdown', onDown)
       host.removeEventListener('pointermove', onMove)
       host.removeEventListener('pointerup', onUp)
       host.removeEventListener('pointercancel', onUp)
       host.removeEventListener('touchmove', onTouchMove)
       if (raf) cancelAnimationFrame(raf)
+      if (appRetry) clearTimeout(appRetry)
       rendered.dispose()
       resetScrollRef.current = () => {}
       ro.disconnect()
       if (focusTimer) clearTimeout(focusTimer)
-      void sendCommand({ kind: 'session_blur', id: sessionId }) // desktop reclaims
+      void sendCommand({ kind: 'session_blur', id: sessionId }).catch(() => {}) // desktop reclaims
       term.dispose()
       termRef.current = null
       lastRef.current = ''
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId])
+
+  // Tear down and reopen /api/term SSE on foregrounding so iOS/Android
+  // background-suspended zombie sockets never leave the terminal frozen.
+  useEffect(() => {
+    const wake = () => {
+      if (document.visibilityState !== 'visible') return
+      setLive(true)
+      setReconnectSeq(n => n + 1)
+    }
+    const onPageShow = (e: PageTransitionEvent) => { if (e.persisted) wake() }
+    document.addEventListener('visibilitychange', wake)
+    window.addEventListener('pageshow', onPageShow)
+    return () => {
+      document.removeEventListener('visibilitychange', wake)
+      window.removeEventListener('pageshow', onPageShow)
+    }
+  }, [])
 
   // live mode: raw PTY bytes over SSE, straight from the Rust session tap
   useEffect(() => {
@@ -436,12 +521,14 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
       es.onmessage = e => {
         const term = termRef.current
         if (!term || !e.data) return
+        let bytes: Uint8Array
+        try { bytes = b64Bytes(String(e.data)) } catch { return }
         // stick to the bottom only when the user is already there — scrolling
         // back through history must not get yanked down by live output
         const buf = term.buffer.active
         const wasAtBottom = fresh || (buf.viewportY >= buf.baseY && !gestureRef.current)
         if (fresh) { fresh = false; lastRef.current = ''; term.write('\x1bc') }
-        term.write(b64Bytes(String(e.data)), () => {
+        term.write(bytes, () => {
           if (wasAtBottom && !gestureRef.current) { term.scrollToBottom(); resetScrollRef.current() }
         })
       }
@@ -450,7 +537,7 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
       setLive(false)
     }
     return () => es?.close()
-  }, [live, sessionId])
+  }, [live, sessionId, reconnectSeq])
 
   // tell the desktop whether it needs to ship our screen in snapshots
   useEffect(() => { claimRef.current() }, [live])

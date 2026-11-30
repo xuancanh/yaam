@@ -223,7 +223,7 @@ function speechCtor(): SpeechCtor | null {
 
 interface Photo { key: string; preview: string; path?: string; error?: string }
 
-function Composer({ placeholder, onSend, onAttach, children, lead, draftKey, photos }: {
+function Composer({ placeholder, onSend, onAttach, children, lead, draftKey, photos, terminal }: {
   placeholder: string
   onSend: (text: string) => void
   onAttach?: () => void
@@ -235,6 +235,8 @@ function Composer({ placeholder, onSend, onAttach, children, lead, draftKey, pho
   /** offer a photo button; uploaded images are sent as desktop file paths
    *  (CLI agents read an image when its path is in the prompt) */
   photos?: boolean
+  /** disable mobile autocorrect/autocapitalize for CLI terminal prompts */
+  terminal?: boolean
 }) {
   const [draft, setDraftState] = useState(() => loadDraft(draftKey))
   const [shots, setShots] = useState<Photo[]>([])
@@ -253,6 +255,7 @@ function Composer({ placeholder, onSend, onAttach, children, lead, draftKey, pho
     const d = loadDraft(draftKey)
     draftRef.current = d
     setDraftState(d)
+    shotsRef.current.forEach(p => URL.revokeObjectURL(p.preview))
     setShots([])
   }, [draftKey])
 
@@ -357,6 +360,9 @@ function Composer({ placeholder, onSend, onAttach, children, lead, draftKey, pho
           value={draft}
           placeholder={placeholder}
           enterKeyHint={coarsePointer() ? 'enter' : 'send'}
+          autoCorrect={terminal ? 'off' : undefined}
+          autoCapitalize={terminal ? 'off' : undefined}
+          spellCheck={terminal ? false : undefined}
           onChange={e => setDraft(e.target.value)}
           onKeyDown={e => {
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !coarsePointer()) { e.preventDefault(); send() }
@@ -685,12 +691,23 @@ function savedView(): SessionView {
 /** A session waiting on the user: its question plus one-tap answers, right
  *  where you are reading (terminal or flow) instead of only as a banner. */
 function DecisionBar({ id, text }: { id: string; text: string }) {
+  const [busy, setBusy] = useState<'approve' | 'deny' | null>(null)
+  const [err, setErr] = useState('')
+  useEffect(() => { setBusy(null); setErr('') }, [id, text])
+  const act = (which: 'approve' | 'deny') => {
+    if (busy) return
+    setBusy(which)
+    setErr('')
+    void sendCommand({ kind: which === 'approve' ? 'prompt_approve' : 'prompt_deny', id })
+      .catch(e => { setErr(e instanceof Error ? e.message : 'Failed to send'); setBusy(null) })
+  }
   return (
     <div className="decisionbar">
       <div className="dtext">⚠ {text}</div>
+      {err && <div className="warn" style={{ margin: 0 }}>{err}</div>}
       <div className="dbtns">
-        <button className="btn primary" onClick={() => void sendCommand({ kind: 'prompt_approve', id })}>Approve</button>
-        <button className="btn ghost" onClick={() => void sendCommand({ kind: 'prompt_deny', id })}>Deny</button>
+        <button className="btn primary" disabled={busy !== null} onClick={() => act('approve')}>{busy === 'approve' ? 'Sending…' : 'Approve'}</button>
+        <button className="btn ghost" disabled={busy !== null} onClick={() => act('deny')}>{busy === 'deny' ? 'Sending…' : 'Deny'}</button>
       </div>
     </div>
   )
@@ -721,7 +738,7 @@ function SessionDetail({ snap, id }: { snap: RemoteSnapshot; id: string }) {
           {live && s.actionNeeded && <DecisionBar id={s.id} text={s.actionNeeded} />}
           {live
             ? (
-              <Composer placeholder="Message this agent…" draftKey={`session:${s.id}`} photos onSend={text => { if (text) void sendCommand({ kind: 'session_input', id: s.id, text }) }} lead={<SessionKeyStrip sessionId={s.id} />} />
+              <Composer placeholder="Message this agent…" draftKey={`session:${s.id}`} photos terminal onSend={text => { if (text) void sendCommand({ kind: 'session_input', id: s.id, text }) }} lead={<SessionKeyStrip sessionId={s.id} />} />
               )
             : (
               <div className="composerwrap">
@@ -1460,17 +1477,36 @@ export function MobileApp() {
   }, [snap])
 
   useEffect(() => {
+    const vv = window.visualViewport
+    if (!vv) return
+    const sync = () => {
+      document.documentElement.style.setProperty('--vvh', `${Math.round(vv.height)}px`)
+      if (window.scrollY) window.scrollTo(0, 0)
+    }
+    sync()
+    vv.addEventListener('resize', sync)
+    vv.addEventListener('scroll', sync)
+    return () => {
+      vv.removeEventListener('resize', sync)
+      vv.removeEventListener('scroll', sync)
+      document.documentElement.style.removeProperty('--vvh')
+    }
+  }, [])
+
+  useEffect(() => {
     void (async () => {
       // no token on the URL → fall back to the last one that worked (a bare
-      // bookmark reconnects instead of dead-ending on "link out of date")
+      // bookmark reconnects instead of dead-ending on "link out of date").
+      // A paired phone can also authenticate with its device token alone even
+      // if no URL token was saved or the URL token rotated.
       const token = ensureUrlToken()
-      if (!token) { setPairing('bad-token'); return }
+      if (!token && !deviceToken()) { setPairing('bad-token'); return }
       const st = await pingStatus()
       // unreachable is not a bad link: a paired phone opens (offline banner,
       // queued messages, automatic reconnect) instead of "link out of date"
       if (st === 'unreachable' && deviceToken()) { setOnline(false); setPairing('paired'); return }
       if (st !== 'ok') { setPairing(st === 'unreachable' ? 'unreachable' : 'bad-token'); return }
-      rememberUrlToken(token) // known-good — reuse it if the URL is ever blank
+      if (token) rememberUrlToken(token) // known-good — reuse it if the URL is ever blank
       setPairing(deviceToken() ? 'paired' : 'unpaired')
     })()
   }, [])
@@ -1534,6 +1570,11 @@ export function MobileApp() {
           const src = new EventSource(streamUrl())
           es = src
           let first = true
+          src.addEventListener('ping', () => {
+            sseFails = 0
+            stopPolling()
+            heard(false)
+          })
           src.onmessage = e => {
             sseFails = 0
             stopPolling()
@@ -1554,7 +1595,10 @@ export function MobileApp() {
           startPolling()
         }
       }
+      let tickInFlight = false
       function tick() {
+        if (tickInFlight || dead) return
+        tickInFlight = true
         fetchState()
           .then(st => {
             if (dead) return
@@ -1581,21 +1625,26 @@ export function MobileApp() {
               })
               .catch(() => setPairing('bad-token'))
           })
+          .finally(() => { tickInFlight = false })
       }
       // an idle fleet pushes nothing, so silence alone proves nothing: after
-      // a quiet spell, ask directly
+      // a quiet spell (missed SSE pings too), ask directly
       const watchdog = setInterval(() => {
         if (es && Date.now() - lastHeard > WATCHDOG_MS) tick()
       }, WATCHDOG_MS)
-      // phones suspend background tabs and kill their sockets: catch up the
-      // moment the app is in front again instead of waiting for a timer
+      // phones suspend background tabs and silently kill their TCP sockets
+      // without firing EventSource.onerror: tear down the stale stream on wake
+      // so openStream() opens a fresh live socket immediately
       const wake = () => {
         if (document.visibilityState !== 'visible') return
         nextSseAt = 0
+        dropStream()
         tick()
       }
+      const onPageShow = (e: PageTransitionEvent) => { if (e.persisted) wake() }
       document.addEventListener('visibilitychange', wake)
       window.addEventListener('online', wake)
+      window.addEventListener('pageshow', onPageShow)
       // "on screen" heartbeat: the desktop holds lock-screen alerts while the
       // companion is open in front of the user, and resumes the moment it hides
       const beat = () => reportPresence(document.visibilityState === 'visible')
@@ -1604,7 +1653,7 @@ export function MobileApp() {
       beat()
       void resyncPush().catch(() => {})
       openStream()
-      tick()
+      if (!es) tick()
       return () => {
         dead = true
         clearInterval(beatTimer)
@@ -1615,6 +1664,7 @@ export function MobileApp() {
         clearInterval(watchdog)
         document.removeEventListener('visibilitychange', wake)
         window.removeEventListener('online', wake)
+        window.removeEventListener('pageshow', onPageShow)
       }
     }
   }, [pairing])

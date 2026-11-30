@@ -56,4 +56,21 @@ describe('mobile outbox', () => {
     expect(count).toBe(0)
     expect(sent).toEqual([])
   })
+
+  it('queues and retains messages on Cloudflare/proxy 502/503/504 responses', async () => {
+    const mode: { down: boolean; status?: number } = { down: false, status: 502 }
+    const sent = mockFetch(mode)
+    let count = -1
+    const off = onOutbox(n => { count = n })
+    await sendCommand({ kind: 'chat_send', id: 'c1', text: 'tunnel sleeping' })
+    expect(count).toBe(1)
+    mode.status = 503
+    await flushOutbox()
+    expect(count).toBe(1)
+    mode.status = 200
+    await flushOutbox()
+    expect(count).toBe(0)
+    expect(sent.map(c => c.text)).toEqual(['tunnel sleeping'])
+    off()
+  })
 })
