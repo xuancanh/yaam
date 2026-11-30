@@ -73,6 +73,7 @@ pub struct PairRequest {
 }
 
 const MAX_PENDING_PAIRS: usize = 5;
+const PENDING_PAIR_TTL_MS: u64 = 10 * 60 * 1000;
 const MAX_COMMANDS: usize = 128;
 const MAX_COMMAND_TEXT_BYTES: usize = 128 * 1024;
 const MAX_COMMAND_ID_BYTES: usize = 256;
@@ -86,7 +87,7 @@ const MAX_UPLOADS_KEPT: usize = 40;
 fn valid_command(cmd: &RemoteCommand) -> bool {
     const KINDS: &[&str] = &[
         "master_send", "chat_send", "chat_new", "chat_reply", "chat_rate", "task_chat", "task_start",
-        "session_input", "session_key", "session_scroll", "session_focus", "session_blur", "session_watch", "session_unwatch",
+        "session_input", "session_key", "session_scroll", "session_click", "session_focus", "session_blur", "session_watch", "session_unwatch",
         "prompt_answer", "prompt_approve", "prompt_deny", "session_stop",
         "session_resume", "approve_master", "approve_chat", "workspace_switch", "rpc_fs_list",
         "rpc_fs_read", "rpc_fs_b64", "rpc_git_status", "rpc_git_diff",
@@ -111,8 +112,9 @@ pub struct RemoteShared {
     unclaimed: Mutex<HashMap<String, String>>,
     /// bumped on every publish — SSE subscribers wake and resend the snapshot
     snap_tx: tokio::sync::watch::Sender<u64>,
-    /// rpc answers keyed by request id (fs/git browsing) — small and capped
-    responses: Mutex<HashMap<String, String>>,
+    /// rpc answers keyed by request id (fs/git browsing) — small and capped,
+    /// storing (inserted_at_ms, json) so eviction drops only the oldest entries
+    responses: Mutex<HashMap<String, (u64, String)>>,
     /// bumped on every rpc answer — long-polling pickups wake on it
     resp_tx: tokio::sync::watch::Sender<u64>,
     /// signalled when a command is queued, so the desktop's long-poll drain
@@ -349,7 +351,9 @@ async fn security_headers(request: Request<axum::body::Body>, next: Next) -> Res
     );
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     response
 }
 
@@ -381,16 +385,23 @@ async fn pair_request(State(s): Shared, Query(q): Query<AuthQuery>, Json(body): 
         return (StatusCode::OK, Json(serde_json::json!({ "status": "already-paired" })));
     }
     let mut pending = s.pending.lock().unwrap();
+    let now = now_ms();
+    pending.retain(|p| now.saturating_sub(p.at) < PENDING_PAIR_TTL_MS);
     if !pending.iter().any(|p| p.id == body.device_id) {
         if pending.len() >= MAX_PENDING_PAIRS {
             return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": "too many pending requests" })));
         }
-        pending.push(PairRequest { id: body.device_id, name: body.name.chars().take(60).collect(), at: now_ms() });
+        pending.push(PairRequest { id: body.device_id, name: body.name.chars().take(60).collect(), at: now });
     }
     (StatusCode::OK, Json(serde_json::json!({ "status": "pending" })))
 }
 
 async fn pair_status(State(s): Shared, Query(q): Query<AuthQuery>) -> (StatusCode, Json<serde_json::Value>) {
+    // A paired device survives URL token rotation: if it presents a valid
+    // device token, confirm it is paired even when `t` is stale.
+    if device_valid(&s, &q) {
+        return (StatusCode::OK, Json(serde_json::json!({ "status": "paired" })));
+    }
     if !check_base(&s, &q) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "bad token" })));
     }
@@ -413,54 +424,60 @@ async fn pair_status(State(s): Shared, Query(q): Query<AuthQuery>) -> (StatusCod
     }
 }
 
-async fn state(State(s): Shared, Query(q): Query<AuthQuery>) -> (StatusCode, String) {
+async fn state(State(s): Shared, Query(q): Query<AuthQuery>) -> (StatusCode, [(header::HeaderName, &'static str); 1], String) {
+    let ct = [(header::CONTENT_TYPE, "application/json; charset=utf-8")];
     if !check_device(&s, &q) {
-        return (StatusCode::FORBIDDEN, "{\"error\":\"not paired\"}".into());
+        return (StatusCode::FORBIDDEN, ct, "{\"error\":\"not paired\"}".into());
     }
     let snap = s.snapshot.lock().unwrap().clone();
-    (StatusCode::OK, if snap.is_empty() { "{}".into() } else { snap })
+    (StatusCode::OK, ct, if snap.is_empty() { "{}".into() } else { snap })
 }
 
 /// One-shot rpc result pickup: the phone polls with its request id until the
 /// desktop answered via remote_respond; the answer is consumed on read.
-async fn rpc_result(State(s): Shared, Query(q): Query<AuthQuery>) -> (StatusCode, String) {
+async fn rpc_result(State(s): Shared, Query(q): Query<AuthQuery>) -> (StatusCode, [(header::HeaderName, &'static str); 1], String) {
+    let ct = [(header::CONTENT_TYPE, "application/json; charset=utf-8")];
     if !check_device(&s, &q) {
-        return (StatusCode::FORBIDDEN, "{\"error\":\"not paired\"}".into());
+        return (StatusCode::FORBIDDEN, ct, "{\"error\":\"not paired\"}".into());
     }
     // subscribe BEFORE the first look so an answer landing in between still wakes us
     let mut rx = s.resp_tx.subscribe();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(q.wait.min(10_000));
     loop {
-        if let Some(json) = s.responses.lock().unwrap().remove(&q.id) {
-            return (StatusCode::OK, format!("{{\"ready\":true,\"json\":{json}}}"));
+        if let Some((_, json)) = s.responses.lock().unwrap().remove(&q.id) {
+            return (StatusCode::OK, ct, format!("{{\"ready\":true,\"json\":{json}}}"));
         }
         if tokio::time::timeout_at(deadline, rx.changed()).await.map_or(true, |r| r.is_err()) {
-            return (StatusCode::OK, "{\"ready\":false}".into());
+            return (StatusCode::OK, ct, "{\"ready\":false}".into());
         }
     }
 }
 
 async fn command(State(s): Shared, Query(q): Query<AuthQuery>, Json(cmd): Json<RemoteCommand>) -> (StatusCode, Json<serde_json::Value>) {
-    if !check_device(&s, &q) {
+    let Some(dev) = device_id(&s, &q) else {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "not paired" })));
-    }
+    };
     if !valid_command(&cmd) {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "invalid or oversized command" })));
     }
-    if !cmd.cid.is_empty() && s.recent_cids.lock().unwrap().contains(&cmd.cid) {
-        // already queued once: the phone lost our answer and resent it
-        return (StatusCode::OK, Json(serde_json::json!({ "ok": true, "duplicate": true })));
-    }
+    // Hold `commands` while checking+recording `recent_cids` so concurrent
+    // retries with the same cid cannot both slip past the dedupe check.
     let mut commands = s.commands.lock().unwrap();
-    if commands.len() >= MAX_COMMANDS {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": "command queue is full" })));
-    }
     if !cmd.cid.is_empty() {
+        let scoped_cid = format!("{dev}:{}", cmd.cid);
         let mut recent = s.recent_cids.lock().unwrap();
-        recent.push_back(cmd.cid.clone());
+        if recent.contains(&scoped_cid) {
+            return (StatusCode::OK, Json(serde_json::json!({ "ok": true, "duplicate": true })));
+        }
+        if commands.len() >= MAX_COMMANDS {
+            return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": "command queue is full" })));
+        }
+        recent.push_back(scoped_cid);
         while recent.len() > RECENT_CIDS {
             recent.pop_front();
         }
+    } else if commands.len() >= MAX_COMMANDS {
+        return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": "command queue is full" })));
     }
     commands.push(cmd);
     drop(commands);
@@ -478,12 +495,23 @@ async fn stream_state(
         return Err(StatusCode::FORBIDDEN);
     }
     let shared = s.clone();
-    let stream = WatchStream::new(s.snap_tx.subscribe())
+    let snaps = WatchStream::new(s.snap_tx.subscribe())
         .map(move |_| {
             let snap = shared.snapshot.lock().unwrap().clone();
             Ok(Event::default().data(if snap.is_empty() { "{}".to_string() } else { snap }))
         });
-    let stream = futures_util::StreamExt::take_until(stream, revoked(s.clone(), q.t.clone(), q.d.clone()));
+    // Named `ping` events let the phone refresh its liveness timer without
+    // polling full /api/state every 15s on an idle fleet (SSE comments do not
+    // fire EventSource events).
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(12));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.reset();
+    let pings = tokio_stream::wrappers::IntervalStream::new(tick)
+        .map(|_| Ok(Event::default().event("ping").data("1")));
+    let stream = futures_util::StreamExt::take_until(
+        tokio_stream::StreamExt::merge(snaps, pings),
+        revoked(s.clone(), q.t.clone(), q.d.clone()),
+    );
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
@@ -773,12 +801,24 @@ async fn require_device(State(s): Shared, request: Request<axum::body::Body>, ne
     next.run(request).await
 }
 
+/// Auth before the body is read for pairing requests (base URL token only).
+async fn require_base(State(s): Shared, request: Request<axum::body::Body>, next: Next) -> Response {
+    let ok = Query::<AuthQuery>::try_from_uri(request.uri())
+        .map(|Query(q)| check_base(&s, &q))
+        .unwrap_or(false);
+    if !ok {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
 fn router(shared: Arc<RemoteShared>) -> Router {
     let gate = || middleware::from_fn_with_state(shared.clone(), require_device);
+    let base_gate = || middleware::from_fn_with_state(shared.clone(), require_base);
     Router::new()
         .route("/", get(app_page))
         .route("/api/ping", get(ping))
-        .route("/api/pair/request", post(pair_request))
+        .route("/api/pair/request", post(pair_request).route_layer(base_gate()))
         .route("/api/pair/status", get(pair_status))
         .route("/api/state", get(state))
         .route("/api/stream", get(stream_state))
@@ -928,6 +968,10 @@ pub fn remote_stop(state: tauri::State<'_, RemoteManager>) {
     state.shared.snapshot.lock().unwrap().clear();
     state.shared.commands.lock().unwrap().clear();
     state.shared.pending.lock().unwrap().clear();
+    state.shared.recent_cids.lock().unwrap().clear();
+    state.shared.responses.lock().unwrap().clear();
+    state.shared.unclaimed.lock().unwrap().clear();
+    state.shared.visible_at.lock().unwrap().clear();
     // open SSE streams never end on their own, so axum's graceful shutdown
     // would wait on them forever (leaking the server thread) and the phone
     // would keep receiving data: cut them now that the token is gone
@@ -1011,11 +1055,20 @@ pub fn remote_respond(state: tauri::State<'_, RemoteManager>, id: String, json: 
     } else {
         json
     };
-    let total = map.values().map(String::len).sum::<usize>();
-    if map.len() >= MAX_RESPONSES || total.saturating_add(json.len()) > MAX_RESPONSE_TOTAL_BYTES {
-        map.clear(); // stale pile-up — rpc answers are ephemeral by design
+    let mut total: usize = map.values().map(|(_, v)| v.len()).sum();
+    // Evict oldest entries one by one instead of clearing the entire map, so
+    // concurrent RPC answers for other tabs/devices are not wiped.
+    while !map.is_empty()
+        && (map.len() >= MAX_RESPONSES || total.saturating_add(json.len()) > MAX_RESPONSE_TOTAL_BYTES)
+    {
+        let Some(oldest) = map.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) else {
+            break;
+        };
+        if let Some((_, removed)) = map.remove(&oldest) {
+            total = total.saturating_sub(removed.len());
+        }
     }
-    map.insert(id, json);
+    map.insert(id, (now_ms(), json));
     drop(map);
     state.shared.resp_tx.send_modify(|v| *v = v.wrapping_add(1));
 }
@@ -1032,6 +1085,7 @@ pub fn remote_set_devices(state: tauri::State<'_, RemoteManager>, devices: Vec<P
             map.insert(d.id.clone(), d);
         }
     }
+    state.shared.visible_at.lock().unwrap().retain(|id, _| ids.contains(id));
     bump_auth(&state.shared); // a revoked phone's open streams end now
     // an unpaired device must stop getting alerts
     with_push(&state.shared, |f| {
@@ -1061,13 +1115,34 @@ pub struct PushRequest {
     pub open: String,
 }
 
-fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
+fn clip_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
+    let ellipsis = "…";
+    let budget = max_bytes.saturating_sub(ellipsis.len());
+    let mut end = 0;
+    for (i, ch) in s.char_indices() {
+        if i + ch.len_utf8() > budget {
+            break;
+        }
+        end = i + ch.len_utf8();
+    }
+    let mut out = s[..end].to_string();
+    out.push_str(ellipsis);
     out
+}
+
+fn push_http_client() -> Result<&'static tauri_plugin_http::reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<tauri_plugin_http::reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = tauri_plugin_http::reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(CLIENT.get_or_init(|| built))
 }
 
 fn any_phone_on_screen(s: &RemoteShared) -> bool {
@@ -1095,17 +1170,27 @@ pub async fn remote_push(state: tauri::State<'_, RemoteManager>, req: PushReques
     if targets.is_empty() {
         return Ok(0);
     }
-    let payload = serde_json::json!({
-        "title": clip(&req.title, 120),
-        "body": clip(&req.body, 600),
-        "tag": clip(&req.tag, 120),
-        "open": clip(&req.open, 200),
-    })
-    .to_string();
-    let client = tauri_plugin_http::reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    // Web Push RFC 8291 encryption caps plaintext at 3000 UTF-8 bytes.
+    // Truncate by byte length (not char count) so CJK/emoji alerts never fail
+    // encryption, and shrink body further if JSON escaping pushes over budget.
+    let title = clip_bytes(&req.title, 180);
+    let tag = clip_bytes(&req.tag, 160);
+    let open = clip_bytes(&req.open, 300);
+    let mut body_budget = 1600usize;
+    let payload = loop {
+        let candidate = serde_json::json!({
+            "title": &title,
+            "body": clip_bytes(&req.body, body_budget),
+            "tag": &tag,
+            "open": &open,
+        })
+        .to_string();
+        if candidate.len() <= 3000 || body_budget == 0 {
+            break candidate;
+        }
+        body_budget /= 2;
+    };
+    let client = push_http_client()?;
     let now_s = now_ms() / 1000;
     let jobs: Vec<_> = targets
         .into_iter()
@@ -1266,7 +1351,7 @@ mod tests {
         assert_eq!(body.0["status"], "paired");
         assert!(body.0.get("token").is_none(), "device token must be handed out exactly once");
         // and the device token now opens the API
-        let (code, _) = state(State(s.clone()), Query(q("base", &dev.token, ""))).await;
+        let (code, _, _) = state(State(s.clone()), Query(q("base", &dev.token, ""))).await;
         assert_eq!(code, StatusCode::OK);
     }
 
@@ -1291,7 +1376,7 @@ mod tests {
     async fn unpaired_devices_cannot_read_state_or_queue_commands() {
         let s = shared_with("base");
         *s.snapshot.lock().unwrap() = "{\"secret\":1}".into();
-        let (code, body) = state(State(s.clone()), Query(q("base", "guess", ""))).await;
+        let (code, _, body) = state(State(s.clone()), Query(q("base", "guess", ""))).await;
         assert_eq!(code, StatusCode::FORBIDDEN);
         assert!(!body.contains("secret"));
         let (code, _) = command(
@@ -1409,23 +1494,23 @@ mod tests {
             "dev1".into(),
             PairedDevice { id: "dev1".into(), name: "phone".into(), token: "devtok".into(), at: 1 },
         );
-        s.responses.lock().unwrap().insert("req1".into(), "{\"entries\":[]}".into());
+        s.responses.lock().unwrap().insert("req1".into(), (now_ms(), "{\"entries\":[]}".into()));
         // wrong device token → 403, answer NOT consumed
         let mut q403 = q("base", "guess", "");
         q403.id = "req1".into();
-        let (code, _) = rpc_result(State(s.clone()), Query(q403)).await;
+        let (code, _, _) = rpc_result(State(s.clone()), Query(q403)).await;
         assert_eq!(code, StatusCode::FORBIDDEN);
         assert!(s.responses.lock().unwrap().contains_key("req1"));
         // paired device reads it once
         let mut qok = q("base", "devtok", "");
         qok.id = "req1".into();
-        let (code, body) = rpc_result(State(s.clone()), Query(qok)).await;
+        let (code, _, body) = rpc_result(State(s.clone()), Query(qok)).await;
         assert_eq!(code, StatusCode::OK);
         assert!(body.contains("\"ready\":true"));
         assert!(body.contains("entries"));
         let mut qagain = q("base", "devtok", "");
         qagain.id = "req1".into();
-        let (_, body) = rpc_result(State(s.clone()), Query(qagain)).await;
+        let (_, _, body) = rpc_result(State(s.clone()), Query(qagain)).await;
         assert!(body.contains("\"ready\":false"), "consumed on first read");
     }
 
@@ -1442,11 +1527,11 @@ mod tests {
         let s2 = s.clone();
         let answer = tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            s2.responses.lock().unwrap().insert("req2".into(), "{\"ok\":1}".into());
+            s2.responses.lock().unwrap().insert("req2".into(), (now_ms(), "{\"ok\":1}".into()));
             s2.resp_tx.send_modify(|v| *v += 1);
         });
         let started = std::time::Instant::now();
-        let (_, body) = rpc_result(State(s.clone()), Query(qw)).await;
+        let (_, _, body) = rpc_result(State(s.clone()), Query(qw)).await;
         answer.await.unwrap();
         assert!(body.contains("\"ready\":true"), "{body}");
         assert!(started.elapsed() < std::time::Duration::from_millis(1_500));
@@ -1454,8 +1539,29 @@ mod tests {
         let mut qt = q("base", "devtok", "");
         qt.id = "none".into();
         qt.wait = 30;
-        let (_, body) = rpc_result(State(s.clone()), Query(qt)).await;
+        let (_, _, body) = rpc_result(State(s.clone()), Query(qt)).await;
         assert!(body.contains("\"ready\":false"));
+    }
+
+    #[test]
+    fn clip_bytes_respects_utf8_byte_budget() {
+        let emoji = "🚀".repeat(50); // 200 bytes
+        let out = clip_bytes(&emoji, 20);
+        assert!(out.len() <= 20, "got {} bytes", out.len());
+        assert!(out.ends_with('…'));
+        assert_eq!(clip_bytes("hello", 20), "hello");
+    }
+
+    #[tokio::test]
+    async fn pair_status_confirms_paired_device_after_url_token_rotation() {
+        let s = shared_with("new-rotated-url-token");
+        s.devices.lock().unwrap().insert(
+            "dev1".into(),
+            PairedDevice { id: "dev1".into(), name: "phone".into(), token: "devtok".into(), at: 1 },
+        );
+        let (code, body) = pair_status(State(s.clone()), Query(q("old-url-token", "devtok", "dev1"))).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body.0["status"], "paired");
     }
 
     #[test]
