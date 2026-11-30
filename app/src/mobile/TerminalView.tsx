@@ -10,6 +10,7 @@ import { WebglAddon } from '@xterm/addon-webgl'
 import '@xterm/xterm/css/xterm.css'
 import { apiUrl, deviceToken, sendCommand } from './api'
 import { useReclaim } from './reclaim'
+import { wsIsOpen, wsSubscribeTerm } from './ws'
 
 // desktop dark terminal palette (core/terminals.ts DARK_TERM)
 const THEME = {
@@ -56,6 +57,7 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
   const lastRef = useRef<string>('')
   const [live, setLive] = useState(true)
   const [reconnectSeq, setReconnectSeq] = useState(0)
+  const usingWsRef = useRef(false)
   const liveRef = useRef(live)
   liveRef.current = live
   const resetScrollRef = useRef<() => void>(() => {})
@@ -509,39 +511,96 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
     }
   }, [])
 
-  // live mode: raw PTY bytes over SSE, straight from the Rust session tap
+  // live mode: raw PTY bytes over the unified WebSocket (binary frames, zero
+  // base64) when open, or SSE (/api/term) fallback when WebSocket is unavailable.
+  // Incoming bursts are coalesced per animation frame so high-speed PTY output
+  // writes in one smooth xterm frame.
   useEffect(() => {
     if (!live) return
     let es: EventSource | null = null
-    // the first live chunk replays the tap's ring backlog — clear whatever the
-    // snapshot fallback painted meanwhile, atomically with the backlog itself
+    let unsubWs: (() => void) | null = null
     let fresh = true
-    try {
-      es = new EventSource(apiUrl('/api/term', { d: deviceToken(), id: sessionId }))
-      es.onmessage = e => {
-        const term = termRef.current
-        if (!term || !e.data) return
-        let bytes: Uint8Array
-        try { bytes = b64Bytes(String(e.data)) } catch { return }
-        // stick to the bottom only when the user is already there — scrolling
-        // back through history must not get yanked down by live output
-        const buf = term.buffer.active
-        const wasAtBottom = fresh || (buf.viewportY >= buf.baseY && !gestureRef.current)
-        if (fresh) { fresh = false; lastRef.current = ''; term.write('\x1bc') }
-        term.write(bytes, () => {
+    let writeRaf = 0
+    let queued: Uint8Array[] = []
+    let queuedLen = 0
+    let pendingReset = false
+
+    const flushWrites = () => {
+      writeRaf = 0
+      const term = termRef.current
+      if (!term || (!pendingReset && queuedLen === 0)) return
+      const buf = term.buffer.active
+      const wasAtBottom = fresh || pendingReset || (buf.viewportY >= buf.baseY && !gestureRef.current)
+      if (fresh || pendingReset) {
+        fresh = false
+        pendingReset = false
+        lastRef.current = ''
+        term.write('\x1bc')
+      }
+      if (queuedLen > 0) {
+        let out: Uint8Array
+        if (queued.length === 1) {
+          out = queued[0]
+        } else {
+          out = new Uint8Array(queuedLen)
+          let off = 0
+          for (const c of queued) { out.set(c, off); off += c.byteLength }
+        }
+        queued = []
+        queuedLen = 0
+        term.write(out, () => {
           if (wasAtBottom && !gestureRef.current) { term.scrollToBottom(); resetScrollRef.current() }
         })
       }
-      es.onerror = () => { es?.close(); setLive(false) } // fall back to snapshots
-    } catch {
-      setLive(false)
     }
-    return () => es?.close()
+
+    const enqueue = (bytes: Uint8Array) => {
+      queued.push(bytes)
+      queuedLen += bytes.byteLength
+      if (!writeRaf) writeRaf = requestAnimationFrame(flushWrites)
+    }
+
+    if (wsIsOpen()) {
+      usingWsRef.current = true
+      unsubWs = wsSubscribeTerm(sessionId, {
+        onReset: () => {
+          queued = []
+          queuedLen = 0
+          pendingReset = true
+          if (!writeRaf) writeRaf = requestAnimationFrame(flushWrites)
+        },
+        onData: bytes => enqueue(bytes),
+        onClosed: () => setLive(false),
+      })
+    } else {
+      usingWsRef.current = false
+      try {
+        es = new EventSource(apiUrl('/api/term', { d: deviceToken(), id: sessionId }))
+        es.onmessage = e => {
+          if (!e.data) return
+          let bytes: Uint8Array
+          try { bytes = b64Bytes(String(e.data)) } catch { return }
+          enqueue(bytes)
+        }
+        es.onerror = () => { es?.close(); setLive(false) } // fall back to snapshots
+      } catch {
+        setLive(false)
+      }
+    }
+
+    return () => {
+      if (writeRaf) cancelAnimationFrame(writeRaf)
+      unsubWs?.()
+      es?.close()
+    }
   }, [live, sessionId, reconnectSeq])
 
   // tell the desktop whether it needs to ship our screen in snapshots
   useEffect(() => { claimRef.current() }, [live])
-  useReclaim(() => claimRef.current())
+  useReclaim(() => {
+    claimRef.current()
+    if (!usingWsRef.current && wsIsOpen()) setReconnectSeq(n => n + 1)
+  })
 
   // switching fit/mirror re-lays out here and re-claims (mirror hands the
   // desktop its size back); in mirror, follow the desktop's size as it changes

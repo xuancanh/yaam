@@ -14,8 +14,9 @@ import { IconAgents, IconBack, IconChat, IconClose, IconDownload, IconInbox, Ico
 import { RECLAIM_EVENT, RECLAIM_AFTER_MS } from './reclaim'
 import type { RemoteSnapshot } from '../domains/remote/snapshot'
 import {
-  deviceToken, ensureUrlToken, fetchState, forgetPairing, resetDevice, pairingStatus, pingStatus, rememberUrlToken, requestPairing, sendCommand, streamUrl, uploadImage, flushOutbox, onOutbox, discardOutbox, reportPresence, resyncPush,
+  deviceToken, ensureUrlToken, fetchState, forgetPairing, resetDevice, pairingStatus, pingStatus, rememberUrlToken, requestPairing, sendCommand, streamUrl, uploadImage, flushOutbox, onOutbox, discardOutbox, reportPresence, resyncPush, wsUrl,
 } from './api'
+import { wsClose, wsIsOpen, wsOpen } from './ws'
 
 const POLL_MS = 2000
 const WATCHDOG_MS = 15_000
@@ -1537,6 +1538,8 @@ export function MobileApp() {
     if (pairing === 'paired') {
       let dead = false
       let es: EventSource | null = null
+      let wsActive = false
+      let wsBlockedFails = 0
       let iv: ReturnType<typeof setInterval> | null = null
       let lastRaw = ''
       let lastHeard = 0
@@ -1545,6 +1548,7 @@ export function MobileApp() {
       // structural sharing: unchanged sessions/chats/messages keep their
       // object identity, so memoized rows skip re-rendering on each push
       const apply = (next: RemoteSnapshot) => setSnap(prev => (prev ? reconcile(prev, next) : next))
+      const applyPatch = (patch: Partial<RemoteSnapshot>) => setSnap(prev => (prev ? reconcile(prev, { ...prev, ...patch }) : prev))
       const heard = (fresh = false) => {
         const gap = Date.now() - lastHeard
         lastHeard = Date.now()
@@ -1560,12 +1564,16 @@ export function MobileApp() {
         if (iv || dead) return
         iv = setInterval(tick, POLL_MS)
       }
-      const dropStream = () => { es?.close(); es = null }
-      // the live stream is preferred; after it fails, polling carries the
-      // view and the stream is retried (backing off) whenever the desktop
-      // answers again, so one blip does not leave the app polling for good
-      const openStream = () => {
-        if (es || dead || Date.now() < nextSseAt) return
+      const dropStream = () => {
+        es?.close(); es = null
+        wsActive = false
+        wsClose()
+      }
+      // Prefer the unified multiplexed WebSocket (/api/ws: snapshot deltas,
+      // gzip, binary PTY, commands, RPCs on one socket). If a proxy blocks WS
+      // upgrades twice in a row, fall back transparently to SSE + HTTP.
+      const openSse = () => {
+        if (es || dead) return
         try {
           const src = new EventSource(streamUrl())
           es = src
@@ -1586,7 +1594,7 @@ export function MobileApp() {
           }
           src.onerror = () => {
             if (es !== src) return
-            dropStream()
+            es?.close(); es = null
             sseFails++
             nextSseAt = Date.now() + Math.min(60_000, 2_000 * 2 ** sseFails)
             startPolling()
@@ -1594,6 +1602,50 @@ export function MobileApp() {
         } catch {
           startPolling()
         }
+      }
+      const openStream = () => {
+        if (wsActive || es || dead || Date.now() < nextSseAt) return
+        if (wsBlockedFails < 2) {
+          wsActive = true
+          let first = true
+          const ok = wsOpen(wsUrl(), {
+            onOpen: () => {
+              wsBlockedFails = 0
+              sseFails = 0
+              stopPolling()
+              heard(true)
+              reportPresence(document.visibilityState === 'visible')
+            },
+            onSnap: next => {
+              apply(next)
+              heard(first)
+              first = false
+            },
+            onPatch: patch => {
+              applyPatch(patch)
+              heard(false)
+            },
+            onHeartbeat: () => {
+              sseFails = 0
+              stopPolling()
+              heard(false)
+            },
+            onClose: hadOpened => {
+              if (dead) return
+              wsActive = false
+              if (!hadOpened) {
+                wsBlockedFails++
+                if (wsBlockedFails >= 2) { openSse(); return }
+              }
+              sseFails++
+              nextSseAt = Date.now() + Math.min(60_000, 1_500 * 2 ** sseFails)
+              startPolling()
+            },
+          })
+          if (ok) return
+          wsActive = false
+        }
+        openSse()
       }
       let tickInFlight = false
       function tick() {
@@ -1628,9 +1680,9 @@ export function MobileApp() {
           .finally(() => { tickInFlight = false })
       }
       // an idle fleet pushes nothing, so silence alone proves nothing: after
-      // a quiet spell (missed SSE pings too), ask directly
+      // a quiet spell (missed WS/SSE pings too), ask directly
       const watchdog = setInterval(() => {
-        if (es && Date.now() - lastHeard > WATCHDOG_MS) tick()
+        if ((wsIsOpen() || es) && Date.now() - lastHeard > WATCHDOG_MS) tick()
       }, WATCHDOG_MS)
       // phones suspend background tabs and silently kill their TCP sockets
       // without firing EventSource.onerror: tear down the stale stream on wake
@@ -1638,6 +1690,7 @@ export function MobileApp() {
       const wake = () => {
         if (document.visibilityState !== 'visible') return
         nextSseAt = 0
+        wsBlockedFails = 0
         dropStream()
         tick()
       }
@@ -1653,7 +1706,7 @@ export function MobileApp() {
       beat()
       void resyncPush().catch(() => {})
       openStream()
-      if (!es) tick()
+      if (!wsActive && !es) tick()
       return () => {
         dead = true
         clearInterval(beatTimer)

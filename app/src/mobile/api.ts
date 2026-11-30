@@ -3,6 +3,7 @@
 // the URL token from the link plus the per-device token minted by the desktop
 // pairing approval. The device identity/token persist in localStorage.
 import type { RemoteSnapshot } from '../domains/remote/snapshot'
+import { supportsWsGzip, wsIsOpen, wsPresence, wsRpc, wsSendCommand } from './ws'
 
 const DEVICE_ID_KEY = 'yaam-remote-device-id'
 const DEVICE_TOKEN_KEY = 'yaam-remote-device-token'
@@ -190,9 +191,17 @@ export function resetDevice(): void {
   store.removeItem(DEVICE_ID_KEY)
 }
 
-/** SSE stream URL for live snapshot pushes. */
+/** SSE stream URL for live snapshot pushes (fallback when WebSocket is blocked). */
 export function streamUrl(): string {
   return apiUrl('/api/stream', { d: deviceToken() })
+}
+
+/** Unified WebSocket URL for multiplexed snapshots, binary PTY, commands, and RPCs. */
+export function wsUrl(): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  const params: Record<string, string> = { d: deviceToken() }
+  if (supportsWsGzip()) params.z = '1'
+  return `${proto}//${window.location.host}${apiUrl('/api/ws', params)}`
 }
 
 export async function fetchState(): Promise<RemoteSnapshot> {
@@ -257,7 +266,12 @@ const newCid = () => {
 }
 
 async function postCommand(cmd: CommandInput): Promise<void> {
-  await postJson('/api/command', { agent_id: '', text: '', ok: false, ...cmd }, { d: deviceToken() })
+  const full = { agent_id: '', text: '', ok: false, ...cmd }
+  if (wsIsOpen()) {
+    await wsSendCommand(full)
+    return
+  }
+  await postJson('/api/command', full, { d: deviceToken() })
 }
 
 /** fetch rejects (TypeError/timeout) or tunnel returns 502/503/504/520-530 when
@@ -314,6 +328,9 @@ export async function sendCommand(cmd: CommandInput): Promise<void> {
  *  the short pause keeps that case from spinning.) */
 export async function rpc<T>(kind: string, payload: string, timeoutMs = 15_000): Promise<T> {
   const id = `rpc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+  if (wsIsOpen()) {
+    return await wsRpc<T>({ agent_id: '', text: payload, ok: false, kind, id }, id, timeoutMs)
+  }
   await sendCommand({ kind, id, text: payload })
   const deadline = Date.now() + timeoutMs
   let first = true
@@ -459,6 +476,7 @@ export async function resyncPush(): Promise<void> {
 
 /** "Companion on screen" heartbeat: the desktop holds alerts while it is. */
 export function reportPresence(visible: boolean): void {
+  if (wsIsOpen() && wsPresence(visible)) return
   void fetch(apiUrl('/api/presence', { d: deviceToken(), v: visible ? '1' : '0' }), { keepalive: true }).catch(() => {})
 }
 
