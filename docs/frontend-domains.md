@@ -655,7 +655,8 @@ approval — without granting the remote any capability the desktop UI lacks.
   queue (master/chat send, task chat/start, session input/stop/resume, a
   `session_key` that writes a mapped byte sequence straight to the PTY,
   `session_scroll` (a phone drag over a full-screen TUI, encoded by
-  `appScrollInput` in `core/terminals.ts` as wheel reports or arrow keys), prompt
+  `appScrollInput` in `core/terminals.ts` as wheel reports or arrow keys),
+  `session_click` (a phone tap, encoded by `appClickInput`), prompt
   answer/approve/deny, and approvals) through the normal conductor actions, and
   turns pairing requests into `confirmAction` dialogs — approval mints the device
   token and persists it in settings.

@@ -159,3 +159,26 @@ export function urlLinksAt(row: (y: number) => TermRow | undefined, y: number, c
   }
   return out
 }
+
+// ── OSC 8 hyperlinks ─────────────────────────────────────────────────────────
+// TUIs such as Claude Code wrap URLs and file paths in OSC 8 escapes. xterm
+// prefers those over our link providers, and its default activation is a
+// confirm() + window.open() that does nothing in the Tauri webview, so ⌘-click
+// stopped opening anything. This maps an OSC 8 target to what we open.
+
+export type OscTarget = { kind: 'url'; url: string } | { kind: 'file'; path: string }
+
+/** http(s)/mailto open in the browser, file: URIs in the Files viewer; any
+ *  other scheme (app deep links) is ignored rather than handed to the OS. */
+export function oscLinkTarget(uri: string): OscTarget | null {
+  let u: URL
+  try { u = new URL(uri) } catch { return null }
+  if (u.protocol === 'http:' || u.protocol === 'https:' || u.protocol === 'mailto:') return { kind: 'url', url: uri }
+  if (u.protocol === 'file:') {
+    let path: string
+    try { path = decodeURIComponent(u.pathname) } catch { path = u.pathname }
+    // a `#L12` style anchor or `:12` suffix is the editor's business, not a path
+    return path ? { kind: 'file', path } : null
+  }
+  return null
+}

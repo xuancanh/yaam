@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { filePathMatches, resolveTermPath, urlLinksAt } from './terminal-links'
+import { filePathMatches, oscLinkTarget, resolveTermPath, urlLinksAt } from './terminal-links'
 
 const paths = (line: string) => filePathMatches(line).map(m => m.path)
 
@@ -115,5 +115,20 @@ describe('urlLinksAt', () => {
       '│ continued/here                      │',
     ])
     expect(urlLinksAt(rows, 1, COLS)[0].url).toBe('https://example.com/very/long/path/continued/here')
+  })
+})
+
+describe('oscLinkTarget', () => {
+  it('opens web links in the browser', () => {
+    expect(oscLinkTarget('https://example.com/a?b=1')).toEqual({ kind: 'url', url: 'https://example.com/a?b=1' })
+  })
+  it('maps file URIs to decoded paths, ignoring the host', () => {
+    expect(oscLinkTarget('file:///Users/me/my%20repo/src/a.ts')).toEqual({ kind: 'file', path: '/Users/me/my repo/src/a.ts' })
+    expect(oscLinkTarget('file://mac.local/tmp/x.rs')).toEqual({ kind: 'file', path: '/tmp/x.rs' })
+  })
+  it('ignores other schemes and junk', () => {
+    expect(oscLinkTarget('vscode://file/x')).toBeNull()
+    expect(oscLinkTarget('javascript:alert(1)')).toBeNull()
+    expect(oscLinkTarget('not a url')).toBeNull()
   })
 })

@@ -92,7 +92,7 @@ Tokens are bearer credentials and must not be placed in referrers or logs.
 | `GET /api/pair/status?t=&device=` | URL token | `{status:"pending"\|"unknown"}` or `{status:"paired",token}` |
 | `GET /api/state?t=&d=` | both | latest `RemoteSnapshot` JSON, or `{}` before first publish |
 | `GET /api/stream?t=&d=` | both | SSE `data:` events containing the full snapshot on each publish |
-| `GET /api/term?t=&d=&id=` | both | SSE events containing base64 PTY bytes: ring backlog first, then live chunks |
+| `GET /api/term?t=&d=&id=` | both | SSE events containing base64 PTY bytes: ring backlog first (128 KB, prefixed with the DEC modes such as alternate screen and mouse tracking that were trimmed off its front), then live chunks |
 | `POST /api/command?t=&d=` | both | body `RemoteCommand`; queues it for desktop polling |
 | `GET /api/rpc?t=&d=&id=` | both | `{ready:false}` or consumes `{ready:true,json:<answer>}` |
 
@@ -117,7 +117,8 @@ Allowlisted kinds include `master_send`, `chat_send`, `chat_new`, `chat_reply`,
 `chat_rate`, `task_chat`, `task_start`, `session_input`, `session_key`,
 `session_scroll` (a phone drag over a full-screen TUI: a signed line count the
 desktop encodes as mouse-wheel reports or arrow keys, as its own xterm would),
-`session_focus`, `session_blur`, `prompt_answer`, `prompt_approve`,
+`session_click` (a phone tap on a mouse-reporting TUI: `{col,row}`, 1-based,
+sent as a left press and release in the app's mouse protocol), `session_focus`, `session_blur`, `prompt_answer`, `prompt_approve`,
 `prompt_deny`, `session_stop`, `session_resume`, `approve_master`,
 `approve_chat`, `workspace_switch`, and `rpc_fs_list`, `rpc_fs_read`,
 `rpc_fs_b64`, `rpc_git_status`, `rpc_git_diff`. The queue caps at 128 commands;

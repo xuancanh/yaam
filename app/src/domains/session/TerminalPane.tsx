@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { IC, Icon } from '../../components/ui'
-import { clearTerminalSearch, disableGpuRenderer, enableGpuRenderer, findInTerminal, fitTerminal, getTerminal } from '../../core/terminals'
+import { clearTerminalSearch, disableGpuRenderer, enableGpuRenderer, findInTerminal, fitTerminal, getTerminal, reclaimTerminal } from '../../core/terminals'
 import { resolveTermPath } from '../../core/terminal-links'
 import type { Agent } from '../../core/types'
 import { requestOpenFile } from './open-file-bus'
@@ -114,7 +114,7 @@ export function TerminalPane({ agent, active }: { agent: Agent; active: boolean 
         onMouseDown={() => {
           // interacting with the pane steals terminal focus back from any
           // remote device — refit to the desktop's own size
-          fitTerminal(agent.id)
+          reclaimTerminal(agent.id)
           getTerminal(agent.id).term.focus()
         }}
         style={{

@@ -45,6 +45,7 @@ export function remoteCommandAllowed(s: AppState, command: RemoteCommand): boole
     case 'session_input':
     case 'session_key':
     case 'session_scroll':
+    case 'session_click':
     case 'session_focus':
     case 'session_watch':
     case 'session_stop':
