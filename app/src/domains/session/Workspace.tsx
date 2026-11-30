@@ -330,7 +330,7 @@ function EmptySlot({ index }: { index: number }) {
  *  and the dock — or, in Runs mode, the triage rail + session pane. */
 export function Workspace() {
   const s = useConductorSelector(x => ({ agents: x.agents, tasks: x.tasks, activeWorkspace: x.activeWorkspace, groups: x.groups, activeGroup: x.activeGroup, minimizedIds: x.minimizedIds, newSessionOpen: x.newSessionOpen, newSessionCwd: x.newSessionCwd, workMode: x.settings.workMode ?? 'tabs', brainConfigured: brainOn(x.settings) }), shallowEqualIgnoringOutput)
-  const { focusTab, activateGroup, closeGroup, openNewSession, closeNewSession, restoreSession, setRowSplit, setColSplit, updateSettings } = useActions()
+  const { focusTab, activateGroup, closeGroup, openNewSession, closeNewSession, restoreSession, setRowSplit, setColSplit, updateSettings, dismissNeeds } = useActions()
   const runsMode = s.workMode === 'runs'
   const [tabMenu, setTabMenu] = useState<TabMenuState | null>(null)
   const closeTabMenu = useCallback(() => setTabMenu(null), [])
@@ -406,18 +406,39 @@ export function Workspace() {
   // The dot IS the status now (no text label): its color encodes the lifecycle
   // state, and it blinks in two cases — amber/red pulse for needs-action, and a
   // sky-blue pulse while the session is actively streaming a response.
+  // A pulsing needs-action / attention dot is also its own dismiss button: a
+  // click waves the flag off without focusing the tab or answering anything.
+  const dismissDot = (a: Agent) => (e: MouseEvent) => {
+    e.stopPropagation()
+    e.preventDefault()
+    dismissNeeds(a.id)
+  }
   const tabDot = (a: Agent) => {
     const flash = a.status === 'needs' || a.attention
     const responding = !flash && a.status === 'running' && !!a.responding
     const active = flash || responding
     const color = uiTint(responding ? RESPONDING_COLOR : indicatorColor(a))
-    return (
+    const dot = (
       <span style={{
         width: active ? 9 : 8, height: active ? 9 : 8, borderRadius: '50%',
         background: color, flexShrink: 0,
         animation: active ? 'cpulse 1.1s ease-in-out infinite' : 'none',
         boxShadow: active ? `0 0 7px ${color}` : 'none',
       }} />
+    )
+    if (!flash) return dot
+    return (
+      <span
+        role="button"
+        className="tab-dot-dismiss"
+        title={a.status === 'needs' ? 'Needs action. Click to dismiss' : 'Needs a look. Click to dismiss'}
+        aria-label={`Dismiss ${a.name}'s alert`}
+        onClick={dismissDot(a)}
+        onMouseDown={e => e.stopPropagation()}
+        style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 4, margin: -4, borderRadius: 6, cursor: 'pointer', flexShrink: 0 }}
+      >
+        {dot}
+      </span>
     )
   }
 
@@ -632,10 +653,15 @@ export function Workspace() {
                 onClick={() => restoreSession(a.id)}
                 onContextMenu={e => openTabMenu(e, a)}
               >
-                <span style={{
-                  width: 7, height: 7, borderRadius: '50%', background: indicatorColor(a), flexShrink: 0,
-                  animation: flash ? 'cpulse 1.1s ease-in-out infinite' : 'none',
-                }} />
+                <span
+                  title={flash ? 'Click to dismiss the alert' : undefined}
+                  onClick={flash ? dismissDot(a) : undefined}
+                  style={{
+                    width: 7, height: 7, borderRadius: '50%', background: indicatorColor(a), flexShrink: 0,
+                    animation: flash ? 'cpulse 1.1s ease-in-out infinite' : 'none',
+                    cursor: flash ? 'pointer' : undefined,
+                  }}
+                />
                 <span style={{ fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap' }}>{a.name}</span>
               </button>
             )

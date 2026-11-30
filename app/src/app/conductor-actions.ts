@@ -64,6 +64,7 @@ export interface ConductorActionsDeps {
   // session
   armResponseWatch: (id: string) => void
   clearFlagged: (id: string) => void
+  dismissFlagged: (id: string) => void
   launchSession: (command: string, cwd: string, nameHint?: string, typeId?: string, workspaceId?: string, opts?: { ephemeral?: boolean; autoArchive?: boolean; templateId?: string; terminalShell?: string; isolate?: boolean }) => string | null
   probeCliSession: (id: string, command: string, cwd: string, isResume: boolean) => void
   appendTail: (id: string, line: string) => void
@@ -116,7 +117,7 @@ export function createConductorActions(d: ConductorActionsDeps): ConductorAction
       disposeSessionRuntime: d.disposeSessionRuntime, launchSession: d.launchSession, probeCliSession: d.probeCliSession,
       armResponseWatch: d.armResponseWatch, appendTail: d.appendTail, clearNeeds: d.clearNeeds, bumpSettle: d.bumpSettle,
       bufferOutput: d.bufferOutput, recordTerminalSubmit: d.recordTerminalSubmit,
-      clearFlagged: d.clearFlagged, execCommand: d.execCommand,
+      clearFlagged: d.clearFlagged, dismissFlagged: d.dismissFlagged, execCommand: d.execCommand,
     }),
   }
 }

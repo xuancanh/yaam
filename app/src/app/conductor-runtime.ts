@@ -73,7 +73,7 @@ function assembleRuntimeDeps(
     makeAddonApi: addon.makeAddonApi, disposeAddon: addon.disposeAddon,
     runMaster: master.runMaster, disposeSessionRuntime: chat.disposeSessionRuntime, abortMaster: master.abortMaster,
     toolApprovals: refs.toolApprovalsRef,
-    armResponseWatch: session.armResponseWatch, clearFlagged: session.clearFlagged,
+    armResponseWatch: session.armResponseWatch, clearFlagged: session.clearFlagged, dismissFlagged: session.dismissFlagged,
     launchSession: session.launchSession, probeCliSession: session.probeCliSession,
     appendTail: session.appendTail, clearNeeds: session.clearNeeds, bumpSettle: session.bumpSettle,
     bufferOutput: session.bufferOutput, recordTerminalSubmit: session.recordTerminalSubmit,

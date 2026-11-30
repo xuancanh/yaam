@@ -53,6 +53,7 @@ export interface SessionRuntime {
   bufferOutput: (id: string, line: string) => void
   recordTerminalSubmit: (id: string, text: string) => void
   clearFlagged: (id: string) => void
+  dismissFlagged: (id: string) => void
   disposeSettle: (id: string) => void
   clearNeeds: (id: string) => void
   launchSession: (command: string, cwd: string, nameHint?: string, typeId?: string, workspaceId?: string, opts?: { ephemeral?: boolean; autoArchive?: boolean; templateId?: string; terminalShell?: string; isolate?: boolean }) => string | null
@@ -133,7 +134,7 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
     state, clock: browserClock, notify, setNeedsInput, runMonitor: runMonitorWithSubmits, taskForSession,
     masterEventRef, monitorEventRef, runWatcherRef,
   })
-  const { armResponseWatch, bumpSettle, bufferOutput, clearFlagged, disposeSettle } = settle
+  const { armResponseWatch, bumpSettle, bufferOutput, clearFlagged, dismissFlagged, disposeSettle } = settle
   const clearNeeds = (id: string) => {
     clearFlagged(id)
     dispatch(s => ({
@@ -219,7 +220,7 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
     runMonitor, disposeMonitor: (id: string) => monitor.dispose(id),
     taskForSession, pushTaskChat,
     runWatcher, disposeWatcher: (tid: string) => watcher.dispose(tid),
-    armResponseWatch, bumpSettle, bufferOutput, recordTerminalSubmit, clearFlagged, disposeSettle, clearNeeds,
+    armResponseWatch, bumpSettle, bufferOutput, recordTerminalSubmit, clearFlagged, dismissFlagged, disposeSettle, clearNeeds,
     launchSession, launchFromTemplate, spawnTaskSession, spawnSessionForTask, startTaskViaWatcher, probeCliSession,
     start() {
       settle.start()

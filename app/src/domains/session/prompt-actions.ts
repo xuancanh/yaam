@@ -19,6 +19,8 @@ export interface PromptActionsCtx {
   logEvent: (type: EventType, agentId: string | null, text: string) => void
   armResponseWatch: (id: string) => void
   clearFlagged: (id: string) => void
+  /** settle-side memory of a dismissed flag (absent in older wiring/tests) */
+  dismissFlagged?: (id: string) => void
   /** native PTY capability; defaults to the real IPC-backed port */
   port?: SessionProcessPort
 }
@@ -32,11 +34,15 @@ export interface SessionPromptActions {
   runSuggestion: (aid: string, suggestionId: string) => void
   /** clear a session's suggestions and record the dismissal */
   dismissSuggestions: (aid: string) => void
+  /** the user waved off a needs-action / attention flag without answering:
+   *  stop the pulse, resolve its card, and keep the same prompt from
+   *  re-flagging while it stays on screen */
+  dismissNeeds: (aid: string) => void
 }
 
 export function useSessionPromptActions(ctx: PromptActionsCtx): SessionPromptActions {
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  return useMemo(() => createSessionPromptActions(ctx), [ctx.stateRef, ctx.flash, ctx.logEvent, ctx.armResponseWatch, ctx.clearFlagged, ctx.port])
+  return useMemo(() => createSessionPromptActions(ctx), [ctx.stateRef, ctx.flash, ctx.logEvent, ctx.armResponseWatch, ctx.clearFlagged, ctx.dismissFlagged, ctx.port])
 }
 
 /** The prompt-answer actions as a plain factory (no React), for unit testing. */
@@ -138,6 +144,27 @@ export function createSessionPromptActions(ctx: PromptActionsCtx): SessionPrompt
       }, event, { sessionId: aid, taskId: event.taskId }), 'patterns', `when "${(agent.summary || agent.task || agent.name).slice(0, 90)}" → user ran "${sug.label}" (${sug.send.slice(0, 80)})`))
       flash(`Sent “${sug.label}”`)
       logEvent('route', aid, `Ran suggestion · ${sug.label}`)
+    },
+
+    dismissNeeds: aid => {
+      const agent = stateRef.current.agents.find(a => a.id === aid)
+      if (!agent || (agent.status !== 'needs' && !agent.attention)) return
+      const flagged = agent.status === 'needs'
+      ctx.dismissFlagged?.(aid)
+      const event = createSessionActivity(stateRef.current, aid, {
+        category: 'decision', actor: 'user', kind: 'dismiss', text: flagged ? 'Dismissed needs action' : 'Dismissed attention',
+      })
+      dispatch(s => withActivityTargets({
+        ...s,
+        agents: s.agents.map(a => a.id === aid
+          ? { ...a, attention: false, ...(a.status === 'needs' ? { status: 'running' as const, escReason: undefined, actionNeeded: undefined, suggestions: undefined } : {}) }
+          : a),
+        messages: flagged
+          ? s.messages.map(m => (m.escFor === aid && m.esc && !m.esc.resolved ? { ...m, esc: { ...m.esc, resolved: true, choice: 'dismissed' } } : m))
+          : s.messages,
+        notifications: s.notifications.map(n => (n.agentId === aid && !n.read ? { ...n, read: true } : n)),
+        harnessLog: flagged ? resolveDecision(s.harnessLog, { kind: 'needs_input', agentId: aid }, 'dismissed') : s.harnessLog,
+      }, event, { sessionId: aid, taskId: event.taskId }))
     },
 
     dismissSuggestions: aid => {

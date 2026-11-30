@@ -686,6 +686,8 @@ button {
   overflow: hidden;
 }
 .tab-btn > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.tab-btn > .tab-dot-dismiss { overflow: visible; }
+.tab-dot-dismiss:hover { background: var(--line2); }
 .tab-btn:hover {
   background: var(--panel2);
 }

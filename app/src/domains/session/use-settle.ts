@@ -43,6 +43,9 @@ export interface SettleApi {
   bufferOutput: (id: string, line: string) => void
   /** drop a session's last-flagged question (user answered/handled it) */
   clearFlagged: (id: string) => void
+  /** the user dismissed the flag: don't raise it again for the prompt still
+   *  on screen (a new or returning prompt flags as usual) */
+  dismissFlagged: (id: string) => void
   /** tear down all settle state + timer for a session */
   disposeSettle: (id: string) => void
 }
@@ -78,6 +81,8 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
     return i < 0 ? log : log.slice(i) // trimmed past the mark: everything left is new
   }
   const lastFlagged = new Map<string, string>()
+  // question the user dismissed per session, suppressed until it leaves the screen
+  const dismissed = new Map<string, string>()
   // Plain terminals accumulate decoded lines here. Long-running output is
   // forwarded in bounded checkpoints; settle always sends one final snapshot.
   const outputBuffers = new Map<string, string[]>()
@@ -226,7 +231,7 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
       : detectPrompt(content, alt)
 
     if (promptDetected) {
-      const already = agent.status === 'needs' && lastFlagged.get(id) === question
+      const already = (agent.status === 'needs' && lastFlagged.get(id) === question) || dismissed.get(id) === question
       if (!already) {
         lastFlagged.set(id, question)
         // take scanner ownership only when the flag will actually be applied —
@@ -251,6 +256,8 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
       outputBuffers.delete(id) // the prompt note above carries the relevant screen
       return
     }
+
+    dismissed.delete(id) // the dismissed prompt is gone: the next one counts
 
     // prompt gone (or the session is generating again) — it was answered.
     // Only auto-clear flags the scanner set itself: a monitor/watcher flag is
@@ -336,7 +343,12 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
     scheduleOutputCheckpoint(id)
   }
 
-  const clearFlagged = (id: string) => { lastFlagged.delete(id); clearNeedsFlagSource(id) }
+  const clearFlagged = (id: string) => { lastFlagged.delete(id); dismissed.delete(id); clearNeedsFlagSource(id) }
+  const dismissFlagged = (id: string) => {
+    const q = lastFlagged.get(id)
+    if (q !== undefined) dismissed.set(id, q)
+    clearNeedsFlagSource(id)
+  }
   const disposeSettle = (id: string) => {
     dropStructuredSignals(id)
     settle.get(id)?.timer.dispose()
@@ -345,6 +357,7 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
     armTimers.delete(id)
     armed.delete(id)
     lastFlagged.delete(id)
+    dismissed.delete(id)
     clearNeedsFlagSource(id)
     outputBuffers.delete(id)
     outputTimers.get(id)?.dispose()
@@ -378,7 +391,7 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
           screen.find(l => QUESTION_MARK_LINE_RE.test(l.trim())) ||
           screen[screen.length - 1]
         ).trim()
-        if (lastFlagged.get(a.id) === question) continue
+        if (lastFlagged.get(a.id) === question || dismissed.get(a.id) === question) continue
         lastFlagged.set(a.id, question)
         // the scan runs only for status 'running' above, so this flag is
         // always applied — record scanner ownership (see onSettle)
@@ -398,6 +411,8 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
             `A dialog was detected on the session's screen (already flagged as needing input):\n${untrustedBlock(screen.slice(-14).join('\n'), a.name)}\n\n` +
             'This needs the user — report_to_master with what it is asking, including the options if it is a menu.')
         }
+      } else if (dismissed.delete(a.id)) {
+        lastFlagged.delete(a.id) // the dismissed dialog is gone: the next one counts
       } else if (a.status === 'needs' && isScannerNeedsFlag(a.id)) {
         // dialog gone — but only retract a flag this scanner raised itself
         lastFlagged.delete(a.id)
@@ -413,7 +428,7 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
   }
 
   return {
-    armResponseWatch, bumpSettle, bufferOutput, clearFlagged, disposeSettle,
+    armResponseWatch, bumpSettle, bufferOutput, clearFlagged, dismissFlagged, disposeSettle,
     start() { scan ??= clock.setInterval(scanTui, 4000) },
     dispose() {
       scan?.dispose(); scan = undefined
@@ -421,7 +436,7 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
       for (const timer of outputTimers.values()) timer.dispose()
       for (const timer of armTimers.values()) timer.dispose()
       armTimers.clear()
-      settle.clear(); armed.clear(); lastFlagged.clear(); outputBuffers.clear(); outputTimers.clear(); lastOutputKey.clear(); lastFinalKey.clear(); checkpointDelay.clear(); lastCheckpointKey.clear(); streaming.clear()
+      settle.clear(); armed.clear(); lastFlagged.clear(); dismissed.clear(); outputBuffers.clear(); outputTimers.clear(); lastOutputKey.clear(); lastFinalKey.clear(); checkpointDelay.clear(); lastCheckpointKey.clear(); streaming.clear()
       resetNeedsFlagSources()
       resetStructuredSignals()
     },

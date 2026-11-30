@@ -86,4 +86,24 @@ describe('createSessionPromptActions', () => {
     createSessionPromptActions(ctx(port)).approve('a1')
     expect(port.writeSession).not.toHaveBeenCalled()
   })
+
+  it('dismissNeeds clears the flag and its card without touching the terminal', () => {
+    useAppStore.setState({ notifications: [{ id: 'n1', agentId: 'a1', read: false }] } as unknown as Partial<AppState>)
+    const port = fakePort()
+    const c = { ...ctx(port), dismissFlagged: vi.fn() }
+    createSessionPromptActions(c).dismissNeeds('a1')
+    expect(port.writeSession).not.toHaveBeenCalled()
+    expect(c.dismissFlagged).toHaveBeenCalledWith('a1')
+    expect(get('a1')?.status).toBe('running')
+    expect(get('a1')?.attention).toBe(false)
+    const m = useAppStore.getState().messages[0] as unknown as { esc: { resolved: boolean; choice?: string } }
+    expect(m.esc).toMatchObject({ resolved: true, choice: 'dismissed' })
+    expect(useAppStore.getState().notifications[0].read).toBe(true)
+  })
+
+  it('dismissNeeds on an attention-only session keeps its status', () => {
+    useAppStore.setState({ agents: [agent({ status: 'idle', attention: true })], notifications: [] } as unknown as Partial<AppState>)
+    createSessionPromptActions(ctx(fakePort())).dismissNeeds('a1')
+    expect(get('a1')).toMatchObject({ status: 'idle', attention: false })
+  })
 })

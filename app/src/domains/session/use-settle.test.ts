@@ -124,6 +124,32 @@ describe('createSessionSettle', () => {
     tui.alt.delete('a1'); tui.screens.delete('a1')
   })
 
+  it('a dismissed prompt stays dismissed while on screen, and the next one flags again', () => {
+    tui.alt.add('a1')
+    tui.screens.set('a1', ['Do you want to proceed?', '❯ 1. Yes', '  2. No'])
+    const h = harness([agent()])
+    h.rt.bumpSettle('a1')
+    h.clock.advance(3000) // settle flags it
+    expect(h.deps.setNeedsInput).toHaveBeenCalledTimes(1)
+    // the user dismisses it: the store goes back to running
+    h.rt.dismissFlagged('a1')
+    h.state.update(s => ({ ...s, agents: s.agents.map(a => ({ ...a, status: 'running' as const })) }))
+    h.rt.start()
+    h.rt.bumpSettle('a1')
+    h.clock.advance(4000) // both the settle check and the TUI scan see it again
+    expect(h.deps.setNeedsInput).toHaveBeenCalledTimes(1)
+    // it leaves the screen, then the same question comes back: a real new prompt
+    tui.screens.set('a1', ['working on it'])
+    h.rt.bumpSettle('a1')
+    h.clock.advance(4000)
+    tui.screens.set('a1', ['Do you want to proceed?', '❯ 1. Yes', '  2. No'])
+    h.rt.bumpSettle('a1')
+    h.clock.advance(4000)
+    expect(h.deps.setNeedsInput).toHaveBeenCalledTimes(2)
+    h.rt.dispose()
+    tui.alt.delete('a1'); tui.screens.delete('a1')
+  })
+
   it('the TUI scan leaves a monitor-set flag alone when no dialog matches', () => {
     tui.alt.add('a1')
     tui.screens.set('a1', ['some output', 'more output'])
