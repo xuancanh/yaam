@@ -18,7 +18,7 @@ export interface RemoteInfo {
 /** One action a paired phone asked the desktop to perform. */
 export interface RemoteCommand {
   /** master_send · chat_send · task_chat · task_move · task_start ·
-   *  session_input · session_key · prompt_answer · prompt_approve · prompt_deny ·
+   *  session_input · session_key · session_scroll · session_click · prompt_answer · prompt_approve · prompt_deny ·
    *  session_stop · session_resume · approve_master · approve_chat ·
    *  workspace_switch */
   kind: string
@@ -26,6 +26,8 @@ export interface RemoteCommand {
   agent_id: string
   text: string
   ok: boolean
+  /** server-populated authenticated device id (used to scope multi-phone focus) */
+  device_id?: string
 }
 
 /** A device awaiting the user's explicit pairing approval. */

@@ -20,7 +20,7 @@ import {
   remotePush, remotePushCount, remoteRespond, remoteSetDevices, remoteStart, remoteStop, remoteWaitCommands, writeSession,
 } from '../../core/native'
 import type { RemoteCommand } from '../../core/native'
-import { appClickInput, appScrollInput, appScrolls, isAppCursorMode, reclaimTerminal, remoteResize, serializeScreen, terminalSize } from '../../core/terminals'
+import { appClickInput, appScrollInput, appScrolls, isAppCursorMode, reclaimTerminal, remoteResize, repaintSession, serializeScreen, terminalSize } from '../../core/terminals'
 import { confirmAction } from '../../components/Confirm'
 import { b64ToBytes, extractFileText } from '../../shared/filetext'
 import { buildRemoteSnapshot } from './snapshot'
@@ -215,17 +215,25 @@ export function RemoteCompanion() {
     let wasActive = false
     let lastPublished = ''
     // Sessions a phone is viewing whose LIVE byte stream is down (session_focus
-    // with snap:true). The phone's terminal normally rides /api/term; the
-    // serialized screen is only its fallback, so nobody else pays for it, and
-    // a healthy live view does not either (a serialize on every publish was
-    // both desktop typing lag and a full phone re-render per push).
-    const focusedRemote = new Set<string>()
-    // PTYs sized to a phone (fit mode). A phone that vanishes (tab killed,
-    // network gone) never sends session_blur, so these are handed back to
-    // the desktop's own size once no phone is connected.
-    const resizedByPhone = new Set<string>()
+    // with snap:true), keyed per device so one phone blurring never breaks another.
+    const focusedRemote = new Map<string, Set<string>>()
+    // PTYs sized to a phone (fit mode), keyed per device so multi-phone viewers
+    // only reclaim back to desktop width once the LAST phone blurs.
+    const resizedByPhone = new Map<string, Set<string>>()
+    const addOwner = (m: Map<string, Set<string>>, id: string, dev: string) => {
+      let set = m.get(id)
+      if (!set) { set = new Set(); m.set(id, set) }
+      set.add(dev)
+    }
+    const delOwner = (m: Map<string, Set<string>>, id: string, dev: string): boolean => {
+      const set = m.get(id)
+      if (!set) return true
+      set.delete(dev)
+      if (set.size === 0) { m.delete(id); return true }
+      return false
+    }
     const snapTermFor = (id: string): TermSnap =>
-      (focusedRemote.has(id) ? termFor(id) : { data: '', ...termSize(id) })
+      ((focusedRemote.get(id)?.size ?? 0) > 0 ? termFor(id) : { data: '', ...termSize(id) })
     // sessions whose structured flow a phone has open (session_watch); the
     // flow ring lives outside the store, so its changes schedule a publish
     const watched = new Map<string, () => void>()
@@ -277,10 +285,15 @@ export function RemoteCompanion() {
       for (const a of fresh.slice(0, MAX_ALERTS_AT_ONCE)) void remotePush(a).catch(() => {})
     }
 
-    const publish = () => {
+    const publish = (forceCheck = false) => {
       if (dead) return
-      // skip snapshot building entirely while no phone is connected, or the
-      // desktop pays that tax on every store change for nobody
+      // When idle (no phone connected), skip calling remoteActive() 5x/sec on
+      // every desktop store mutation — the 800ms presence poll detects new
+      // connections and invokes publish(true).
+      if (!wasActive && !forceCheck) {
+        checkAlerts()
+        return
+      }
       void remoteActive().then(active => {
         if (dead) return
         if (!active || !wasActive) lastPublished = '' // a reconnecting phone needs a send
@@ -317,7 +330,7 @@ export function RemoteCompanion() {
         // reaches the fresh server before hydration would read as unpaired
         // and get bounced back to the pairing screen
         void remoteSetDevices(cur.remoteDevices ?? [])
-        publish()
+        publish(true)
       })
       .catch(e => {
         console.error('[yaam] remote companion failed to start:', e)
@@ -384,22 +397,30 @@ export function RemoteCompanion() {
         // snapshots start carrying this session's serialized screen (the
         // fallback for its live byte stream)
         case 'session_focus': {
+          const dev = c.device_id || '_default'
           try {
-            const d = JSON.parse(c.text || '{}') as { rows?: number; cols?: number; snap?: boolean; mirror?: boolean }
+            const d = JSON.parse(c.text || '{}') as { rows?: number; cols?: number; snap?: boolean; mirror?: boolean; repaint?: boolean }
             // older phones send no flag and only ever relied on the snapshot
-            if (d.snap === false) focusedRemote.delete(c.id)
-            else focusedRemote.add(c.id)
+            if (d.snap === false) delOwner(focusedRemote, c.id, dev)
+            else addOwner(focusedRemote, c.id, dev)
             // mirror: the phone renders the desktop's own layout and pans, so
             // the desktop keeps (or takes back) its size instead of yielding
-            if (d.mirror) { reclaimTerminal(c.id); resizedByPhone.delete(c.id) }
-            else if (d.rows && d.cols) { remoteResize(c.id, d.rows, d.cols); resizedByPhone.add(c.id) }
-          } catch { focusedRemote.add(c.id) }
+            if (d.mirror) {
+              if (delOwner(resizedByPhone, c.id, dev)) reclaimTerminal(c.id)
+              if (d.repaint && appScrolls(c.id)) repaintSession(c.id)
+            } else if (d.rows && d.cols) {
+              remoteResize(c.id, d.rows, d.cols)
+              addOwner(resizedByPhone, c.id, dev)
+              if (d.repaint && appScrolls(c.id)) repaintSession(c.id)
+            }
+          } catch { addOwner(focusedRemote, c.id, dev) }
           return
         }
         case 'session_blur': {
-          focusedRemote.delete(c.id)
-          resizedByPhone.delete(c.id)
-          return reclaimTerminal(c.id) // desktop reclaims its size
+          const dev = c.device_id || '_default'
+          delOwner(focusedRemote, c.id, dev)
+          if (delOwner(resizedByPhone, c.id, dev)) return reclaimTerminal(c.id)
+          return
         }
         case 'session_watch': {
           if (!watched.has(c.id)) watched.set(c.id, onFlow(c.id, schedule))
@@ -460,7 +481,7 @@ export function RemoteCompanion() {
           // Not for scrolls and taps: their effect is the app redrawing over
           // the live terminal stream, and a full snapshot per scroll step had
           // the phone re-parsing and re-rendering the whole app mid-gesture.
-          if (cs.some(c => c.kind !== 'session_scroll' && c.kind !== 'session_click')) setTimeout(publish, 60)
+          if (cs.some(c => c.kind !== 'session_scroll' && c.kind !== 'session_click')) setTimeout(() => publish(true), 60)
         } catch {
           await new Promise(r => setTimeout(r, POLL_MS)) // server restarting
         }
@@ -482,10 +503,10 @@ export function RemoteCompanion() {
           for (const off of watched.values()) off()
           watched.clear()
           focusedRemote.clear()
-          for (const id of resizedByPhone) reclaimTerminal(id)
+          for (const id of resizedByPhone.keys()) reclaimTerminal(id)
           resizedByPhone.clear()
         } else if (!wasActive) {
-          publish()
+          publish(true)
         }
       }).catch(() => {})
     }, POLL_MS)
@@ -499,7 +520,7 @@ export function RemoteCompanion() {
       window.removeEventListener('keydown', onInput, true)
       window.removeEventListener('pointerdown', onInput, true)
       for (const off of watched.values()) off()
-      for (const id of resizedByPhone) reclaimTerminal(id) // the remote is going away
+      for (const id of resizedByPhone.keys()) reclaimTerminal(id) // the remote is going away
       clearInterval(poll)
       void remoteStop()
       dispatch(s => (s.remoteInfo ? { ...s, remoteInfo: null } : s))
