@@ -20,7 +20,7 @@ import {
   remotePush, remotePushCount, remoteRespond, remoteSetDevices, remoteStart, remoteStop, remoteWaitCommands, writeSession,
 } from '../../core/native'
 import type { RemoteCommand } from '../../core/native'
-import { appScrollInput, appScrolls, fitTerminal, remoteResize, serializeScreen, terminalSize } from '../../core/terminals'
+import { appClickInput, appScrollInput, appScrolls, isAppCursorMode, reclaimTerminal, remoteResize, serializeScreen, terminalSize } from '../../core/terminals'
 import { confirmAction } from '../../components/Confirm'
 import { b64ToBytes, extractFileText } from '../../shared/filetext'
 import { buildRemoteSnapshot } from './snapshot'
@@ -148,10 +148,27 @@ export function RemoteCompanion() {
   /** pairing requests already showing a dialog — never double-prompt */
   const prompted = useRef(new Set<string>())
 
+  const startedRef = useRef(false)
+
   // keep the server's device set in sync with the persisted copy (revokes too)
   useEffect(() => {
     if (enabled) void remoteSetDevices(devices ?? [])
   }, [enabled, devices])
+
+  // hot-swap the URL token in place without restarting the HTTP listener or
+  // dropping active SSE/terminal streams (`remote_start` updates the token when
+  // the server is already running)
+  useEffect(() => {
+    if (!enabled || !startedRef.current || !tokenKey) return
+    void remoteStart(undefined, tokenKey)
+      .then(info => {
+        dispatch(s => ({ ...s, remoteInfo: info }))
+        if (useAppStore.getState().settings.remoteToken !== info.token) {
+          actionsRef.current.updateSettings({ remoteToken: info.token, remoteTokenAt: Date.now() })
+        }
+      })
+      .catch(() => {})
+  }, [enabled, tokenKey])
 
   // auto-rotation: mint a fresh token once the user-chosen period elapses.
   // Updating the setting restarts the server on the new token; paired devices
@@ -274,6 +291,7 @@ export function RemoteCompanion() {
     void remoteStart(undefined, useAppStore.getState().settings.remoteToken)
       .then(info => {
         if (dead) return
+        startedRef.current = true
         dispatch(s => ({ ...s, remoteInfo: info }))
         const cur = useAppStore.getState().settings
         if (cur.remoteToken !== info.token) {
@@ -318,7 +336,13 @@ export function RemoteCompanion() {
         // newline does not submit early
         case 'session_input': return c.text.includes('\n') ? a.sendPrompt(c.id, c.text, 'Sent a prompt from the phone') : a.sendInput(c.id, c.text)
         case 'session_key': {
-          const seq = REMOTE_KEY_BYTES[c.text]
+          // Arrow keys respect DECCKM (application cursor mode): TUIs expect
+          // SS3 (`\x1bOA`) instead of CSI (`\x1b[A`) when DECCKM is active.
+          const arrowDir: Record<string, string> = { up: 'A', down: 'B', right: 'C', left: 'D' }
+          const dir = arrowDir[c.text]
+          const seq = dir
+            ? `\x1b${isAppCursorMode(c.id) ? 'O' : '['}${dir}`
+            : REMOTE_KEY_BYTES[c.text]
           if (seq) void writeSession(c.id, seq).catch(() => {})
           return
         }
@@ -326,6 +350,15 @@ export function RemoteCompanion() {
         case 'session_scroll': {
           const seq = appScrollInput(c.id, Number(c.text))
           if (seq) void writeSession(c.id, seq).catch(() => {})
+          return
+        }
+        // a phone tap on a mouse-reporting TUI: click its button
+        case 'session_click': {
+          try {
+            const d = JSON.parse(c.text || '{}') as { col?: number; row?: number }
+            const seq = d.col && d.row ? appClickInput(c.id, d.col, d.row) : null
+            if (seq) void writeSession(c.id, seq).catch(() => {})
+          } catch { /* malformed */ }
           return
         }
         case 'prompt_answer': return a.answerPrompt(c.id, Number(c.text))
@@ -342,7 +375,7 @@ export function RemoteCompanion() {
             else focusedRemote.add(c.id)
             // mirror: the phone renders the desktop's own layout and pans, so
             // the desktop keeps (or takes back) its size instead of yielding
-            if (d.mirror) { fitTerminal(c.id); resizedByPhone.delete(c.id) }
+            if (d.mirror) { reclaimTerminal(c.id); resizedByPhone.delete(c.id) }
             else if (d.rows && d.cols) { remoteResize(c.id, d.rows, d.cols); resizedByPhone.add(c.id) }
           } catch { focusedRemote.add(c.id) }
           return
@@ -350,7 +383,7 @@ export function RemoteCompanion() {
         case 'session_blur': {
           focusedRemote.delete(c.id)
           resizedByPhone.delete(c.id)
-          return fitTerminal(c.id) // desktop reclaims its size
+          return reclaimTerminal(c.id) // desktop reclaims its size
         }
         case 'session_watch': {
           if (!watched.has(c.id)) watched.set(c.id, onFlow(c.id, schedule))
@@ -407,8 +440,11 @@ export function RemoteCompanion() {
           // queue, so apply them rather than drop the phone's taps
           for (const c of cs) applyCommand(c)
           if (dead) return
-          // republish right away so the phone sees its own action reflected
-          if (cs.length) setTimeout(publish, 60)
+          // republish right away so the phone sees its own action reflected.
+          // Not for scrolls and taps: their effect is the app redrawing over
+          // the live terminal stream, and a full snapshot per scroll step had
+          // the phone re-parsing and re-rendering the whole app mid-gesture.
+          if (cs.some(c => c.kind !== 'session_scroll' && c.kind !== 'session_click')) setTimeout(publish, 60)
         } catch {
           await new Promise(r => setTimeout(r, POLL_MS)) // server restarting
         }
@@ -430,7 +466,7 @@ export function RemoteCompanion() {
           for (const off of watched.values()) off()
           watched.clear()
           focusedRemote.clear()
-          for (const id of resizedByPhone) fitTerminal(id)
+          for (const id of resizedByPhone) reclaimTerminal(id)
           resizedByPhone.clear()
         } else if (!wasActive) {
           publish()
@@ -440,19 +476,20 @@ export function RemoteCompanion() {
 
     return () => {
       dead = true
+      startedRef.current = false
       if (throttle) clearTimeout(throttle)
       unsub()
       clearInterval(pushTimer)
       window.removeEventListener('keydown', onInput, true)
       window.removeEventListener('pointerdown', onInput, true)
       for (const off of watched.values()) off()
-      for (const id of resizedByPhone) fitTerminal(id) // the remote is going away
+      for (const id of resizedByPhone) reclaimTerminal(id) // the remote is going away
       clearInterval(poll)
       void remoteStop()
       dispatch(s => (s.remoteInfo ? { ...s, remoteInfo: null } : s))
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, tokenKey])
+  }, [enabled])
 
   return null
 }

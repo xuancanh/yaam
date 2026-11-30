@@ -470,8 +470,8 @@ export function SettingsView() {
                   key={s.settings.remoteToken ?? ''}
                   className="mono"
                   defaultValue={s.settings.remoteToken ?? ''}
-                  placeholder="URL token"
-                  onBlur={e => { const v = e.target.value.trim(); if (v.length >= 8 && v !== s.settings.remoteToken) updateSettings({ remoteToken: v, remoteTokenAt: Date.now() }) }}
+                  placeholder="URL token (24–128 chars)"
+                  onBlur={e => { const v = e.target.value.trim(); if (v.length >= 24 && v.length <= 128 && v !== s.settings.remoteToken) updateSettings({ remoteToken: v, remoteTokenAt: Date.now() }) }}
                   style={{ ...FIELD_STYLE, flex: 1 }}
                 />
                 <button

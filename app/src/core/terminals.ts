@@ -8,7 +8,7 @@ import { SerializeAddon } from '@xterm/addon-serialize'
 import { WebglAddon } from '@xterm/addon-webgl'
 import '@xterm/xterm/css/xterm.css'
 import { onSessionData, openExternal, resizeSession, writeSession } from './native'
-import { filePathMatches, urlLinksAt } from './terminal-links'
+import { filePathMatches, oscLinkTarget, urlLinksAt } from './terminal-links'
 import { TerminalInputBuffer } from './terminal-input'
 import { runTerminalSearch } from './terminal-search'
 
@@ -193,6 +193,18 @@ export function getTerminal(
       // it nudge any foreground below 4.5:1 contrast until it's readable
       // (VS Code ships the same value).
       minimumContrastRatio: 4.5,
+      // OSC 8 hyperlinks (Claude Code wraps URLs and paths in them) win over
+      // the link providers below; without this, xterm's default confirm() +
+      // window.open() made ⌘-click on them do nothing
+      linkHandler: {
+        allowNonHttpProtocols: true,
+        activate(ev, uri) {
+          if (!(ev.ctrlKey || ev.metaKey)) return
+          const target = oscLinkTarget(uri)
+          if (target?.kind === 'file') entries.get(id)?.onOpenFile?.(target.path)
+          else if (target && (ev.altKey || !linkInterceptor?.(id, target.url))) void openExternal(target.url)
+        },
+      },
     })
     const fit = new FitAddon()
     term.loadAddon(fit)
@@ -363,13 +375,52 @@ export function encodeAppScroll(
   return `\x1b${m.appCursor ? 'O' : '['}${lines < 0 ? 'A' : 'B'}`.repeat(n)
 }
 
+/** Whether the session's xterm currently has DECCKM (application cursor keys)
+ *  enabled — TUIs like vim, less, and opencode expect SS3 (`\x1bOA`) instead
+ *  of CSI (`\x1b[A`) for arrow keys when this mode is active. */
+export function isAppCursorMode(id: string): boolean {
+  return entries.get(id)?.term.modes.applicationCursorKeysMode ?? false
+}
+
+/** Bytes for a remote tap at 1-based cell (`col`, `row`): a left-button
+ *  press and release in the app's mouse protocol, so TUI buttons a phone taps
+ *  work like a desktop click. Null when the app is not tracking the mouse. */
+export function appClickInput(id: string, col: number, row: number): string | null {
+  const term = entries.get(id)?.term
+  if (!term || term.modes.mouseTrackingMode === 'none') return null
+  const encoding = (term as unknown as { _core?: { coreMouseService?: { activeEncoding?: string } } })
+    ._core?.coreMouseService?.activeEncoding ?? 'SGR'
+  return encodeAppClick({ tracking: term.modes.mouseTrackingMode, encoding, cols: term.cols, rows: term.rows }, col, row)
+}
+
+/** Pure encoder behind appClickInput. X10 tracking reports presses only. */
+export function encodeAppClick(
+  m: { tracking: string; encoding: string; cols: number; rows: number },
+  col: number, row: number,
+): string {
+  const c = Math.max(1, Math.min(m.cols, Math.round(col)))
+  const r = Math.max(1, Math.min(m.rows, Math.round(row)))
+  if (m.encoding === 'SGR') {
+    const press = `\x1b[<0;${c};${r}M`
+    return m.tracking === 'x10' ? press : press + `\x1b[<0;${c};${r}m`
+  }
+  const at = (btn: number) => `\x1b[M${String.fromCharCode(32 + btn, 32 + Math.min(c, 223), 32 + Math.min(r, 223))}`
+  return m.tracking === 'x10' ? at(0) : at(0) + at(3)
+}
+
+/** Sessions whose size a remote device (the phone, in fit mode) owns. */
+const remoteSized = new Set<string>()
+
 /** A remote device takes terminal focus: size BOTH the desktop xterm and the
  *  PTY to the remote's dimensions so every device renders the same layout.
- *  The desktop steals focus back simply by fitting again (pane interaction,
- *  layout change, or an explicit remote blur). */
+ *  Routine desktop refits (layout changes, pane remounts) leave that size
+ *  alone; only reclaimTerminal (clicking the pane, the remote leaving) takes
+ *  it back. They used to snap the PTY back to the desktop's size behind the
+ *  phone's back, which left the phone with a mis-sized, half-empty screen. */
 export function remoteResize(id: string, rows: number, cols: number) {
   const entry = entries.get(id)
   if (!entry) return
+  remoteSized.add(id)
   const r = Math.min(120, Math.max(8, Math.round(rows)))
   const c = Math.min(400, Math.max(20, Math.round(cols)))
   try { entry.term.resize(c, r) } catch { /* not attached yet */ }
@@ -462,10 +513,17 @@ export function terminalSize(id: string): { rows: number; cols: number } | null 
   return term ? { rows: term.rows, cols: term.cols } : null
 }
 
-/** Fit xterm to its container and propagate the resulting size to the PTY. */
+/** The desktop takes a session's size back from a remote device. */
+export function reclaimTerminal(id: string) {
+  remoteSized.delete(id)
+  fitTerminal(id)
+}
+
+/** Fit xterm to its container and propagate the resulting size to the PTY,
+ *  unless a remote device currently owns the size. */
 export function fitTerminal(id: string) {
   const entry = entries.get(id)
-  if (!entry || !entry.term.element) return
+  if (!entry || !entry.term.element || remoteSized.has(id)) return
   // a mid-unmount ResizeObserver tick measures 0 height — fitting then would
   // clamp the terminal to one row and wreck the viewport (measure the host
   // container: the xterm element itself sizes from the last fit)
@@ -569,4 +627,5 @@ export function disposeTerminal(id: string) {
     entry.term.dispose()
     entries.delete(id)
   }
+  remoteSized.delete(id)
 }
