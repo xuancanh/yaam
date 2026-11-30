@@ -33,10 +33,24 @@ function b64Bytes(data: string): Uint8Array {
 // Memoized: in live mode the terminal drives itself from its own /api/term SSE,
 // so a whole-tree re-render on every state snapshot must not re-run this body.
 const BASE_FONT = 11
+const MIN_FONT = 8
+const MAX_FONT = 18
 const LINE_HEIGHT = 1.25
 const MIRROR_KEY = 'yaam-remote-term-mirror'
+const FONT_KEY = 'yaam-remote-term-font'
 function savedMirror(): boolean {
   try { return localStorage.getItem(MIRROR_KEY) === '1' } catch { return false }
+}
+export function savedTermFont(): number {
+  try {
+    const n = Number(localStorage.getItem(FONT_KEY))
+    return Number.isFinite(n) && n >= MIN_FONT && n <= MAX_FONT ? Math.round(n) : BASE_FONT
+  } catch { return BASE_FONT }
+}
+export function saveTermFont(size: number): number {
+  const clamped = Math.max(MIN_FONT, Math.min(MAX_FONT, Math.round(size)))
+  try { localStorage.setItem(FONT_KEY, String(clamped)) } catch { /* private mode */ }
+  return clamped
 }
 
 /** `cols`/`rows` are the desktop terminal's size from the snapshot. In FIT
@@ -44,14 +58,25 @@ function savedMirror(): boolean {
  *  the desktop pane shrinks with it). In MIRROR mode the phone adopts the
  *  desktop's size and pans sideways, so watching never disturbs the desktop
  *  layout or the TUI running in it. */
-export const TerminalView = memo(function TerminalView({ sessionId, data, cols, rows, appScroll }: {
+export const TerminalView = memo(function TerminalView({ sessionId, data, cols, rows, appScroll, copyMode, fontSize, onFontSize }: {
   sessionId: string; data: string; cols: number; rows?: number
   /** from the desktop: a full-screen TUI / mouse-reporting app, which has no
    *  scrollback here; a drag asks the app itself to scroll */
   appScroll?: 'mouse' | 'keys'
+  /** when true, yield touch events so native mobile text selection & copy work */
+  copyMode?: boolean
+  /** user-chosen base font size in Fit mode (8–18px) */
+  fontSize?: number
+  onFontSize?: (next: number) => void
 }) {
   const appScrollRef = useRef(appScroll)
   appScrollRef.current = appScroll
+  const copyModeRef = useRef(Boolean(copyMode))
+  copyModeRef.current = Boolean(copyMode)
+  const baseFontRef = useRef(fontSize ?? savedTermFont())
+  baseFontRef.current = fontSize ?? savedTermFont()
+  const onFontSizeRef = useRef(onFontSize)
+  onFontSizeRef.current = onFontSize
   const hostRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
   const lastRef = useRef<string>('')
@@ -80,7 +105,7 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
     const term = new Terminal({
       disableStdin: true,
       cursorBlink: false,
-      fontSize: BASE_FONT,
+      fontSize: baseFontRef.current,
       lineHeight: LINE_HEIGHT,
       fontFamily: "'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, monospace",
       scrollback: 600,
@@ -209,7 +234,7 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
             requestAnimationFrame(shrink)
           }
         } else {
-          if (term.options.fontSize !== BASE_FONT) term.options.fontSize = BASE_FONT
+          if (term.options.fontSize !== baseFontRef.current) term.options.fontSize = baseFontRef.current
           fitPhone()
         }
         term.scrollToBottom()
@@ -247,6 +272,9 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
     const MAX_V = 7 // px per ms
     let tracking = false
     let activePointer: number | null = null
+    const pointers = new Map<number, { x: number; y: number }>()
+    let pinchStartDist = 0
+    let pinchStartFont = BASE_FONT
     let downAt = 0
     let axis: 'x' | 'y' | null = null
     let startX = 0
@@ -379,8 +407,23 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
       vel *= Math.pow(DECEL, dt)
       raf = requestAnimationFrame(appFling)
     }
+    const pinchDist = (): number => {
+      const pts = Array.from(pointers.values())
+      if (pts.length < 2) return 0
+      return Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y)
+    }
     const onDown = (e: PointerEvent) => {
-      if (e.pointerType === 'mouse') return // desktop keeps native wheel/select
+      if (e.pointerType === 'mouse' || copyModeRef.current) return // desktop / copy mode keeps native select
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
+      // Two fingers start a pinch-to-zoom font resize instead of scrolling or clicking.
+      if (pointers.size === 2) {
+        tracking = false
+        activePointer = null
+        gestureRef.current = true
+        pinchStartDist = pinchDist()
+        pinchStartFont = baseFontRef.current
+        return
+      }
       // Ignore secondary fingers so multi-touch never causes scroll jumps or
       // accidental tapClick events inside mouse-reporting TUIs.
       if (activePointer !== null) return
@@ -400,6 +443,17 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
       try { host.setPointerCapture(e.pointerId) } catch { /* unsupported */ }
     }
     const onMove = (e: PointerEvent) => {
+      if (pointers.has(e.pointerId)) pointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
+      if (pointers.size === 2 && pinchStartDist > 20) {
+        const ratio = pinchDist() / pinchStartDist
+        const next = saveTermFont(pinchStartFont * ratio)
+        if (next !== baseFontRef.current) {
+          baseFontRef.current = next
+          onFontSizeRef.current?.(next)
+          refit()
+        }
+        return
+      }
       if (!tracking || e.pointerId !== activePointer) return
       // high-rate touch screens deliver several positions per event: they all
       // feed the velocity estimate
@@ -440,7 +494,12 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
       void sendCommand({ kind: 'session_click', id: sessionId, text: JSON.stringify({ col, row }) }).catch(() => {})
     }
     const onUp = (e: PointerEvent) => {
-      if (!tracking || e.pointerId !== activePointer) return
+      pointers.delete(e.pointerId)
+      if (pointers.size < 2) pinchStartDist = 0
+      if (!tracking || e.pointerId !== activePointer) {
+        if (pointers.size === 0) gestureRef.current = false
+        return
+      }
       tracking = false
       activePointer = null
       if (!axis && e.type === 'pointerup') tapClick(e)
@@ -457,7 +516,7 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
       raf = requestAnimationFrame(settle)
     }
     // belt for older iOS: keep the browser from rubber-banding the page
-    const onTouchMove = (e: TouchEvent) => e.preventDefault()
+    const onTouchMove = (e: TouchEvent) => { if (!copyModeRef.current) e.preventDefault() }
     /** live output snapped the view to the bottom: drop any partial offset */
     resetScrollRef.current = () => {
       if (tracking) return
@@ -602,9 +661,8 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
     if (!usingWsRef.current && wsIsOpen()) setReconnectSeq(n => n + 1)
   })
 
-  // switching fit/mirror re-lays out here and re-claims (mirror hands the
-  // desktop its size back); in mirror, follow the desktop's size as it changes
-  useEffect(() => { refitRef.current() }, [mirror])
+  // switching fit/mirror or font size re-lays out here and re-claims
+  useEffect(() => { refitRef.current() }, [mirror, fontSize])
   useEffect(() => { if (mirrorRef.current) refitRef.current() }, [cols, rows])
 
   // a dropped live stream falls back to snapshots but keeps retrying — one
@@ -632,7 +690,7 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
   }, [data, live])
 
   return (
-    <div className="termfill">
+    <div className={`termfill${copyMode ? ' copying' : ''}`}>
       <div ref={hostRef} className="termfill-inner" />
       <button
         className={`termmode${mirror ? ' on' : ''}`}

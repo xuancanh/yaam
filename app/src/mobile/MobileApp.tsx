@@ -2,11 +2,15 @@
 // cards with tinted avatars and pulsing status pills, inbox-style approvals,
 // free-flowing assistant chat, and a pill composer with file attachments
 // pulled from the working folder via the rpc bridge.
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Markdown } from '../components/Markdown'
-import { TerminalView } from './TerminalView'
-import { FilesBrowser, GitReview } from './FilesGit'
 import { reconcile } from './reconcile'
+
+// Lazy-loaded heavy chunks (xterm+WebGL and file/office/git viewers) so cold
+// boot stays small and fast; served as content-hashed immutable /assets/* files.
+const TerminalView = lazy(() => import('./TerminalView').then(m => ({ default: m.TerminalView })))
+const FilesBrowser = lazy(() => import('./FilesGit').then(m => ({ default: m.FilesBrowser })))
+const GitReview = lazy(() => import('./FilesGit').then(m => ({ default: m.GitReview })))
 import { SessionFlow } from './SessionFlow'
 import { PushCard } from './PushCard'
 import { useInstallOffer } from './pwa'
@@ -509,7 +513,9 @@ function FilesSheet({ root, onClose, onAttach }: { root: string; onClose: () => 
           <button className="sclose" onClick={onClose}>✕</button>
         </div>
         <div className="sheetbody">
-          <FilesBrowser root={root} onAttach={onAttach && (a => { onAttach(a); onClose() })} />
+          <Suspense fallback={<div className="empty"><div className="spinner" /></div>}>
+            <FilesBrowser root={root} onAttach={onAttach && (a => { onAttach(a); onClose() })} />
+          </Suspense>
         </div>
       </div>
     </>
@@ -641,38 +647,64 @@ function ChatDetail({ snap, id }: { snap: RemoteSnapshot; id: string }) {
   )
 }
 
-/** ⌨ toggle at the left of the composer; opens a horizontal popover of terminal
- *  keys (Esc, Tab, Shift+Tab, arrows, Enter) sent straight to the PTY. */
-function SessionKeyStrip({ sessionId }: { sessionId: string }) {
-  const [open, setOpen] = useState(false)
-  const key = (name: string) => { void sendCommand({ kind: 'session_key', id: sessionId, text: name }) }
+const TERM_FONT_KEY = 'yaam-remote-term-font'
+function loadTermFont(): number {
+  try {
+    const n = Number(localStorage.getItem(TERM_FONT_KEY))
+    return Number.isFinite(n) && n >= 8 && n <= 18 ? Math.round(n) : 11
+  } catch { return 11 }
+}
+function persistTermFont(size: number): number {
+  const clamped = Math.max(8, Math.min(18, Math.round(size)))
+  try { localStorage.setItem(TERM_FONT_KEY, String(clamped)) } catch { /* private mode */ }
+  return clamped
+}
+
+/** Docked, non-blocking terminal accessory bar rendered above the composer:
+ *  Esc, Tab, sticky Ctrl modifier (C/D/Z/L/R/A/E), arrows, Enter, Backspace,
+ *  font size -/+, and a Copy/Select toggle that yields touch events for native
+ *  text selection. Never mounts a modal veil over the terminal. */
+function SessionKeyBar({ sessionId, copyMode, onToggleCopy, fontSize, onFontDelta }: {
+  sessionId: string
+  copyMode: boolean
+  onToggleCopy: () => void
+  fontSize: number
+  onFontDelta: (d: number) => void
+}) {
+  const [ctrl, setCtrl] = useState(false)
+  const key = (name: string) => { void sendCommand({ kind: 'session_key', id: sessionId, text: name }).catch(() => {}) }
+  const ctrlKey = (ch: string) => {
+    setCtrl(false)
+    key(`ctrl+${ch}`)
+  }
   return (
-    <div className="keywrap">
-      <button
-        className={`keytoggle${open ? ' on' : ''}`}
-        title="Terminal keys"
-        aria-label="Terminal keys"
-        onClick={() => setOpen(v => !v)}
-      >
-        <IconKeys />
-      </button>
-      {open && (
+    <div className="keybar" role="toolbar" aria-label="Terminal keys">
+      {ctrl ? (
         <>
-          <div className="keypop-veil" onClick={() => setOpen(false)} />
-          <div className="keypop">
-            <button onClick={() => key('esc')}>Esc</button>
-            <button className="wide" onClick={() => key('ctrl+c')}>Ctrl‑C</button>
-            <button onClick={() => key('tab')}>Tab</button>
-            <button className="wide" onClick={() => key('shift+tab')}>⇧Tab</button>
-            <button onClick={() => key('left')}>←</button>
-            <button onClick={() => key('up')}>↑</button>
-            <button onClick={() => key('down')}>↓</button>
-            <button onClick={() => key('right')}>→</button>
-            <button className="wide" onClick={() => key('enter')}>Enter</button>
-            <button onClick={() => key('1')}>1</button>
-            <button onClick={() => key('2')}>2</button>
-            <button onClick={() => key('3')}>3</button>
-          </div>
+          <button className="wide on" onClick={() => setCtrl(false)}>Ctrl</button>
+          {(['c', 'd', 'z', 'l', 'r', 'a', 'e'] as const).map(ch => (
+            <button key={ch} className="wide" onClick={() => ctrlKey(ch)}>^{ch.toUpperCase()}</button>
+          ))}
+        </>
+      ) : (
+        <>
+          <button onClick={() => key('esc')}>Esc</button>
+          <button className="wide" onClick={() => setCtrl(true)}>Ctrl</button>
+          <button className="wide" onClick={() => key('ctrl+c')}>^C</button>
+          <button onClick={() => key('tab')}>Tab</button>
+          <button className="wide" onClick={() => key('shift+tab')}>⇧Tab</button>
+          <button onClick={() => key('left')} aria-label="Left">←</button>
+          <button onClick={() => key('up')} aria-label="Up">↑</button>
+          <button onClick={() => key('down')} aria-label="Down">↓</button>
+          <button onClick={() => key('right')} aria-label="Right">→</button>
+          <button className="wide" onClick={() => key('enter')}>⏎</button>
+          <button onClick={() => key('backspace')} aria-label="Backspace">⌫</button>
+          <button onClick={() => key('1')}>1</button>
+          <button onClick={() => key('2')}>2</button>
+          <button onClick={() => key('3')}>3</button>
+          <button className={copyMode ? 'wide on' : ''} onClick={onToggleCopy} aria-pressed={copyMode}>{copyMode ? 'Done' : 'Copy'}</button>
+          <button onClick={() => onFontDelta(-1)} disabled={fontSize <= 8} aria-label="Smaller font">A−</button>
+          <button onClick={() => onFontDelta(1)} disabled={fontSize >= 18} aria-label="Larger font">A+</button>
         </>
       )}
     </div>
@@ -716,10 +748,14 @@ function DecisionBar({ id, text }: { id: string; text: string }) {
 
 function SessionDetail({ snap, id }: { snap: RemoteSnapshot; id: string }) {
   const [view, setViewState] = useState<SessionView>(savedView)
+  const [keysOpen, setKeysOpen] = useState(false)
+  const [copyMode, setCopyMode] = useState(false)
+  const [fontSize, setFontSize] = useState(loadTermFont)
   const setView = (v: SessionView) => {
     setViewState(v)
     if (v === 'flow' || v === 'term') { try { localStorage.setItem(VIEW_KEY, v) } catch { /* private mode */ } }
   }
+  const bumpFont = (d: number) => setFontSize(cur => persistTermFont(cur + d))
   const s = snap.sessions.find(x => x.id === id)
   if (!s) return <div className="empty">This session is gone.</div>
   const live = s.status === 'running' || s.status === 'needs'
@@ -734,12 +770,53 @@ function SessionDetail({ snap, id }: { snap: RemoteSnapshot; id: string }) {
       {reading ? (
         <>
           {view === 'term'
-            ? <div className="termarea"><TerminalView sessionId={s.id} data={s.term} cols={s.cols} rows={s.rows} appScroll={s.appScroll} /></div>
+            ? (
+              <div className="termarea">
+                <Suspense fallback={<div className="empty"><div className="spinner" /></div>}>
+                  <TerminalView
+                    sessionId={s.id}
+                    data={s.term}
+                    cols={s.cols}
+                    rows={s.rows}
+                    appScroll={s.appScroll}
+                    copyMode={copyMode}
+                    fontSize={fontSize}
+                    onFontSize={setFontSize}
+                  />
+                </Suspense>
+              </div>
+              )
             : <SessionFlow sessionId={s.id} flow={s.flow} />}
           {live && s.actionNeeded && <DecisionBar id={s.id} text={s.actionNeeded} />}
+          {live && view === 'term' && keysOpen && (
+            <SessionKeyBar
+              sessionId={s.id}
+              copyMode={copyMode}
+              onToggleCopy={() => setCopyMode(v => !v)}
+              fontSize={fontSize}
+              onFontDelta={bumpFont}
+            />
+          )}
           {live
             ? (
-              <Composer placeholder="Message this agent…" draftKey={`session:${s.id}`} photos terminal onSend={text => { if (text) void sendCommand({ kind: 'session_input', id: s.id, text }) }} lead={<SessionKeyStrip sessionId={s.id} />} />
+              <Composer
+                placeholder="Message this agent…"
+                draftKey={`session:${s.id}`}
+                photos
+                terminal
+                onSend={text => { if (text) void sendCommand({ kind: 'session_input', id: s.id, text }) }}
+                lead={view === 'term' ? (
+                  <button
+                    className={`keytoggle${keysOpen ? ' on' : ''}`}
+                    title="Terminal keys"
+                    aria-label="Terminal keys"
+                    aria-expanded={keysOpen}
+                    onClick={() => setKeysOpen(v => !v)}
+                  >
+                    <IconKeys />
+                  </button>
+                ) : undefined}
+              />
               )
             : (
               <div className="composerwrap">
@@ -750,7 +827,11 @@ function SessionDetail({ snap, id }: { snap: RemoteSnapshot; id: string }) {
       ) : (
         <div className="body">
           {s.cwd
-            ? (view === 'files' ? <FilesBrowser root={s.cwd} /> : <GitReview root={s.cwd} />)
+            ? (
+              <Suspense fallback={<div className="empty"><div className="spinner" /></div>}>
+                {view === 'files' ? <FilesBrowser root={s.cwd} /> : <GitReview root={s.cwd} />}
+              </Suspense>
+              )
             : <div className="empty">No working folder.</div>}
         </div>
       )}
