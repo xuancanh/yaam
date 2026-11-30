@@ -2,12 +2,13 @@
 // bridge: the phone queues a request, the desktop answers with its normal
 // native adapters (path-scoped to session working folders), and the result
 // renders here. Markdown files render rich; diffs get the usual +/- coloring.
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Markdown } from '../components/Markdown'
 import { CodeLines, DiffLines, IMG_MIME, MEDIA_MIME, isMarkdown, isWorkbook, viewKind } from '../shared/file-preview'
 import { renderWorkbook } from '../shared/office-render'
 import type { OfficeRender } from '../shared/office-render'
 import { rpc } from './api'
+import { useHeadWindow } from './Windowed'
 
 interface FsEntry { name: string; path: string; isDir: boolean }
 interface GitFile { path: string; status: string; index: string; work: string }
@@ -30,10 +31,40 @@ function Crumbs({ root, path, onGo }: { root: string; path: string; onGo: (p: st
 
 type FileKind = ReturnType<typeof viewKind>
 
-/** Rich text/code rendering: shared markdown + highlighter components. */
+/** Rich text/code rendering: shared markdown + windowed syntax-highlighted code
+ *  so 2,000+ line files don't mount thousands of DOM nodes at once on mobile. */
 function RichText({ name, text }: { name: string; text: string }) {
+  const lines = useMemo(() => (text ? text.split('\n') : []), [text])
+  const { slice, remaining, showMore, showAll } = useHeadWindow(lines, name, 250, 300)
   if (isMarkdown(name)) return <div style={{ fontSize: 13.5, lineHeight: 1.6 }}><Markdown text={text} /></div>
-  return <pre className="filetext">{text ? <CodeLines name={name} text={text} /> : '(empty file)'}</pre>
+  if (!text) return <pre className="filetext">(empty file)</pre>
+  return (
+    <>
+      <pre className="filetext"><CodeLines name={name} text={slice.join('\n')} /></pre>
+      {remaining > 0 && (
+        <div className="btnrow" style={{ marginTop: 8 }}>
+          <button className="btn ghost" onClick={showMore}>Show {Math.min(300, remaining)} more lines ({remaining} left)</button>
+          <button className="btn ghost" onClick={showAll}>All</button>
+        </div>
+      )}
+    </>
+  )
+}
+
+function WindowedDiff({ diff, name }: { diff: string; name: string }) {
+  const lines = useMemo(() => diff.split('\n'), [diff])
+  const { slice, remaining, showMore, showAll } = useHeadWindow(lines, `${name}:${diff.length}`, 250, 300)
+  return (
+    <>
+      <DiffLines diff={slice.join('\n')} name={name} />
+      {remaining > 0 && (
+        <div className="btnrow" style={{ marginTop: 8 }}>
+          <button className="btn ghost" onClick={showMore}>Show {Math.min(300, remaining)} more diff lines ({remaining} left)</button>
+          <button className="btn ghost" onClick={showAll}>All</button>
+        </div>
+      )}
+    </>
+  )
 }
 
 interface Loaded { path: string; text?: string; b64?: string; office?: OfficeRender; kind: FileKind }
@@ -237,7 +268,7 @@ export function GitReview({ root }: { root: string }) {
           <button className="back" onClick={() => setDiff(null)}>‹ Changes</button>
           <span className="name mono" style={{ fontSize: 12 }}>{diff.path}</span>
         </div>
-        <DiffLines diff={diff.text} name={diff.path} />
+        <WindowedDiff diff={diff.text} name={diff.path} />
       </div>
     )
   }

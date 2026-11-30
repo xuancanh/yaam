@@ -4,7 +4,9 @@
 // pulled from the working folder via the rpc bridge.
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Markdown } from '../components/Markdown'
-import { reconcile } from './reconcile'
+import { DecisionBar, loadTermFont, persistTermFont, SessionKeyBar } from './SessionControls'
+import { useTailWindow } from './Windowed'
+import { patchMobileSnap, setMobileOnline, setMobileSnap, useMobileSelector } from './store'
 
 // Lazy-loaded heavy chunks (xterm+WebGL and file/office/git viewers) so cold
 // boot stays small and fast; served as content-hashed immutable /assets/* files.
@@ -264,8 +266,10 @@ function Composer({ placeholder, onSend, onAttach, children, lead, draftKey, pho
     setShots([])
   }, [draftKey])
 
-  // grow with the text up to the CSS max-height, then scroll inside
+  // grow with the text up to the CSS max-height, then scroll inside.
+  // Skip JS reflow when native CSS `field-sizing: content` is supported.
   useLayoutEffect(() => {
+    if (typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content')) return
     const ta = taRef.current
     if (!ta) return
     ta.style.height = 'auto'
@@ -446,18 +450,25 @@ const MsgRow = memo(function MsgRow({ m, botWho, botAvatar }: { m: ChatMsg; botW
 
 /** Chat transcript in the assistant design: user bubbles right, bot content
  *  free-flowing beside a small avatar, system lines centered mono. */
-function Messages({ msgs, echoes, botWho, botAvatar }: {
+const Messages = memo(function Messages({ msgs, echoes, botWho, botAvatar }: {
   msgs: ChatMsg[]
   echoes: string[]
   botWho?: string
   botAvatar?: React.ReactNode
 }) {
-  const count = msgs.length + echoes.length
-  const lastLen = msgs.length ? msgs[msgs.length - 1].text.length : 0
+  const nonEmpty = useMemo(() => msgs.filter(m => m.text), [msgs])
+  const { slice, hidden, showMore } = useTailWindow(nonEmpty, `${botWho ?? ''}:${msgs[0]?.id ?? ''}`, 50, 50)
+  const count = nonEmpty.length + echoes.length
+  const lastLen = nonEmpty.length ? nonEmpty[nonEmpty.length - 1].text.length : 0
   const { endRef, unseen, jump } = useStickToBottom(count, lastLen, echoes.length)
   return (
     <div className="msgs">
-      {msgs.filter(m => m.text).map(m => <MsgRow key={m.id} m={m} botWho={botWho} botAvatar={botAvatar} />)}
+      {hidden > 0 && (
+        <button className="btn ghost" style={{ alignSelf: 'center', marginBottom: 4 }} onClick={showMore}>
+          Show {Math.min(50, hidden)} earlier messages ({hidden} hidden)
+        </button>
+      )}
+      {slice.map(m => <MsgRow key={m.id} m={m} botWho={botWho} botAvatar={botAvatar} />)}
       {echoes.map((text, i) => (
         <div key={`echo-${i}`} className="bubble-user" style={{ opacity: 0.55 }}>{text}</div>
       ))}
@@ -465,7 +476,7 @@ function Messages({ msgs, echoes, botWho, botAvatar }: {
       <NewBelow show={unseen} onJump={jump} />
     </div>
   )
-}
+})
 
 const watcherRows = new WeakMap<object, { role: string; text: string }>()
 function asAssistant<T extends { role: string; text: string }>(m: T): T {
@@ -647,70 +658,6 @@ function ChatDetail({ snap, id }: { snap: RemoteSnapshot; id: string }) {
   )
 }
 
-const TERM_FONT_KEY = 'yaam-remote-term-font'
-function loadTermFont(): number {
-  try {
-    const n = Number(localStorage.getItem(TERM_FONT_KEY))
-    return Number.isFinite(n) && n >= 8 && n <= 18 ? Math.round(n) : 11
-  } catch { return 11 }
-}
-function persistTermFont(size: number): number {
-  const clamped = Math.max(8, Math.min(18, Math.round(size)))
-  try { localStorage.setItem(TERM_FONT_KEY, String(clamped)) } catch { /* private mode */ }
-  return clamped
-}
-
-/** Docked, non-blocking terminal accessory bar rendered above the composer:
- *  Esc, Tab, sticky Ctrl modifier (C/D/Z/L/R/A/E), arrows, Enter, Backspace,
- *  font size -/+, and a Copy/Select toggle that yields touch events for native
- *  text selection. Never mounts a modal veil over the terminal. */
-function SessionKeyBar({ sessionId, copyMode, onToggleCopy, fontSize, onFontDelta }: {
-  sessionId: string
-  copyMode: boolean
-  onToggleCopy: () => void
-  fontSize: number
-  onFontDelta: (d: number) => void
-}) {
-  const [ctrl, setCtrl] = useState(false)
-  const key = (name: string) => { void sendCommand({ kind: 'session_key', id: sessionId, text: name }).catch(() => {}) }
-  const ctrlKey = (ch: string) => {
-    setCtrl(false)
-    key(`ctrl+${ch}`)
-  }
-  return (
-    <div className="keybar" role="toolbar" aria-label="Terminal keys">
-      {ctrl ? (
-        <>
-          <button className="wide on" onClick={() => setCtrl(false)}>Ctrl</button>
-          {(['c', 'd', 'z', 'l', 'r', 'a', 'e'] as const).map(ch => (
-            <button key={ch} className="wide" onClick={() => ctrlKey(ch)}>^{ch.toUpperCase()}</button>
-          ))}
-        </>
-      ) : (
-        <>
-          <button onClick={() => key('esc')}>Esc</button>
-          <button className="wide" onClick={() => setCtrl(true)}>Ctrl</button>
-          <button className="wide" onClick={() => key('ctrl+c')}>^C</button>
-          <button onClick={() => key('tab')}>Tab</button>
-          <button className="wide" onClick={() => key('shift+tab')}>⇧Tab</button>
-          <button onClick={() => key('left')} aria-label="Left">←</button>
-          <button onClick={() => key('up')} aria-label="Up">↑</button>
-          <button onClick={() => key('down')} aria-label="Down">↓</button>
-          <button onClick={() => key('right')} aria-label="Right">→</button>
-          <button className="wide" onClick={() => key('enter')}>⏎</button>
-          <button onClick={() => key('backspace')} aria-label="Backspace">⌫</button>
-          <button onClick={() => key('1')}>1</button>
-          <button onClick={() => key('2')}>2</button>
-          <button onClick={() => key('3')}>3</button>
-          <button className={copyMode ? 'wide on' : ''} onClick={onToggleCopy} aria-pressed={copyMode}>{copyMode ? 'Done' : 'Copy'}</button>
-          <button onClick={() => onFontDelta(-1)} disabled={fontSize <= 8} aria-label="Smaller font">A−</button>
-          <button onClick={() => onFontDelta(1)} disabled={fontSize >= 18} aria-label="Larger font">A+</button>
-        </>
-      )}
-    </div>
-  )
-}
-
 type SessionView = 'flow' | 'term' | 'files' | 'git'
 const VIEW_KEY = 'yaam-remote-session-view'
 const SESSION_VIEWS: [SessionView, string][] = [['term', 'Terminal'], ['flow', 'Flow'], ['files', 'Files'], ['git', 'Changes']]
@@ -721,32 +668,7 @@ function savedView(): SessionView {
   } catch { return 'term' }
 }
 
-/** A session waiting on the user: its question plus one-tap answers, right
- *  where you are reading (terminal or flow) instead of only as a banner. */
-function DecisionBar({ id, text }: { id: string; text: string }) {
-  const [busy, setBusy] = useState<'approve' | 'deny' | null>(null)
-  const [err, setErr] = useState('')
-  useEffect(() => { setBusy(null); setErr('') }, [id, text])
-  const act = (which: 'approve' | 'deny') => {
-    if (busy) return
-    setBusy(which)
-    setErr('')
-    void sendCommand({ kind: which === 'approve' ? 'prompt_approve' : 'prompt_deny', id })
-      .catch(e => { setErr(e instanceof Error ? e.message : 'Failed to send'); setBusy(null) })
-  }
-  return (
-    <div className="decisionbar">
-      <div className="dtext">⚠ {text}</div>
-      {err && <div className="warn" style={{ margin: 0 }}>{err}</div>}
-      <div className="dbtns">
-        <button className="btn primary" disabled={busy !== null} onClick={() => act('approve')}>{busy === 'approve' ? 'Sending…' : 'Approve'}</button>
-        <button className="btn ghost" disabled={busy !== null} onClick={() => act('deny')}>{busy === 'deny' ? 'Sending…' : 'Deny'}</button>
-      </div>
-    </div>
-  )
-}
-
-function SessionDetail({ snap, id }: { snap: RemoteSnapshot; id: string }) {
+const SessionDetail = memo(function SessionDetail({ snap, id }: { snap: RemoteSnapshot; id: string }) {
   const [view, setViewState] = useState<SessionView>(savedView)
   const [keysOpen, setKeysOpen] = useState(false)
   const [copyMode, setCopyMode] = useState(false)
@@ -837,7 +759,7 @@ function SessionDetail({ snap, id }: { snap: RemoteSnapshot; id: string }) {
       )}
     </>
   )
-}
+})
 
 type MasterMsg = RemoteSnapshot['master']['msgs'][number]
 
@@ -1461,9 +1383,9 @@ function ConnBanner({ online, updatedAt }: { online: boolean; updatedAt: number 
 
 export function MobileApp() {
   const [pairing, setPairing] = useState<Pairing>('checking')
-  const [snap, setSnap] = useState<RemoteSnapshot | null>(null)
-  const [online, setOnline] = useState(true)
-  const [updatedAt, setUpdatedAt] = useState(0)
+  const snap = useMobileSelector(s => s.snap)
+  const online = useMobileSelector(s => s.online)
+  const updatedAt = useMobileSelector(s => s.updatedAt)
   const [tab, setTab] = useState<Tab>('sessions')
   const [detail, setDetail] = useState<Detail>(null)
   const wide = useWide()
@@ -1586,7 +1508,7 @@ export function MobileApp() {
       const st = await pingStatus()
       // unreachable is not a bad link: a paired phone opens (offline banner,
       // queued messages, automatic reconnect) instead of "link out of date"
-      if (st === 'unreachable' && deviceToken()) { setOnline(false); setPairing('paired'); return }
+      if (st === 'unreachable' && deviceToken()) { setMobileOnline(false); setPairing('paired'); return }
       if (st !== 'ok') { setPairing(st === 'unreachable' ? 'unreachable' : 'bad-token'); return }
       if (token) rememberUrlToken(token) // known-good — reuse it if the URL is ever blank
       setPairing(deviceToken() ? 'paired' : 'unpaired')
@@ -1628,12 +1550,12 @@ export function MobileApp() {
       let nextSseAt = 0
       // structural sharing: unchanged sessions/chats/messages keep their
       // object identity, so memoized rows skip re-rendering on each push
-      const apply = (next: RemoteSnapshot) => setSnap(prev => (prev ? reconcile(prev, next) : next))
-      const applyPatch = (patch: Partial<RemoteSnapshot>) => setSnap(prev => (prev ? reconcile(prev, { ...prev, ...patch }) : prev))
+      const apply = (next: RemoteSnapshot) => setMobileSnap(next)
+      const applyPatch = (patch: Partial<RemoteSnapshot>) => patchMobileSnap(patch)
       const heard = (fresh = false) => {
         const gap = Date.now() - lastHeard
         lastHeard = Date.now()
-        setOnline(true) // a no-op render while already online
+        setMobileOnline(true) // a no-op render while already online
         // The desktop forgets a phone's open views (flow watch, terminal
         // focus) after ~15s without it, and they are only claimed on mount:
         // after a gap or a new stream, ask open views to claim again.
@@ -1741,8 +1663,7 @@ export function MobileApp() {
           })
           .catch(e => {
             if (dead) return
-            setOnline(false)
-            setUpdatedAt(lastHeard) // shown only while offline
+            setMobileOnline(false, lastHeard) // shown only while offline
             // a sleeping laptop leaves the stream open but silent; once a
             // direct fetch fails, stop trusting it and poll until it is back
             dropStream()
@@ -1750,11 +1671,11 @@ export function MobileApp() {
             if (!String(e).includes('403')) return
             void pairingStatus()
               .then(async st => {
-                if (st === 'lost') { resetDevice(); setPairing('unpaired'); setSnap(null); return }
+                if (st === 'lost') { resetDevice(); setPairing('unpaired'); setMobileSnap(null); return }
                 if (st !== 'unknown') return
                 await new Promise(r => setTimeout(r, 1500))
                 const again = await pairingStatus().catch(() => 'pending' as const)
-                if (again === 'unknown') { forgetPairing(); setPairing('unpaired'); setSnap(null) }
+                if (again === 'unknown') { forgetPairing(); setPairing('unpaired'); setMobileSnap(null) }
               })
               .catch(() => setPairing('bad-token'))
           })

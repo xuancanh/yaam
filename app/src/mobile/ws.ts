@@ -154,10 +154,24 @@ export function wsOpen(url: string, cb: WsCallbacks): boolean {
     if (activeTerm) sendJson({ type: 'term_sub', id: activeTerm.id })
   }
 
+  // Strict FIFO queue for JSON + async gzipped frames so an uncompressed
+  // `snap_patch` text frame can never execute ahead of a preceding gzipped `snap`.
+  let rxChain: Promise<void> = Promise.resolve()
+  const enqueueJson = (work: () => Promise<string> | string) => {
+    rxChain = rxChain
+      .then(async () => {
+        if (socket !== ws) return
+        const txt = await work()
+        if (socket === ws) handleJsonMessage(txt)
+      })
+      .catch(() => {})
+  }
+
   ws.onmessage = e => {
     if (socket !== ws) return
     if (typeof e.data === 'string') {
-      handleJsonMessage(e.data)
+      const raw = e.data
+      enqueueJson(() => raw)
       return
     }
     if (e.data instanceof ArrayBuffer) {
@@ -172,9 +186,8 @@ export function wsOpen(url: string, cb: WsCallbacks): boolean {
           activeTerm.handlers.onData(buf.subarray(2 + idLen))
         }
       } else if (tag === WS_BIN_GZIP_JSON) {
-        void gunzipText(buf.subarray(1))
-          .then(txt => { if (socket === ws) handleJsonMessage(txt) })
-          .catch(() => {})
+        const gz = buf.slice(1)
+        enqueueJson(() => gunzipText(gz))
       }
     }
   }

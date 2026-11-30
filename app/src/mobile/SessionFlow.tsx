@@ -3,10 +3,11 @@
 // turn with failures marked. Far easier to follow on a small screen than a
 // raw terminal, and it scrolls natively. Watching is opt-in per session so
 // the desktop only ships flows a phone actually has open.
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { RemoteFlowStep } from '../domains/remote/snapshot'
 import { sendCommand } from './api'
 import { useReclaim } from './reclaim'
+import { useTailWindow } from './Windowed'
 
 const KIND: Record<string, { glyph: string; color: string }> = {
   read: { glyph: '◔', color: 'var(--mut)' },
@@ -67,6 +68,18 @@ export function SessionFlow({ sessionId, flow }: { sessionId: string; flow?: Rem
     if (sc && atBottom.current) sc.scrollTop = sc.scrollHeight
   }, [flow?.length, last?.status])
 
+  const allTurns = useMemo(() => (flow ? turns(flow) : []), [flow])
+  const { slice: visibleTurns, hidden, showMore } = useTailWindow(allTurns, sessionId, 20, 20)
+  const { errors, tools } = useMemo(() => {
+    if (!flow) return { errors: 0, tools: 0 }
+    let e = 0, t = 0
+    for (const s of flow) {
+      if (s.status === 'error') e++
+      if (s.type === 'tool') t++
+    }
+    return { errors: e, tools: t }
+  }, [flow])
+
   if (!flow) return <div className="body"><div className="pairwrap"><div className="spinner" /></div></div>
   if (!flow.length) {
     return (
@@ -75,8 +88,6 @@ export function SessionFlow({ sessionId, flow }: { sessionId: string; flow?: Rem
       </div>
     )
   }
-  const errors = flow.filter(s => s.status === 'error').length
-  const tools = flow.filter(s => s.type === 'tool').length
   return (
     <div
       className="body"
@@ -89,7 +100,12 @@ export function SessionFlow({ sessionId, flow }: { sessionId: string; flow?: Rem
           <button className={`fchip${errorsOnly ? ' on' : ''}`} onClick={() => setErrorsOnly(v => !v)}>{errors} failed</button>
         )}
       </div>
-      {turns(flow).map((t, i) => {
+      {hidden > 0 && (
+        <button className="btn ghost" style={{ width: '100%', marginBottom: 10 }} onClick={showMore}>
+          Show {Math.min(20, hidden)} earlier turns ({hidden} hidden)
+        </button>
+      )}
+      {visibleTurns.map((t, i) => {
         const shown = errorsOnly ? t.steps.filter(s => s.status === 'error') : t.steps
         if (errorsOnly && !shown.length) return null
         return (

@@ -41,13 +41,13 @@ const FONT_KEY = 'yaam-remote-term-font'
 function savedMirror(): boolean {
   try { return localStorage.getItem(MIRROR_KEY) === '1' } catch { return false }
 }
-export function savedTermFont(): number {
+function savedTermFont(): number {
   try {
     const n = Number(localStorage.getItem(FONT_KEY))
     return Number.isFinite(n) && n >= MIN_FONT && n <= MAX_FONT ? Math.round(n) : BASE_FONT
   } catch { return BASE_FONT }
 }
-export function saveTermFont(size: number): number {
+function saveTermFont(size: number): number {
   const clamped = Math.max(MIN_FONT, Math.min(MAX_FONT, Math.round(size)))
   try { localStorage.setItem(FONT_KEY, String(clamped)) } catch { /* private mode */ }
   return clamped
@@ -89,7 +89,7 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
   // a finger is down or a fling is running: live output must not yank the
   // view to the bottom under it
   const gestureRef = useRef(false)
-  const claimRef = useRef<() => void>(() => {})
+  const claimRef = useRef<(repaint?: boolean) => void>(() => {})
   const refitRef = useRef<() => void>(() => {})
   const [mirror, setMirrorState] = useState(savedMirror)
   const mirrorRef = useRef(mirror)
@@ -138,7 +138,7 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
     // stream is laid out for this screen. Leaving hands it back (blur).
     let focusTimer: ReturnType<typeof setTimeout> | null = null
     let claimed = false
-    const claimFocus = () => {
+    const claimFocus = (repaint = false) => {
       if (focusTimer) clearTimeout(focusTimer)
       // the first claim goes out at once (the PTY resize and the app's
       // redraw then overlap the backlog download); later ones are debounced
@@ -151,14 +151,16 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
         const focusedEl = document.activeElement?.tagName
         const keyboardOpen = (focusedEl === 'TEXTAREA' || focusedEl === 'INPUT')
           && (hostRef.current?.clientHeight ?? 999) < 200
-        if (claimed && !mirrorRef.current && keyboardOpen) return
+        if (claimed && !mirrorRef.current && keyboardOpen && !repaint) return
         claimed = true
         // snap: the desktop serializes this screen into snapshots ONLY while
         // our live byte stream is down (it is the fallback, not the feed)
         const snap = !liveRef.current
-        const claim = mirrorRef.current ? { snap, mirror: true } : { rows: term.rows, cols: term.cols, snap }
+        const claim = mirrorRef.current
+          ? { snap, mirror: true, ...(repaint ? { repaint: true } : {}) }
+          : { rows: term.rows, cols: term.cols, snap, ...(repaint ? { repaint: true } : {}) }
         void sendCommand({ kind: 'session_focus', id: sessionId, text: JSON.stringify(claim) }).catch(() => {})
-      }, claimed ? 250 : 0)
+      }, claimed && !repaint ? 250 : 0)
     }
     // mirror mode: the screen is wider than the phone; a sideways drag pans it
     let panX = 0
@@ -657,7 +659,7 @@ export const TerminalView = memo(function TerminalView({ sessionId, data, cols, 
   // tell the desktop whether it needs to ship our screen in snapshots
   useEffect(() => { claimRef.current() }, [live])
   useReclaim(() => {
-    claimRef.current()
+    claimRef.current(Boolean(appScrollRef.current))
     if (!usingWsRef.current && wsIsOpen()) setReconnectSeq(n => n + 1)
   })
 

@@ -15,13 +15,17 @@ function merge(prev: Json | undefined, next: Json): Json {
   if (prev === null || next === null || typeof prev !== 'object' || typeof next !== 'object') return next
   if (Array.isArray(next)) {
     if (!Array.isArray(prev)) return next
-    // lists here are id-keyed (sessions, msgs, tasks): match by id so an
-    // insert at the front does not defeat sharing for everything after it
-    const byId = new Map<unknown, Json>()
-    for (const p of prev) if (p && typeof p === 'object' && !Array.isArray(p) && 'id' in p) byId.set(p.id, p)
+    // Avoid Map allocation for arrays of primitives (criteria, tags, etc.).
+    let byId: Map<unknown, Json> | null = null
+    for (const p of prev) {
+      if (p && typeof p === 'object' && !Array.isArray(p) && 'id' in p) {
+        if (!byId) byId = new Map()
+        byId.set(p.id, p)
+      }
+    }
     let same = prev.length === next.length
     const out = next.map((n, i) => {
-      const base = n && typeof n === 'object' && !Array.isArray(n) && 'id' in n && byId.has(n.id) ? byId.get(n.id) : prev[i]
+      const base = byId && n && typeof n === 'object' && !Array.isArray(n) && 'id' in n && byId.has(n.id) ? byId.get(n.id) : prev[i]
       const m = merge(base, n)
       if (m !== prev[i]) same = false
       return m
