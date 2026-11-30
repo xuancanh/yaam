@@ -8,7 +8,7 @@
 // asleep or off the network opens the app (which says "Desktop unreachable"
 // and keeps queued messages) instead of a browser error page.
 
-const SHELL = 'yaam-shell-v2'
+const SHELL = 'yaam-shell-v3'
 const STATIC = ['/icon.png', '/icon-192.png', '/icon-maskable.png', '/apple-touch-icon.png', '/manifest.webmanifest']
 const NAV_TIMEOUT_MS = 3500
 
@@ -47,6 +47,21 @@ self.addEventListener('fetch', e => {
         if (hit) return hit
         throw err
       }
+    })())
+    return
+  }
+  if (url.pathname.startsWith('/assets/')) {
+    // Content-hashed code-split JS/CSS chunks are immutable: serve from cache
+    // immediately and populate on first fetch so offline cold starts work.
+    e.respondWith((async () => {
+      const hit = await caches.match(url.pathname)
+      if (hit) return hit
+      const res = await fetch(req)
+      if (res.ok) {
+        const copy = res.clone()
+        e.waitUntil(caches.open(SHELL).then(c => c.put(url.pathname, copy)).catch(() => {}))
+      }
+      return res
     })())
     return
   }

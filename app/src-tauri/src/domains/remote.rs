@@ -18,7 +18,7 @@
 //! with an encrypted tunnel (Cloudflare Tunnel / Tailscale serve) instead.
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -273,6 +273,8 @@ fn candidate_ips() -> Vec<(&'static str, String)> {
 
 const APP: &str = include_str!("remote-app.html");
 
+include!(concat!(env!("OUT_DIR"), "/remote_assets.rs"));
+
 #[derive(Deserialize, Default)]
 struct AuthQuery {
     #[serde(default)]
@@ -417,7 +419,7 @@ async fn security_headers(request: Request<axum::body::Body>, next: Next) -> Res
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
+        HeaderValue::from_static("default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src data: blob: 'self'; font-src data: 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
     );
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
@@ -1174,11 +1176,44 @@ async fn require_base(State(s): Shared, request: Request<axum::body::Body>, next
     next.run(request).await
 }
 
+async fn remote_asset(Path(name): Path<String>, headers: HeaderMap) -> Response {
+    let Some((ct, raw)) = embedded_remote_asset(&name) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if accepts_gzip(&headers) && raw.len() > 512 {
+        static GZ_CACHE: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
+        let cache = GZ_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let gz = {
+            let mut map = cache.lock().unwrap();
+            map.entry(name)
+                .or_insert_with(|| gzip_bytes(raw, Compression::default()).unwrap_or_default())
+                .clone()
+        };
+        if !gz.is_empty() && gz.len() < raw.len() {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, ct)
+                .header(header::CONTENT_ENCODING, "gzip")
+                .header(header::VARY, "Accept-Encoding")
+                .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+                .body(axum::body::Body::from(gz))
+                .unwrap();
+        }
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .body(axum::body::Body::from(raw))
+        .unwrap()
+}
+
 fn router(shared: Arc<RemoteShared>) -> Router {
     let gate = || middleware::from_fn_with_state(shared.clone(), require_device);
     let base_gate = || middleware::from_fn_with_state(shared.clone(), require_base);
     Router::new()
         .route("/", get(app_page))
+        .route("/assets/{name}", get(remote_asset))
         .route("/api/ping", get(ping))
         .route("/api/pair/request", post(pair_request).route_layer(base_gate()))
         .route("/api/pair/status", get(pair_status))

@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "build:mobile": "vite build -c vite.mobile.config.ts && cp dist-mobile/mobile.html src-tauri/src/domains/remote-app.html",
+    "build:mobile": "vite build -c vite.mobile.config.ts && rm -rf src-tauri/src/domains/remote-dist && mkdir -p src-tauri/src/domains/remote-dist && cp dist-mobile/mobile.html src-tauri/src/domains/remote-app.html && cp -R dist-mobile/assets src-tauri/src/domains/remote-dist/assets",
     "lint": "oxlint",
     "tauri": "tauri",
     "preview": "vite preview",
