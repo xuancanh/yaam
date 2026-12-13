@@ -51,6 +51,7 @@ export interface SettleApi {
 }
 
 export interface SettleRuntime extends SettleApi {
+  finishGuiTurn: (id: string, summary: string) => void
   /** arm the deterministic full-screen-TUI dialog scan */
   start: () => void
   /** stop the scan and cancel every per-session timer */
@@ -129,6 +130,7 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
     armed.set(id, { snapshot, at: clock.now() })
     // a fresh prompt restarts the checkpoint backoff from the base interval
     checkpointDelay.delete(id)
+    if (agent?.acp) return // protocol turn boundaries trigger finishGuiTurn directly
     // ensure a settle check runs even if the session produces no output at all
     armTimers.get(id)?.dispose()
     armTimers.set(id, clock.setTimeout(() => { armTimers.delete(id); bumpSettle(id) }, 4000))
@@ -171,7 +173,7 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
     const text = untrustedBlock(content.join('\n').slice(-12_000), agent.name)
     const phase = final ? 'finished sending output' : 'is still running; this is a buffered checkpoint'
     const taskFor = taskForSession(id)
-    const note = `${NOTE_PROGRESS} The session "${agent.name}" ${phase}. ${alt ? 'Current rendered screen' : 'New terminal output'}:\n${text}\n\n` +
+    const note = `${NOTE_PROGRESS} The session "${agent.name}" ${phase}. ${alt ? 'Current rendered screen' : 'New session output'}:\n${text}\n\n` +
       (final
         ? 'Update the tracked session/task history and status from this evidence. Treat completion as proven only by the process/task state and acceptance criteria.'
         : 'Update progress/history from new evidence, but do not claim completion from this intermediate checkpoint.')
@@ -307,8 +309,14 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
           // output now needs attention, so a long autonomous run refreshes its
           // card silently instead of ringing the bell at every quiet point.
           if (!arm.continuation) {
-            notify('done', `${agent.name} finished responding`,
-              llm ? 'Watcher is preparing a status summary' : 'Open the session to review its output', id)
+            const last = agent.acp && agent.acpFeed?.at(-1)
+            if (last && last.kind === 'error') {
+              notify('done', 'YAAM · Session needs attention',
+                last.authRequired ? 'Check the agent sign-in on desktop.' : 'Open the session to review the failed turn.', id)
+            } else {
+              notify('done', `${agent.name} finished responding`,
+                llm ? 'Watcher is preparing a status summary' : 'Open the session to review its output', id)
+            }
           }
         }
         // Keep an actively-running session under watch: re-arm with the screen
@@ -334,6 +342,7 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
     // sessions of a detached workspace are owned by the satellite window:
     // don't arm quiet-period/output-checkpoint timers for them here
     if (agent && isDetachedAgent(state.get(), agent)) return
+    if (agent?.acp) return
     if (agent?.status === 'running') {
       setResponding(id, true)
     }
@@ -429,6 +438,10 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
 
   return {
     armResponseWatch, bumpSettle, bufferOutput, clearFlagged, dismissFlagged, disposeSettle,
+    finishGuiTurn(id, summary) {
+      bufferOutput(id, summary)
+      onSettle(id, undefined)
+    },
     start() { scan ??= clock.setInterval(scanTui, 4000) },
     dispose() {
       scan?.dispose(); scan = undefined

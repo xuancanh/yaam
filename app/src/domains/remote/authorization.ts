@@ -29,7 +29,13 @@ export function remoteCommandAllowed(s: AppState, command: RemoteCommand): boole
     case 'workspace_switch':
       // any existing workspace — a detached one is RECLAIMED by the switch
       // action (its satellite closes first), never driven by two windows
-      return (s.workspaces ?? []).some(w => w.id === command.id)
+      if (!(s.workspaces ?? []).some(w => w.id === command.id)) return false
+      if (!command.agent_id) return true
+      // A notification confirms one transition. Reject a late tap if the desktop
+      // switched again or a window would close without the warning on the phone.
+      if (s.activeWorkspace !== command.text || (!command.ok && (s.detachedWorkspaces ?? []).includes(command.id))) return false
+      return s.agents.some(a => a.id === command.agent_id && a.acp && !a.archived &&
+        (a.workspaceId ?? s.activeWorkspace) === command.id)
     case 'chat_new':
       return (s.durableAgents ?? []).some(d => d.id === command.id && !d.archived)
     case 'chat_send':
@@ -42,18 +48,19 @@ export function remoteCommandAllowed(s: AppState, command: RemoteCommand): boole
     case 'session_unwatch':
     case 'session_blur':
       return true
+    case 'session_watch':
+      return !!agent && agent.kind !== 'chat'
     case 'session_input':
     case 'session_key':
     case 'session_scroll':
     case 'session_click':
     case 'session_focus':
-    case 'session_watch':
     case 'session_stop':
     case 'session_resume':
     case 'prompt_answer':
     case 'prompt_approve':
     case 'prompt_deny':
-      return !!agent && agent.kind !== 'chat'
+      return !!agent && agent.kind !== 'chat' && !agent.acp
     case 'approve_master':
       return s.pendingToolApprovals.some(p => p.id === command.id)
     case 'approve_chat': {

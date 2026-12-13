@@ -59,7 +59,6 @@ export function createPersistenceRuntime(
   let saveFailed = false
   let mainTimer: number | undefined
   let sessionTimer: number | undefined
-  let secretTimer: number | undefined
   // Max-wait for the trailing debounces: output flushes change agents every
   // 100ms, so a pure trailing timer never fired during a long agent run and a
   // crash lost everything since the last moment of global quiet.
@@ -112,7 +111,7 @@ export function createPersistenceRuntime(
   }
 
   // Main (low-churn) partition: everything durable except the agents. Reads the
-  // latest state at fire time and redacts keychain-safe secrets to plaintext.
+  // latest state at fire time and omits credentials confirmed in Keychain.
   const armMain = () => {
     if (!ready || !ownsWrites) return
     if (mainTimer) {
@@ -121,14 +120,17 @@ export function createPersistenceRuntime(
     } else mainArmedAt = Date.now()
     mainTimer = window.setTimeout(() => {
       mainTimer = undefined
-      const json = JSON.stringify(redactSecrets(selectMainState(store.getState()), keychainReady))
-      // a satellite's ws:sync replaces its slice with equal content every few
-      // seconds; an identical blob needs no IPC, fsync and .bak rotation
-      if (json === lastMainJson) return
-      lastMainJson = json
-      native.saveStateFile(json).then(() => onSaveOk('main')).catch(e => {
-        if (lastMainJson === json) lastMainJson = undefined
-        onSaveError('main', 'main', e)
+      void withSecrets(async () => {
+        if (!started) return
+        const json = mainJson()
+        // a satellite's ws:sync replaces its slice with equal content every few
+        // seconds; an identical blob needs no IPC, fsync and .bak rotation
+        if (json === lastMainJson) return
+        lastMainJson = json
+        await native.saveStateFile(json).then(() => onSaveOk('main')).catch(e => {
+          if (lastMainJson === json) lastMainJson = undefined
+          onSaveError('main', 'main', e)
+        })
       })
     }, 800)
   }
@@ -173,11 +175,29 @@ export function createPersistenceRuntime(
         })
       }
     }
+    let archiveWrite: Promise<void> | undefined
     for (const id of savedAgents.keys()) {
       if (!next.has(id)) {
         const removed = savedAgents.get(id)!
         savedJson.delete(id)
-        native.removeSession(id).then(() => { onSaveOk('session'); sessionAttempt = 0 }).catch(e => {
+        const st = store.getState()
+        const archived = st.archivedWorkspaces?.find(w => w.agents?.some(a => a.id === id))
+        const removeArchived = async (entry: NonNullable<typeof archived>) => {
+          if (!archiveWrite) {
+            // A quick restore may exactly match the previous debounced save.
+            // That state is no longer on disk once the archive is written.
+            lastMainJson = undefined
+            archiveWrite = withSecrets(() => native.saveStateFile(mainJson(), true))
+          }
+          await archiveWrite
+          // A restore can overtake the main write. Never delete its new file.
+          const now = store.getState()
+          if (!now.agents.some(a => a.id === id) && now.archivedWorkspaces?.includes(entry)) {
+            await native.removeSession(id, true)
+          }
+        }
+        const removal = archived ? removeArchived(archived) : native.removeSession(id)
+        removal.then(() => { onSaveOk('session'); sessionAttempt = 0 }).catch(e => {
           onSaveError('session removal', 'session', e)
           // Keep a tombstone-like old identity so the next sweep retries the
           // delete. Do not restore it if a session with this id was re-added.
@@ -209,50 +229,50 @@ export function createPersistenceRuntime(
     return false
   }
 
-  // Mirror credential fields into the OS keychain (debounced). Once a secret is
-  // confirmed stored, mark it keychain-ready so the main writer redacts it from
-  // the plaintext file; a keychain failure leaves it plaintext (no data loss).
-  const armSecret = () => {
-    if (!ready || !ownsWrites) return
-    if (secretTimer) window.clearTimeout(secretTimer)
-    secretTimer = window.setTimeout(() => {
-      void (async () => {
-        let changed = false
-        const entries = secretEntries(store.getState())
-        const currentAccounts = new Set(entries.map(entry => entry.account))
-        // Dynamic credentials (for example a revoked remote device) must not
-        // survive forever just because their state entry disappeared.
-        for (const account of [...keychainReady]) {
-          if (currentAccounts.has(account)) continue
-          try {
-            await native.secretDelete(account)
-            keychainReady.delete(account)
-            mirroredSecrets.delete(account)
-            changed = true
-          } catch (e) {
-            console.error(`[yaam] keychain cleanup failed for ${account}:`, e)
-          }
+  // All main writers, including close and workspace archive, share one
+  // credential queue. Saving first would rotate plaintext into the backup.
+  let dirtySecrets = false
+  let syncing: Promise<void> | undefined
+  async function mirrorSecrets() {
+    const entries = secretEntries(store.getState())
+    const accounts = new Set(entries.map(e => e.account))
+    for (const account of keychainReady) {
+      if (!accounts.has(account)) entries.push({ account, value: '' })
+    }
+    for (const { account, value } of entries) {
+      try {
+        if (value) {
+          if (keychainReady.has(account) && mirroredSecrets.get(account) === value) continue
+          await native.secretSet(account, value)
+          mirroredSecrets.set(account, value)
+          keychainReady.add(account)
+        } else if (keychainReady.has(account)) {
+          await native.secretDelete(account)
+          keychainReady.delete(account)
+          mirroredSecrets.delete(account)
         }
-        for (const { account, value } of entries) {
-          try {
-            if (value) {
-              if (keychainReady.has(account) && mirroredSecrets.get(account) === value) continue
-              await native.secretSet(account, value)
-              mirroredSecrets.set(account, value)
-              if (!keychainReady.has(account)) { keychainReady.add(account); changed = true }
-            } else if (keychainReady.delete(account)) {
-              await native.secretDelete(account)
-              mirroredSecrets.delete(account)
-              changed = true
-            }
-          } catch (e) {
-            console.error(`[yaam] keychain write failed for ${account}:`, e) // stays plaintext
-          }
+      } catch {
+        // A failed rotation leaves the old value in Keychain. Preserve
+        // the new value in the file under the existing fallback policy.
+        if (value) {
+          keychainReady.delete(account)
+          mirroredSecrets.delete(account)
         }
-        // re-persist redacted now that new secrets are safely in the keychain
-        if (changed) native.saveStateFile(JSON.stringify(redactSecrets(selectMainState(store.getState()), keychainReady))).catch(() => {})
-      })()
-    }, 900)
+        console.error('[yaam] keychain update failed')
+      }
+    }
+  }
+
+  function withSecrets(save: () => Promise<void>): Promise<void> {
+    if (syncing) return syncing.then(() => withSecrets(save))
+    if (!dirtySecrets || !native.isTauri) return save()
+    dirtySecrets = false
+    syncing = mirrorSecrets().finally(() => { syncing = undefined })
+    return syncing.then(() => withSecrets(save))
+  }
+
+  function mainJson() {
+    return JSON.stringify(redactSecrets(selectMainState(store.getState()), keychainReady))
   }
 
   // Persist both partitions from the latest state, through the same selectors as
@@ -265,7 +285,7 @@ export function createPersistenceRuntime(
     if (!ready) return
     const st = store.getState()
     const writes: Array<Promise<unknown>> = [
-      native.saveStateFile(JSON.stringify(redactSecrets(selectMainState(st), keychainReady)))
+      withSecrets(() => native.saveStateFile(mainJson()))
         .then(() => onSaveOk('main')).catch(e => onSaveError('main', 'main', e)),
     ]
     for (const a of st.agents) {
@@ -297,12 +317,18 @@ export function createPersistenceRuntime(
       for (const { account, value } of entries) {
         if (keychainReady.has(account) && value) mirroredSecrets.set(account, value)
       }
-      if (ownsWrites && entries.some(({ account, value }) => value && !keychainReady.has(account))) armSecret()
+      if (ownsWrites && native.isTauri && entries.some(({ account, value }) => value && !keychainReady.has(account))) {
+        dirtySecrets = true
+        armMain()
+      }
     },
     start() {
       if (started) return
       started = true
-      unsubs.push(store.subscribe((s, prev) => { if (mainPartitionChanged(s, prev)) armMain() }))
+      unsubs.push(store.subscribe((s, prev) => {
+        if (ready && secretsChanged(s, prev)) dirtySecrets = true
+        if (mainPartitionChanged(s, prev)) armMain()
+      }))
       unsubs.push(store.subscribe((s, prev) => {
         if (!sessionsChanged(s, prev)) return
         if (ready && sessionSetChanged(s.agents)) {
@@ -310,7 +336,6 @@ export function createPersistenceRuntime(
           writeSessions()
         } else armSession()
       }))
-      unsubs.push(store.subscribe((s, prev) => { if (secretsChanged(s, prev)) armSecret() }))
       // The Tauri close→flush→destroy handshake is owned by the (role-aware)
       // app runtime, which flushes only for the main window and also closes its
       // workspace satellites. Here we keep just the plain-browser fallback.
@@ -321,10 +346,9 @@ export function createPersistenceRuntime(
       started = false
       if (mainTimer) window.clearTimeout(mainTimer)
       if (sessionTimer) window.clearTimeout(sessionTimer)
-      if (secretTimer) window.clearTimeout(secretTimer)
       for (const u of unsubs) u()
       unsubs.length = 0
-      mainTimer = undefined; sessionTimer = undefined; secretTimer = undefined
+      mainTimer = undefined; sessionTimer = undefined
       window.removeEventListener('beforeunload', onBeforeUnload)
     },
   }

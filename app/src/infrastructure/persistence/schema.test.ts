@@ -15,6 +15,15 @@ function baseState(over: Partial<AppState> = {}): AppState {
 }
 
 describe('persistence selectors', () => {
+  it('filters legacy archives as strictly as session files', () => {
+    const archivedWorkspaces = [{ agents: [{ id: 'a', acp: true, acpDraft: 'draft',
+      acpLive: { sharedDraft: 'private-token', context: [{ data: 'private-image' }] },
+      acpFeed: [{ kind: 'thought', text: 'private-thought' }, { kind: 'tool', text: 'test', detail: 'private-output' }] }] }] as unknown as AppState['archivedWorkspaces']
+    const result = selectMainState(baseState({ archivedWorkspaces })).archivedWorkspaces
+    expect(JSON.stringify(result)).not.toContain('private')
+    expect(result?.[0].agents[0]).toMatchObject({ status: 'idle', acpDraft: 'draft', acpFeed: [{ kind: 'tool', text: 'test' }] })
+  })
+
   it('selectMainState omits agents, stamps schemaVersion, caps history slices', () => {
     const s = baseState({
       agents: [{ id: 'a1' }] as unknown as AppState['agents'],
@@ -35,7 +44,7 @@ describe('persistence selectors', () => {
     const agent = { id: 'a1', status: 'running', escReason: 'prompt', cmd: 'claude', log: Array.from({ length: 500 }, (_, i) => ({ t: 'out', x: `${i}` })) } as unknown as AppState['agents'][number]
     const out = selectSession(agent)
     expect(out.agent.id).toBe('a1')
-    expect((out.agent as Record<string, unknown>).cmd).toBe('claude') // durable config kept
+    expect(out.agent.cmd).toBe('claude') // durable config kept
     expect('status' in out.agent).toBe(false) // runtime status dropped
     expect('escReason' in out.agent).toBe(false)
     expect(out.agent.log.length).toBe(200)

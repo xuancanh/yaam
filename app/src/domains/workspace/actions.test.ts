@@ -12,7 +12,7 @@ function fakePort(over: Partial<SessionProcessPort> = {}): SessionProcessPort {
   return {
     isTauri: false,
     spawnSession: vi.fn(async () => {}), killSession: vi.fn(async () => {}), removeSession: vi.fn(async () => {}),
-    writeSession: vi.fn(async () => {}), sendLine: vi.fn(), detectCliSession: vi.fn(async () => null), hooksInfo: vi.fn(async () => null), installKiroHooks: vi.fn(async () => {}), watchTranscript: vi.fn(async () => {}), claudeTranscriptExists: vi.fn(async () => true), unwatchTranscript: vi.fn(async () => {}), freePort: vi.fn(async () => null), watchOpencode: vi.fn(async () => {}), unwatchOpencode: vi.fn(async () => {}), acpStart: vi.fn(async () => {}), acpCancel: vi.fn(async () => {}), acpStop: vi.fn(async () => {}),
+    writeSession: vi.fn(async () => {}), sendLine: vi.fn(), detectCliSession: vi.fn(async () => null), hooksInfo: vi.fn(async () => null), installKiroHooks: vi.fn(async () => {}), watchTranscript: vi.fn(async () => {}), claudeTranscriptExists: vi.fn(async () => true), unwatchTranscript: vi.fn(async () => {}), freePort: vi.fn(async () => null), watchOpencode: vi.fn(async () => {}), unwatchOpencode: vi.fn(async () => {}), acpPrompt: vi.fn(async () => {}), acpStart: vi.fn(async () => {}), acpCancel: vi.fn(async () => {}), acpStop: vi.fn(async () => {}),
     createWorktree: vi.fn(async () => { throw new Error('no worktrees in tests') }),
     sandboxWrapper: vi.fn(async () => "sandbox-exec -f '/fake.sb'"),
     detachedSpawn: vi.fn(async () => 'attach-cmd'),
@@ -89,6 +89,26 @@ describe('createWorkspaceActions.deleteWorkspace', () => {
 })
 
 describe('createWorkspaceActions.archiveWorkspace', () => {
+  it('stops GUI peers, drops private state and ignores late satellite sync', () => {
+    const port = fakePort()
+    const gui = { ...agent('gui', 'ws-b'), acp: true, cliSessionId: 'thread', acpDraft: 'draft',
+      acpLive: { connection: 'child', ready: true, context: [] } }
+    const h = harness(baseState({ agents: [gui], detachedWorkspaces: ['ws-b'] }), port)
+    h.actions.archiveWorkspace('ws-b')
+    expect(port.acpStop).toHaveBeenCalledWith('gui', 'child')
+    expect(port.removeSession).not.toHaveBeenCalled() // persistence first saves the archive
+    expect(h.state().archivedWorkspaces[0].agents[0].acpLive).toBeUndefined()
+    h.actions.reattachWorkspace('ws-b', undefined, [gui])
+    expect(h.state().agents).toHaveLength(0)
+    h.actions.restoreWorkspace('ws-b')
+    h.actions.mergeDetachedWorkspace('ws-b', h.state().workspaceData['ws-b'], [gui])
+    expect(h.state().agents[0]).toMatchObject({ acpDraft: 'draft', cliSessionId: 'thread', status: 'idle' })
+    expect(h.state().agents[0].acpLive).toBeUndefined()
+    h.actions.archiveWorkspace('ws-b')
+    h.actions.deleteArchivedWorkspace('ws-b')
+    expect(port.removeSession).toHaveBeenLastCalledWith('gui')
+  })
+
   it('closes every session (including a detached workspace) and stores the state', () => {
     const port = fakePort()
     const h = harness(baseState({
@@ -102,8 +122,8 @@ describe('createWorkspaceActions.archiveWorkspace', () => {
     for (const id of ['a1', 'a2']) {
       expect(port.killSession).toHaveBeenCalledWith(id)
       expect(h.ctx.disposeSessionRuntime).toHaveBeenCalledWith(id)
-      expect(port.removeSession).toHaveBeenCalledWith(id)
     }
+    expect(port.removeSession).not.toHaveBeenCalled()
     expect(port.killSession).not.toHaveBeenCalledWith('keep')
     const s = h.state()
     expect(s.workspaces.map(w => w.id)).toEqual(['ws-a'])
@@ -174,11 +194,12 @@ describe('createWorkspaceActions restore / delete archived', () => {
     expect(s.archivedWorkspaces).toHaveLength(0)
   })
 
-  it('deleteArchivedWorkspace drops it permanently and touches no sessions', () => {
+  it('deleteArchivedWorkspace removes residual files without stopping live sessions', () => {
     const port = fakePort()
     const h = harness(baseState({ archivedWorkspaces: [archivedEntry] }), port)
     h.actions.deleteArchivedWorkspace('ws-x')
     expect(h.state().archivedWorkspaces).toHaveLength(0)
+    expect(port.removeSession).toHaveBeenCalledWith('old')
     expect(port.killSession).not.toHaveBeenCalled()
   })
 })

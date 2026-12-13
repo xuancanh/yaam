@@ -8,17 +8,20 @@ import type { MutableRefObject } from 'react'
 import type { AgentTemplate, AppState, EventType, SandboxConfig, TaskChatMsg } from '../../core/types'
 import { dispatch } from '../../core/store'
 import { hasCreds } from '../../master'
+import { guiMcpServers } from './gui-mcp'
+import { startGuiAgent } from './start-gui-agent'
 import { buildLaunch } from './launch'
+import type { LaunchOpts } from './launch'
 import { focusSessionIn } from './layout-state'
 import { adapterFor } from '../../core/agent-adapters'
 import { withSensingFlags } from './sensing-flags'
-import { envPrefix, sendLineToSession, typeForCommand } from './command'
+import { envPrefix, typeForCommand } from './command'
 import { findMachine, wrapLaunch } from './remote-machine'
 import { sandboxLocalWrap, sandboxRemoteWrap } from './sandbox'
 import { probeRemoteCliSession } from './remote-probe'
 import { realSessionProcessPort } from './ports'
 import type { SessionProcessPort } from './ports'
-import { buildTemplateCommand } from '../schedules/template-command'
+import { templateLaunch } from '../schedules/template-command'
 import { taskContract, taskWorkText } from '../board/task-prompt'
 import { findTaskInState, updateLocatedTask } from '../board/task-state'
 import { createSessionActivity, withActivityTargets } from '../activity/history'
@@ -43,7 +46,7 @@ export interface LaunchRuntimeCtx {
 
 export interface LaunchRuntime {
   probeCliSession: (id: string, command: string, cwd: string, isResume: boolean) => void
-  launchSession: (command: string, cwd: string, nameHint?: string, typeId?: string, workspaceId?: string, opts?: { ephemeral?: boolean; autoArchive?: boolean; templateId?: string; terminalShell?: string; isolate?: boolean; detached?: boolean; machineId?: string; sandbox?: SandboxConfig }) => string | null
+  launchSession: (command: string, cwd: string, nameHint?: string, typeId?: string, workspaceId?: string, opts?: LaunchOpts) => string | null
   launchFromTemplate: (templateId: string, task?: string, workspaceId?: string, cwdOverride?: string, forceEphemeral?: boolean, contract?: string, isolate?: boolean, machineIdOverride?: string, sandboxOverride?: SandboxConfig | false) => string | null
   spawnTaskSession: (taskId: string, opts?: { extraInstructions?: string; briefWatcher?: boolean; workspaceId?: string }) => string | null
   spawnSessionForTask: (taskId: string, workspaceId?: string) => void
@@ -110,7 +113,7 @@ export function createLaunchRuntime(ctx: LaunchRuntimeCtx): LaunchRuntime {
     }
 
     // Create optimistic session state, spawn its PTY, and attach lifecycle tracking.
-    const launchSession = (command: string, cwd: string, nameHint?: string, typeId?: string, workspaceId?: string, opts?: { ephemeral?: boolean; autoArchive?: boolean; templateId?: string; terminalShell?: string; isolate?: boolean; detached?: boolean; machineId?: string; sandbox?: SandboxConfig }): string | null => {
+    const launchSession = (command: string, cwd: string, nameHint?: string, typeId?: string, workspaceId?: string, opts?: LaunchOpts): string | null => {
       const machine = findMachine(stateRef.current.settings?.machines, opts?.machineId)
       const sandboxCwd = cwd.trim() || machine?.remoteDir?.trim() || ''
       if (opts?.sandbox && (!sandboxCwd || sandboxCwd === '~' || sandboxCwd === '/')) {
@@ -130,15 +133,9 @@ export function createLaunchRuntime(ctx: LaunchRuntimeCtx): LaunchRuntime {
         if (agent.workspaceId !== s.activeWorkspace) return withAgent
         return { ...focusSessionIn(withAgent, id), newSessionOpen: false }
       })
-      const termHandle = port.attachTerminal(id, line => { appendTail(id, line); ctx.bufferOutput?.(id, line) }, () => clearNeeds(id), () => bumpSettle(id), text => {
-        recordSubmit(id, text)
-        // ACP sessions have no PTY echo: show the typed line, then send it as
-        // the next prompt turn (sendLineToSession routes ACP to acp_prompt)
-        if (stateRef.current.agents.find(a => a.id === id)?.acp && text.trim()) {
-          termHandle.writeln(`\x1b[36m› ${text}\x1b[0m`)
-          sendLineToSession(id, text)
-        }
-      })
+      if (!agent.acp) port.attachTerminal(id,
+        line => { appendTail(id, line); ctx.bufferOutput?.(id, line) },
+        () => clearNeeds(id), () => bumpSettle(id), text => recordSubmit(id, text))
       const fail = (err: unknown) => {
         dispatch(s => ({
           ...s,
@@ -153,16 +150,10 @@ export function createLaunchRuntime(ctx: LaunchRuntimeCtx): LaunchRuntime {
         // terminal. Plain terminal sessions already carry terminalShell and
         // launch that shell directly instead.
         const commandShell = opts?.terminalShell ? undefined : (stateRef.current.settings?.shell || 'zsh')
-        // ACP sessions: the agent speaks the protocol over stdio, no PTY. The
-        // terminal becomes a rendered feed (acp-events); prompts and answers
-        // flow through the Rust peer. Local only — the child runs beside us.
-        if (launchType?.acp) {
-          if (machine) {
-            fail('ACP sessions run locally — launch without a machine')
-            return
-          }
-          termHandle.writeln('\x1b[90mACP session — a live feed of the agent protocol; typed lines go to session/prompt.\x1b[0m')
-          await port.acpStart(id, spawnCommand, spawnCwd || agent.cwd || '', commandShell)
+        if (agent.acp) {
+          if (machine) throw new Error('YAAM GUI sessions require a local folder')
+          const servers = guiMcpServers(opts?.guiMcp ?? [], stateRef.current.mcpServers ?? [])
+          await startGuiAgent(port, agent, spawnCwd ?? '', commandShell, launchType?.env, undefined, servers)
           return
         }
         const sandbox = plan.agent.sandbox
@@ -253,7 +244,7 @@ export function createLaunchRuntime(ctx: LaunchRuntimeCtx): LaunchRuntime {
       }
       const tpl = forceEphemeral && stored.mode !== 'ephemeral' ? { ...stored, mode: 'ephemeral' as const } : stored
       const type = st.agentTypes.find(t => t.id === tpl.typeId)
-      const command = buildTemplateCommand(tpl, type, task, contract)
+      const { command, guiPrompt } = templateLaunch(tpl, type, task, contract)
       const machineId = machineIdOverride ?? tpl.machineId
       const machine = findMachine(st.settings?.machines, machineId)
       const cwd = cwdOverride || tpl.cwd || machine?.remoteDir || (!machine ? st.settings.defaultCwd : '') || ''
@@ -262,6 +253,7 @@ export function createLaunchRuntime(ctx: LaunchRuntimeCtx): LaunchRuntime {
         machineId,
         // false = explicitly off (dialog unchecked); undefined = inherit template
         sandbox: sandboxOverride === false ? undefined : (sandboxOverride ?? tpl.sandbox),
+        guiPrompt,
       })
       if (id) logEvent('route', id, `Launched template “${tpl.name}”${task ? ` · ${task.slice(0, 48)}` : ''}`)
       return id
@@ -306,7 +298,8 @@ export function createLaunchRuntime(ctx: LaunchRuntimeCtx): LaunchRuntime {
           id: '', name: task.title.slice(0, 18), typeId: type.id, mode: interactive ? 'interactive' : 'ephemeral',
           prompt: '{task}', systemPrompt: '', model: '', approval: 'edits', cwd: '', extraArgs: '', autoArchive: false,
         }
-        id = launchSession(buildTemplateCommand(synth, type, work, contract), runCwd || st.settings.defaultCwd || '', task.title.slice(0, 18), type.id, workspaceId, { ephemeral: !interactive, isolate, machineId: task.machineId })
+        const { command, guiPrompt } = templateLaunch(synth, type, work, contract)
+        id = launchSession(command, runCwd || st.settings.defaultCwd || '', task.title.slice(0, 18), type.id, workspaceId, { ephemeral: !interactive, isolate, machineId: task.machineId, guiPrompt })
       }
       if (!id) return null
       if (prior) {

@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useActions } from '../../store'
 import type { Agent } from '../../core/types'
+import { WorktreeCheck } from './WorktreeCheck'
 import { confirmAction } from '../../components/Confirm'
 
 // The redesigned review→merge closer for worktree-isolated sessions, rendered
@@ -44,6 +45,7 @@ export function WorktreeMergeBar({ agent, onDone }: { agent: Agent; onDone?: () 
 
   return (
     <div style={{ borderTop: '1px solid var(--line)', flexShrink: 0 }}>
+      <WorktreeCheck key={wt.root} root={wt.root} />
       {err && (
         <div className="mono" style={{ padding: '8px 14px', fontSize: 11, color: 'var(--red-soft)', whiteSpace: 'pre-wrap', maxHeight: 96, overflowY: 'auto', borderBottom: '1px solid var(--line)' }}>
           {err}

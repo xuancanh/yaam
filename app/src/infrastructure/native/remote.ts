@@ -5,6 +5,10 @@
 import { invoke } from '@tauri-apps/api/core'
 import { isTauri } from './base'
 
+export function remoteAttachment(path: string) {
+  return invoke<{ mime: string; data: string }>('remote_attachment', { path })
+}
+
 export interface RemoteInfo {
   url: string
   token: string
@@ -118,7 +122,7 @@ export interface RemotePushRequest {
   title: string
   body: string
   tag: string
-  /** what tapping opens on the phone: session:<id>, task:<id>, chat:<id>, master, inbox */
+  /** what tapping opens on the phone: gui:[workspace,id], session:<id>, task:<id>, chat:<id>, master, inbox */
   open: string
 }
 

@@ -18,6 +18,8 @@ export interface WorkspaceSlice {
    *  switcher until the satellite closes. Runtime-only (never persisted), so a
    *  restart starts with everything reattached. */
   detachedWorkspaces: string[]
+  /** Runtime only. A satellite must not expose the main window's saved layout while connecting. */
+  satelliteReady?: boolean
   /** workspaces the user closed — their state is preserved for restore/delete
    *  from the Archived Workspaces page. Persisted. */
   archivedWorkspaces: ArchivedWorkspace[]

@@ -6,6 +6,7 @@ import type { MutableRefObject } from 'react'
 import type { AppState, BoardCol, BoardTask } from '../../core/types'
 import { buildMonitorCfg, hasCreds } from '../../master'
 import { mkId } from '../../shared/id'
+import { worktreeBusy } from '../session/worktree-users'
 import { worktreeMerge, worktreeRemove } from '../../core/native'
 import { realSessionProcessPort } from '../session/ports'
 import type { SessionProcessPort } from '../session/ports'
@@ -176,8 +177,11 @@ export function createBoardActions(ctx: BoardActionsCtx): BoardActions {
       if (!t) return
       const prev = t.agentId ? stateRef.current.agents.find(a => a.id === t.agentId) : undefined
       if (prev && (prev.status === 'running' || prev.status === 'needs')) {
-        ctx.markUserStopped(prev.id)
-        port.killSession(prev.id).catch(() => {})
+        if (prev.acp) void port.acpStop(prev.id, prev.acpLive?.connection).catch(() => {})
+        else {
+          ctx.markUserStopped(prev.id)
+          port.killSession(prev.id).catch(() => {})
+        }
       }
       const event = createTaskActivity(stateRef.current, taskId, {
         category: 'action', actor: 'user', kind: 'launch', text: 'Requested task relaunch',
@@ -348,6 +352,8 @@ export function createBoardActions(ctx: BoardActionsCtx): BoardActions {
           .map(aid => st.agents.find(a => a.id === aid))
           .find(a => a?.status === 'running' || a?.status === 'needs')
         if (live) return `stop session “${live.name}” before approving and removing its worktree`
+        const busy = worktreeBusy(st.agents, wt.root)
+        if (busy) return busy
         const results = await worktreeMerge(wt.root, `yaam: ${task.title.slice(0, 60)}`).catch(e => [
           { name: 'worktree', status: 'error', detail: e instanceof Error ? e.message : String(e) },
         ])
@@ -357,6 +363,8 @@ export function createBoardActions(ctx: BoardActionsCtx): BoardActions {
           return summary
         }
         try {
+          const inUse = worktreeBusy(stateRef.current.agents, wt.root)
+          if (inUse) throw new Error(inUse)
           await worktreeRemove(wt.root)
         } catch (e) {
           const detail = `changes merged, but worktree cleanup failed: ${e instanceof Error ? e.message : String(e)}`

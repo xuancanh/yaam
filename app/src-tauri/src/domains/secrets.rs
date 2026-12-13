@@ -6,7 +6,12 @@ use keyring::Entry;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-const SERVICE: &str = "dev.yaam.conductor";
+// Keep separately identified development builds out of the installed app's keychain.
+static SERVICE: OnceLock<String> = OnceLock::new();
+
+pub(crate) fn init(identifier: &str) {
+    SERVICE.get_or_init(|| identifier.to_owned());
+}
 const MAX_ACCOUNT_BYTES: usize = 512;
 const MAX_SECRET_BYTES: usize = 1024 * 1024;
 const ACL_BACKUP_PREFIX: &str = "__yaam_acl_backup__.";
@@ -40,7 +45,8 @@ fn entry(account: &str) -> Result<Entry, String> {
     {
         return Err("secret key is empty, oversized, or contains control characters".into());
     }
-    Entry::new(SERVICE, account).map_err(|e| e.to_string())
+    let service = SERVICE.get().ok_or("Keychain service is not initialized")?;
+    Entry::new(service, account).map_err(|e| e.to_string())
 }
 
 fn delete_entry(account: &str) -> Result<(), String> {
@@ -185,6 +191,7 @@ mod tests {
 
     #[test]
     fn validates_keychain_account_names_before_os_access() {
+        super::init("dev.yaam.test");
         assert!(entry("").is_err());
         assert!(entry("line\nbreak").is_err());
         assert!(entry(&"x".repeat(513)).is_err());

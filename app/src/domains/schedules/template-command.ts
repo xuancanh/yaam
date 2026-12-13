@@ -22,13 +22,25 @@ function genericArgs(spec: HeadlessSpec): string[] {
  * long-running session seeded with the prompt. `{task}` in the prompt is
  * replaced by the task text; without the placeholder the task is appended.
  */
-export function buildTemplateCommand(tpl: AgentTemplate, type: AgentType | undefined, task?: string, contract?: string): string {
-  const bin = (type?.model ?? tpl.typeId).trim() || 'claude'
+function templatePrompt(tpl: AgentTemplate, task?: string, contract?: string): string {
   const base = tpl.prompt.includes('{task}')
     ? tpl.prompt.replaceAll('{task}', task ?? '')
     : [tpl.prompt, task ?? ''].filter(Boolean).join('\n\n')
   // the verification contract (criteria + goal) rides AFTER the composed prompt
-  const prompt = [base.trim(), (contract ?? '').trim()].filter(Boolean).join('\n\n')
+  return [base.trim(), (contract ?? '').trim()].filter(Boolean).join('\n\n')
+}
+
+/** How to launch a template. A GUI agent type starts its protocol command and
+ * takes the prompt as its first message; approvals then come from the GUI. */
+export function templateLaunch(tpl: AgentTemplate, type: AgentType | undefined, task?: string, contract?: string): { command: string; guiPrompt?: string } {
+  if (!type?.acp) return { command: buildTemplateCommand(tpl, type, task, contract) }
+  const prompt = templatePrompt(tpl, task, contract)
+  return { command: type.model.trim(), guiPrompt: [tpl.systemPrompt.trim(), prompt].filter(Boolean).join('\n\n') }
+}
+
+export function buildTemplateCommand(tpl: AgentTemplate, type: AgentType | undefined, task?: string, contract?: string): string {
+  const bin = (type?.model ?? tpl.typeId).trim() || 'claude'
+  const prompt = templatePrompt(tpl, task, contract)
   const spec: HeadlessSpec = {
     mode: tpl.mode, model: tpl.model, systemPrompt: tpl.systemPrompt,
     approval: tpl.approval, extraArgs: tpl.extraArgs, prompt,

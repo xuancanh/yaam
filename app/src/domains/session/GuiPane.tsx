@@ -1,0 +1,335 @@
+import { memo, useId, useLayoutEffect, useEffect, useRef, useState } from 'react'
+import type { AcpItem, Agent } from '../../core/types'
+import { useActions, useConductorSelector } from '../../store'
+import { guiSandboxStatus } from './sandbox'
+import { failedPrompt } from './gui-retry'
+import { InterruptedQueue, WaitingForStop } from './GuiInterruption'
+import { GuiRecovery } from './GuiRecovery'
+import { GuiTools } from './GuiTools'
+import { useAppStore } from '../../core/store'
+import { GuiInput } from './GuiInput'
+import { GuiContext } from './GuiContext'
+import { draftLabel, prepareGuiPrompt } from './gui-context'
+import { acpCancel, acpModel, acpSteer } from '../../core/native'
+import { setGuiSelection } from '../../core/terminals'
+import { ProposedChanges } from '../../components/ProposedChanges'
+import { Markdown } from '../../components/Markdown'
+import { Icon } from '../../components/ui'
+import { deliverAcpAnswer, guiError, patchGui, setGuiDraft } from './acp-events'
+
+const row = { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } as const
+const card = { background: 'var(--panel)', border: '1px solid var(--line2)', borderRadius: 12, padding: '10px 12px' }
+const secondary = { color: 'var(--mut)', fontSize: 12 }
+const column = { width: '100%', maxWidth: 800, margin: '0 auto', minWidth: 0 }
+const button = { flex: 'none', padding: '5px 11px', fontSize: 12 }
+const select = { ...button, maxWidth: 180, color: 'var(--text2)', background: 'transparent', border: '1px solid var(--line2)', borderRadius: 7 }
+const toolColor = (status?: string) => status === 'failed' ? 'var(--red-soft)' : status === 'completed' ? 'var(--green)' : 'var(--amber)'
+
+function ToolTitle({ item }: { item: AcpItem }) {
+  return <>
+    <span style={{ display: 'inline-block', width: 6, height: 6, borderRadius: 3, marginRight: 8, verticalAlign: 'middle', background: toolColor(item.status) }} />
+    <span className="mono" style={{ color: 'var(--text2)' }}>{item.text || 'Tool call'}</span>
+    {item.exitCode ? <span style={{ color: 'var(--red-soft)' }}> · exit {item.exitCode}</span> : null}
+  </>
+}
+
+const Item = memo(function Item({ item, name }: { item: AcpItem; name: string }) {
+  switch (item.kind) {
+    case 'correction':
+    case 'user':
+      return <div style={{ ...card, alignSelf: 'flex-end', maxWidth: '88%', whiteSpace: 'pre-wrap', background: 'var(--panel2)', borderBottomRightRadius: 3 }}>{item.text}</div>
+    case 'assistant':
+      return <div><div className="grotesk" style={{ fontWeight: 600, color: 'var(--accent)', fontSize: 12.5, marginBottom: 4 }}>{name}</div><Markdown text={item.text} /></div>
+    case 'thought':
+      return <details style={secondary}><summary style={{ cursor: 'pointer' }}>Thinking</summary><Markdown text={item.text} /></details>
+    case 'tool': {
+      const open = item.status === 'failed'
+      if (item.children?.length) return <details style={secondary} open={!['completed', 'failed'].includes(item.status ?? '')}>
+        <summary style={{ cursor: 'pointer' }}><ToolTitle item={item} /> · {item.children.length} subagents</summary>
+        {item.children.map(child => <div key={child.id} style={{ marginTop: 6, paddingLeft: 12, borderLeft: '2px solid var(--line2)' }}>
+          {child.name || 'Subagent'} · {child.status || 'running'}
+          {child.tools?.map((tool, i) => <div key={i} className="mono">{tool.name} · {tool.status}</div>)}
+        </div>)}
+      </details>
+      return item.detail
+        ? <details style={secondary} open={open}><summary style={{ cursor: 'pointer' }}><ToolTitle item={item} /></summary>
+          <pre className="mono" style={{ ...card, padding: '8px 10px', marginTop: 6, fontSize: 11.5, whiteSpace: 'pre-wrap', maxHeight: 240, overflow: 'auto' }}>{item.detail}</pre>
+        </details>
+        : <div style={secondary}><ToolTitle item={item} /></div>
+    }
+    case 'plan':
+      return <div style={{ ...card, ...secondary, whiteSpace: 'pre-wrap' }}><div style={{ color: 'var(--text2)', fontWeight: 600, marginBottom: 4 }}>Plan</div>{item.text}</div>
+    case 'error':
+      return <div role="alert" style={{ color: 'var(--red-soft)', fontSize: 13 }}>{item.text}</div>
+    default:
+      return <div style={{ ...secondary, textAlign: 'center', color: 'var(--dim)' }}>{item.text}</div>
+  }
+})
+
+/** Turn progress with elapsed time. Only this line ticks each second. */
+const turnStarts = new Map<string, number>()
+function BusyLine({ turn, label }: { turn: string; label: string }) {
+  // Survives remounts, such as an approval card hiding the line mid-turn.
+  if (!turnStarts.has(turn)) {
+    if (turnStarts.size > 50) turnStarts.clear()
+    turnStarts.set(turn, Date.now())
+  }
+  const start = turnStarts.get(turn)!
+  const [, tick] = useState(0)
+  useEffect(() => {
+    const timer = window.setInterval(() => tick(n => n + 1), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+  const s = Math.floor((Date.now() - start) / 1000)
+  return <span role="status" style={{ ...secondary, color: 'var(--accent)' }}>
+    {label} · {s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's'}
+    <span style={{ color: 'var(--dim)' }}> · Esc to stop</span>
+  </span>
+}
+
+// Fold runs of three or more completed calls. Failures, active work and
+// delegation stay visible.
+const Transcript = memo(function Transcript({ feed, name }: { feed: AcpItem[]; name: string }) {
+  const groups: AcpItem[][] = []
+  const routine = (i: AcpItem) => i.kind === 'tool' && i.status === 'completed' && !i.children?.length
+  for (const item of feed) {
+    const last = groups.at(-1)
+    if (last && routine(item) && routine(last[0])) last.push(item)
+    else groups.push([item])
+  }
+  return groups.map(group => {
+    const items = group.map(item => <Item key={item.id} item={item} name={name} />)
+    return group.length < 3 ? items : <details key={group[0].id} style={secondary}>
+      <summary style={{ cursor: 'pointer' }}>{group.length} tool calls</summary>
+      <div style={{ display: 'grid', gap: 6, marginTop: 6, paddingLeft: 12 }}>{items}</div>
+    </details>
+  })
+})
+
+/** A local coding thread in the regular Work pane. File review and a separate
+ * shell stay available through the surrounding pane, including in splits. */
+export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, openShell }: {
+  agent: Agent; active: boolean; toggleChanges: () => void; changesOpen: boolean; openShell?: () => void
+}) {
+  const { sendPrompt } = useActions()
+  const agent = useConductorSelector(s => s.agents.find(a => a.id === initial.id)) ?? initial
+  const { id, acpLive: live, status } = agent
+  const feed = agent.acpFeed ?? []
+  const pending = live?.pending ?? []
+  const decision = pending[0]
+  const stopped = status === 'idle' || status === 'error'
+  const ready = !stopped && live?.ready
+  const busy = !!live?.busy && !stopped
+  const [reading, setReading] = useState(false)
+  const [sending, setSending] = useState(false)
+  const [contextOpen, setContextOpen] = useState(false)
+  const attachments = live?.context ?? []
+  const draft = agent.acpDraft ?? ''
+  const queue = live?.queue ?? []
+  const retry = !busy && !decision ? failedPrompt(feed) : undefined
+  const auth = !busy && feed.at(-1)?.authRequired
+  const settings = [...(live?.model ? [live.model] : []), ...(live?.controls ?? [])]
+  const sandbox = guiSandboxStatus(agent)
+  // The diff already names its files.
+  const detail = decision?.detail?.split('\n').filter(l => !decision.proposal?.some(c => c.path === l || l.endsWith('/' + c.path))).join('\n')
+  const text = useRef<HTMLTextAreaElement>(null)
+  const scroller = useRef<HTMLDivElement>(null)
+  const requestDescription = useId()
+  const permission = useRef<HTMLDivElement>(null)
+  const requestId = decision?.requestId
+  // After answering from the keyboard, move focus to the next request or back
+  // to the composer. Never land on a fresh Allow button under a held Enter.
+  useLayoutEffect(() => {
+    if (!active || stopped) return
+    const at = document.activeElement
+    if (at && at !== document.body && !permission.current?.contains(at)) return
+    if (requestId != null) permission.current?.focus()
+    else text.current?.focus({ preventScroll: true })
+  }, [active, stopped, requestId])
+  const follow = useRef(true)
+  const blocked = reading || !!live?.cancelling || !ready || !!decision || sending || !!live?.changingModel || !!live?.sendingQueued || !draft.trim()
+  const disabled = blocked || (busy && (queue.length >= 5 || !!live?.queuePaused))
+  useLayoutEffect(() => {
+    const el = scroller.current
+    if (!el) return
+    if (initial.acpLive?.scroll != null) {
+      follow.current = false
+      el.scrollTop = initial.acpLive.scroll
+    }
+    const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(() => {
+      if (follow.current) el.scrollTop = el.scrollHeight
+    })
+    resize?.observe(el)
+    return () => {
+      resize?.disconnect()
+      patchGui(id, { scroll: follow.current ? undefined : el.scrollTop })
+    }
+    // Only restore when this keyed pane mounts.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id])
+  useEffect(() => {
+    const el = scroller.current
+    if (follow.current && el) el.scrollTop = el.scrollHeight
+  }, [agent.acpFeed])
+  const submit = async (steer = false) => {
+    if (steer ? blocked : disabled) return
+    const pendingDraft = { text: draft.trim(), attachments }
+    const unchanged = () => {
+      const current = useAppStore.getState().agents.find(a => a.id === id)
+      return current && current.acpLive?.connection === live?.connection && current.acpDraft === agent.acpDraft && current.acpLive?.context === live?.context
+    }
+    const clear = () => {
+      if (!unchanged()) return
+      setGuiDraft(id, '')
+      patchGui(id, { context: undefined })
+      setContextOpen(false)
+    }
+    if (busy && !steer) {
+      patchGui(id, { queue: [...queue, attachments.length ? pendingDraft : pendingDraft.text] })
+      clear()
+      return
+    }
+    setSending(true)
+    follow.current = true
+    try {
+      const prepared = attachments.length ? await prepareGuiPrompt(agent, pendingDraft, useAppStore.getState) : undefined
+      if (!unchanged()) throw new Error('The draft changed. Review it before sending.')
+      if (steer) {
+        if (live?.turnId == null) throw new Error('No active turn.')
+        await acpSteer(id, live.turnId, prepared?.text ?? pendingDraft.text, prepared?.context)
+        clear()
+      } else if (await (prepared ? sendPrompt(id, prepared.text, undefined, prepared.context) : sendPrompt(id, pendingDraft.text))) {
+        clear()
+      }
+    } catch (err) { guiError(id, err) }
+    finally {
+      setSending(false)
+      text.current?.focus()
+    }
+  }
+  const stop = () => void acpCancel(id, live?.turnId).catch(err => {
+    const now = useAppStore.getState().agents.find(a => a.id === id)?.acpLive
+    if (now?.busy && now.connection === live?.connection && now.turnId === live?.turnId) guiError(id, err)
+  })
+  const removeQueued = (index: number) => patchGui(id, { queue: queue.filter((_, i) => i !== index), queuePaused: queue.length > 1 && live?.queuePaused })
+  const last = agent.log.at(-1)
+  const error = live?.error ?? (stopped && (last?.t === 'err' || status === 'error') ? last?.x : undefined)
+  // Turn progress shows under the transcript; this is only connection state.
+  const state = decision || busy ? '' : auth ? 'Sign-in required' : ready ? '' : error ? 'Not connected' : 'Connecting…'
+  return (
+    <div className="gui-surface" role="region" aria-label={agent.name + ' in ' + agent.cwd}>
+    <div style={{ display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: 0, flex: 1, overflowWrap: 'anywhere' }}>
+      <GuiTools agent={agent} />
+      <div ref={scroller} onMouseUp={() => setGuiSelection(id, window.getSelection()?.toString().trim() ?? '')} onScroll={e => {
+        const el = e.currentTarget
+        follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 50
+      }} style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '20px clamp(12px, 3%, 30px)', display: 'flex', flexDirection: 'column' }}>
+        <div style={{ ...column, display: 'flex', flexDirection: 'column', gap: 12, fontSize: 14, lineHeight: 1.6, marginBlock: feed.length ? 0 : 'auto' }}>
+          {!feed.length && <div style={{ textAlign: 'center' }}>
+            <div className="grotesk" style={{ fontSize: 20, fontWeight: 600 }}>{stopped ? 'Session ended' : 'What should we build?'}</div>
+            <div style={{ ...secondary, marginTop: 4 }}>{agent.name}</div>
+          </div>}
+          {agent.acpHistoryClipped && <div style={{ ...secondary, textAlign: 'center' }}>Earlier messages are not kept.</div>}
+          <Transcript feed={feed} name={agent.name} />
+          {busy && !decision && (live?.cancelling
+            ? <span role="status" style={{ ...secondary, color: 'var(--accent)' }}>Stopping…</span>
+            : <BusyLine key={live?.turnId} turn={id + ':' + live?.connection + ':' + live?.turnId} label={live?.delivery === 'queued' ? 'Sending' : 'Working'} />)}
+        </div>
+      </div>
+      <div style={{ padding: '6px clamp(12px, 3%, 30px) 12px', maxHeight: '70%', overflow: 'auto' }}>
+        <div style={{ ...column, containerType: 'inline-size', containerName: 'gui-composer', display: 'grid', gap: 8 }}>
+          {error && feed.at(-1)?.text !== error && <div role="alert" style={{ color: 'var(--red-soft)', fontSize: 12.5 }}>{error}</div>}
+          {(auth || retry) && <div style={{ ...row, ...secondary }}>
+            <span style={{ flex: '1 1 200px' }}>{auth ? 'Sign in with the agent’s CLI, then retry.' : 'The turn failed. It may have left partial changes.'}</span>
+            {auth && openShell && <button style={button} className="open-btn" onClick={openShell}>Open terminal</button>}
+            {retry && <button style={button} className="open-btn" disabled={!!draft || !!attachments.length || reading || sending}
+              title={draft || attachments.length ? 'Clear the current draft first' : retry.hadContext ? 'Attachments are not restored' : undefined}
+              onClick={() => {
+                const current = useAppStore.getState().agents.find(a => a.id === id)
+                if (!current || current.acpDraft || current.acpLive?.context?.length ||
+                  current.acpLive?.busy || failedPrompt(current.acpFeed ?? [])?.id !== retry.id) return
+                setGuiDraft(id, retry.text)
+                text.current?.focus()
+              }}>Edit and retry</button>}
+          </div>}
+          <InterruptedQueue agent={agent} onRestore={() => text.current?.focus()} />
+          {busy && live?.cancelling && <WaitingForStop key={JSON.stringify([live.connection, live.turnId])} agent={agent} />}
+          {stopped ? <GuiRecovery key={id} agent={agent} /> : <>
+            {decision && <div ref={permission} role="group" tabIndex={-1} aria-label="Permission request" aria-describedby={requestDescription}
+              onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); text.current?.focus() } }}
+              style={{ ...card, borderColor: 'var(--accent-border)', outline: 'none' }}>
+              <div id={requestDescription}>
+                <div role="alert" style={{ fontWeight: 600, fontSize: 13.5 }}>
+                  {decision.question}{pending.length > 1 && <span style={{ ...secondary, fontWeight: 400 }}> · 1 of {pending.length}</span>}
+                </div>
+                {detail && <div className="mono" style={{ ...secondary, whiteSpace: 'pre-wrap', marginTop: 4 }}>{detail}</div>}
+              </div>
+              {decision.proposal === null && <div role="status" style={{ ...secondary, color: 'var(--amber)', marginTop: 6 }}>Edit too large to preview. Check it in Review changes after allowing.</div>}
+              {decision.proposal && <ProposedChanges key={String(decision.requestId)} changes={decision.proposal} />}
+              <div style={{ ...row, marginTop: 8 }}>
+                {decision.options.map(o => <button key={o.optionId} className={o.kind === 'allow_once' ? 'approve-btn' : o.kind.startsWith('allow') ? 'open-btn' : 'deny-btn'}
+                  style={{ ...button, whiteSpace: 'normal' }}
+                  disabled={decision.sending} onClick={() => deliverAcpAnswer(id, o.num, decision.requestId)}>{o.label}</button>)}
+                {!decision.options.some(o => o.kind === 'reject_once') && <button className="deny-btn" style={button} disabled={decision.sending}
+                  onClick={() => deliverAcpAnswer(id, 'deny', decision.requestId)}>Deny</button>}
+              </div>
+            </div>}
+            {queue.length > 0 && <div style={{ ...card, ...secondary, padding: '8px 10px' }}>
+              {busy && !live?.queuePaused ? 'Queued' : 'Queue paused'}
+              {queue.map((value, index) => <div key={index} style={{ ...row, marginTop: 4, flexWrap: 'nowrap' }}>
+                <span style={{ flex: 1, minWidth: 0, color: 'var(--text2)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{typeof value === 'string' ? value : draftLabel(value)}</span>
+                <button className="open-btn" style={button} disabled={live?.sendingQueued || !!draft || !!attachments.length} onClick={() => {
+                  removeQueued(index)
+                  if (typeof value !== 'string') patchGui(id, { context: value.attachments })
+                  setGuiDraft(id, typeof value === 'string' ? value : value.text)
+                  text.current?.focus()
+                }}>Edit</button>
+                <button className="open-btn" style={button} aria-label="Remove queued message" disabled={live?.sendingQueued} onClick={() => removeQueued(index)}>×</button>
+              </div>)}
+            </div>}
+            <div style={{ ...card, padding: 8, minWidth: 0 }}>
+              <GuiContext agent={agent} open={contextOpen} disabled={sending || !ready} />
+              <GuiInput agent={agent} field={text} sending={sending} loading={reading} onReading={setReading} onSubmit={() => void submit()}
+                onEscape={busy && !live?.cancelling ? stop : undefined} />
+              <div style={row}>
+                <button className="open-btn" style={{ ...button, padding: '4px 9px' }} aria-expanded={contextOpen} aria-label="Attach" title="Attach files, images or output"
+                  disabled={sending || !ready} onClick={() => setContextOpen(!contextOpen)}>+</button>
+                {decision && <button className="open-btn" style={button} onClick={() => permission.current?.focus()}>Review request ↑</button>}
+                {state && <span role="status" style={{ ...secondary, whiteSpace: 'nowrap' }}>{state}</span>}
+                <span style={{ flex: 1 }} />
+                <button className="open-btn" aria-pressed={changesOpen} style={button} onClick={toggleChanges}>{changesOpen ? 'Hide changes' : 'Changes'}</button>
+                {busy && <button className="deny-btn" style={button} disabled={live?.cancelling} onClick={stop}>Stop</button>}
+                {busy && agent.typeId === 'codex-app-server' && !!draft.trim() && <button className="open-btn" style={button}
+                  title="Send to the running turn now" disabled={blocked || live?.turnId == null} onClick={() => void submit(true)}>Steer</button>}
+                {(!busy || !!draft.trim()) && <button className="approve-btn" aria-label={busy ? 'Queue' : 'Send'}
+                  style={{ ...button, ...row, gap: 5, opacity: disabled ? .5 : 1 }} disabled={disabled} onClick={() => void submit()}>
+                  {busy ? 'Queue' : 'Send'} <Icon size={13} paths={['M12 20V4', 'M5 11l7-7 7 7']} />
+                </button>}
+              </div>
+            </div>
+            <div style={{ ...row, ...secondary, gap: 6 }}>
+              {settings.map(option => <select key={option.id} aria-label={option.label || 'Model'} title={option.label || 'Model'} className="select-field" style={select}
+                disabled={!!decision || busy || sending || live?.changingModel} value={option.current} onChange={e => {
+                  patchGui(id, { changingModel: true })
+                  void acpModel(id, option.id, e.target.value, option.boolean).catch(err => {
+                    if (useAppStore.getState().agents.find(a => a.id === id)?.acpLive?.connection === live?.connection)
+                      patchGui(id, { error: String(err), changingModel: false })
+                  })
+                }}>
+                {!option.options.some(o => o.value === option.current) && <option value={option.current}>{option.current || 'Default'}</option>}
+                {option.options.map(o => <option key={o.value} value={o.value}>{option.boolean ? option.label + ' ' + o.name.toLowerCase() : o.name}</option>)}
+              </select>)}
+              <span style={{ flex: 1 }} />
+              {sandbox.active && <span>{sandbox.label}</span>}
+              {live?.usage && <span title={live.usage.used.toLocaleString() + ' / ' + live.usage.size.toLocaleString() + ' tokens'}
+                style={{ color: live.usage.used >= live.usage.size * .9 ? 'var(--amber)' : undefined }}>
+                {Math.round(live.usage.used / live.usage.size * 100)}% context
+              </span>}
+            </div>
+          </>}
+        </div>
+      </div>
+    </div>
+    </div>
+  )
+}

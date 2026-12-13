@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { ALWAYS_ASK_TOOLS, toolNeedsApproval } from './agent'
+import type { McpSession } from '../../core/mcp'
+import { ALWAYS_ASK_TOOLS, mcpToolBindings, toolNeedsApproval } from './agent'
 
 describe('chat tool approval policy', () => {
   it('allows read-only local and web tools without prompting', () => {
@@ -10,6 +11,22 @@ describe('chat tool approval policy', () => {
 
   it('lets agents ASK for capabilities without an approval gate — the request itself is the review artifact', () => {
     expect(toolNeedsApproval('request_capability')).toBe(false)
+  })
+
+  it('routes colliding MCP names to the advertised server and original tool', () => {
+    const server = (serverId: string, serverName: string): McpSession => ({
+      serverId, serverName, transport: 'http', headers: {}, sessionId: null, url: '',
+      tools: ['list-files', 'list_files', 'a'.repeat(100)].map(name => ({ name, description: '', inputSchema: {} })),
+    })
+    const servers = [server('a', 'repo__test'), server('b', 'repo--test')]
+    const { definitions, routes } = mcpToolBindings(servers)
+    expect(routes.size).toBe(6)
+    definitions.forEach(({ name }, i) => {
+      const session = servers[Math.floor(i / 3)]
+      expect(name.length).toBeLessThanOrEqual(64)
+      expect(toolNeedsApproval(name)).toBe(true)
+      expect(routes.get(name)).toEqual({ session, toolName: session.tools[i % 3].name })
+    })
   })
 
   it('gates mutations, process execution, raw HTTP, and MCP tools', () => {

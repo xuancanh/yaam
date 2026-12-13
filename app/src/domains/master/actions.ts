@@ -20,7 +20,7 @@ export interface MasterActions {
   send: () => void
   /** send an explicit message to Master (used by the phone remote, which has no
    *  desktop composer) — same behavior as send() otherwise */
-  sendMessage: (text: string) => void
+  sendMessage: (text: string, handoff?: { session: string; task: string }) => void
   focusComposer: () => void
   resolveToolApproval: (id: string, approve: boolean) => void
   /** replace one shared-memory file's content (Settings → Assistants editor) */
@@ -41,17 +41,23 @@ export function createMasterActions(ctx: MasterActionsCtx): MasterActions {
   // re-answered with nothing new = double replies).
   // `clearComposer` is only for the desktop send() — a phone-originated message
   // must not wipe an unsent draft sitting in the desktop composer.
-  const post = (raw: string, clearComposer: boolean) => {
+  const post = (raw: string, clearComposer: boolean, handoff?: { session: string; task: string }) => {
     const text = raw.trim()
     if (!text) return
+    const id = mkId('u')
     dispatch(s => ({
       ...s,
-      messages: s.messages.concat([{ id: mkId('u'), role: 'you', kind: 'text', text }]),
+      messages: s.messages.concat([{ id, role: 'you', kind: 'text', text,
+        ...(handoff ? { guiDelegation: { ...handoff, state: 'pending' as const } } : {}),
+      }]),
       ...(clearComposer ? { composer: '' } : {}),
     }))
     const st = stateRef.current.settings
     if (hasCreds(st) && st.masterEnabled) {
-      later(50, () => { void runMaster() })
+      // The GUI confirmation is bound to the current workspace. Start
+      // synchronously so a workspace switch cannot redirect the request.
+      if (handoff) runMaster()
+      else later(50, () => { void runMaster() })
     } else {
       later(300, () => dispatch(s2 => ({
         ...s2,
@@ -69,7 +75,7 @@ export function createMasterActions(ctx: MasterActionsCtx): MasterActions {
     setComposer: v => dispatch(s => ({ ...s, composer: v })),
 
     send: () => post(stateRef.current.composer, true),
-    sendMessage: text => post(text, false),
+    sendMessage: (text, handoff) => post(text, false, handoff),
 
     focusComposer: () => {
       const el = document.querySelector<HTMLTextAreaElement>('[data-composer]')

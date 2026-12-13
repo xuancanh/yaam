@@ -26,6 +26,7 @@ export interface SettingsActions {
   updateMcpServer: (id: string, patch: Partial<Pick<McpServer, 'name' | 'url' | 'headers' | 'enabled' | 'transport' | 'command' | 'args' | 'env' | 'cwd'>>) => void
   removeMcpServer: (id: string) => void
   connectMcpServer: (id: string) => Promise<string>
+  mcpToolNames: (id: string) => string[] | undefined
   addSkill: () => string
   updateSkill: (id: string, patch: Partial<Pick<Skill, 'name' | 'description' | 'body'>>) => void
   removeSkill: (id: string) => void
@@ -53,6 +54,11 @@ export function useSettingsActions(ctx: SettingsActionsCtx): SettingsActions {
 /** Plain (non-React) factory for the settings actions. */
 export function createSettingsActions(ctx: SettingsActionsCtx): SettingsActions {
   const { dispatch, later } = ctx
+  function revoke(id: string) {
+    const session = ctx.mcpSessions.current.get(id)
+    ctx.mcpSessions.current.delete(id)
+    if (session) void mcpDisconnect(session)
+  }
   return {
     toggleAgentType: id => dispatch(s => ({
       ...s,
@@ -73,28 +79,28 @@ export function createSettingsActions(ctx: SettingsActionsCtx): SettingsActions 
     },
 
     updateMcpServer: (id, patch) => {
+      // Revoke before dispatch so even pending approvals cannot reach the
+      // old endpoint while an edited server is waiting to reconnect.
+      revoke(id)
       dispatch(s => ({
         ...s,
-        mcpServers: s.mcpServers.map(x => (x.id === id ? { ...x, ...patch } : x)),
+        mcpServers: s.mcpServers.map(x => x.id === id ? {
+          ...x, ...patch, lastError: undefined, toolCount: undefined,
+          ...('headers' in patch ? { storedHeaders: undefined } : {}),
+          ...('env' in patch ? { storedEnv: undefined } : {}),
+        } : x),
       }))
-      const reconnect = patch.url !== undefined || patch.headers !== undefined || patch.enabled === true
-        || patch.command !== undefined || patch.args !== undefined || patch.env !== undefined
-      if (reconnect) later(50, () => { void ctx.connectMcp(id) })
-      if (patch.enabled === false) {
-        const session = ctx.mcpSessions.current.get(id)
-        if (session) void mcpDisconnect(session) // stop the stdio process, not just the cache entry
-        ctx.mcpSessions.current.delete(id)
-      }
+      const reconnect = Object.keys(patch).some(key => key !== 'enabled') || patch.enabled === true
+      if (reconnect && patch.enabled !== false) later(50, () => { void ctx.connectMcp(id) })
     },
 
     removeMcpServer: id => {
-      const session = ctx.mcpSessions.current.get(id)
-      if (session) void mcpDisconnect(session)
-      ctx.mcpSessions.current.delete(id)
+      revoke(id)
       dispatch(s => ({ ...s, mcpServers: s.mcpServers.filter(x => x.id !== id) }))
     },
 
     connectMcpServer: id => ctx.connectMcp(id),
+    mcpToolNames: id => ctx.mcpSessions.current.get(id)?.tools.map(t => t.name),
 
     addSkill: () => {
       const id = mkId('sk')

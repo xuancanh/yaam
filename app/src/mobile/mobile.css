@@ -642,3 +642,28 @@ button.card.slim:active { background: var(--panel2); }
 .card { border-color: var(--line-soft); border-radius: 18px; }
 .chips button { font-size: 13px; padding: 7px 14px; }
 .wsbtn { border-radius: 99px; padding: 6px 11px; background: var(--panel); border-color: var(--line-soft); }
+
+/* Native coding conversations share the chat scroller and pinned composer. */
+.guiinfo { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 15px; color: var(--mut2); font-size: 12px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.guiinfo strong { color: var(--accent); }
+.guiinfo .btn, .guidecision .btn { flex: none; min-height: 44px; overflow-wrap: anywhere; }
+.guifeed { gap: 12px; }
+.guifeed .bubble-user, .guinote, .guidecision .dtext, .guidetail { white-space: pre-wrap; overflow-wrap: anywhere; }
+.guinote { color: var(--mut2); font-size: 13px; line-height: 1.5; }
+.guinote.tool, .guinote.plan { padding: 9px 12px; background: var(--panel2); border: 1px solid var(--line); border-radius: 12px; }
+.guinote.tool strong { font-weight: 600; color: var(--text); }
+.guinote.failed, .guierror { color: var(--red-soft); }
+.guierror { padding: 8px 14px; overflow-wrap: anywhere; max-height: 15dvh; overflow-y: auto; font-size: 13px; }
+.guidecision { max-height: 46dvh; overflow-y: auto; margin-bottom: calc(10px + env(safe-area-inset-bottom)); }
+.guidetail { font: 12px/1.5 var(--font-mono); color: var(--text2); }
+
+.guidraft { margin: 4px 12px; border: 1px solid var(--accent-border); border-radius: 10px; padding: 10px; font-size: 13px; color: var(--text2); max-height: 35dvh; overflow-y: auto; overflow-wrap: anywhere; }
+.guidraft summary { color: var(--accent); cursor: pointer; padding: 4px; }
+.guidraft textarea { width: 100%; font-size: 16px; color: var(--text); background: var(--panel); border-radius: 8px; margin: 6px 0; padding: 8px; }
+.guidraft .btn { width: 100%; min-height: 44px; margin-top: 6px; }
+
+.guicommands { background: var(--panel); border: 1px solid var(--line2); border-radius: 10px; max-height: min(24dvh, 160px); overflow-y: auto; overscroll-behavior: contain; margin-bottom: 6px; }
+.guicommands button { appearance: none; background: transparent; border: 0; font: inherit; display: block; width: 100%; min-height: 44px; border-bottom: 1px solid var(--line); padding: 8px; text-align: left; font-size: 13px; color: var(--mut2); overflow-wrap: anywhere; }
+.guicommands button:last-child { border-bottom: 0; }
+.guicommands button:active { background: var(--accent-soft); }
+.guicommands strong { color: var(--accent); margin-right: 4px; }

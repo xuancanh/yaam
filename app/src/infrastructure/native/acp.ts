@@ -3,12 +3,28 @@
 // traffic as `acp-event`s. Browser build: no-ops.
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import type { GuiMcpServer } from '../../domains/session/gui-mcp'
+import type { GuiPromptContext } from '../../core/types'
 import { isTauri } from './base'
 
 /** One forwarded protocol event for a session. */
 export interface AcpEvent {
+  connection?: string
   agent: string
-  kind: 'ready' | 'update' | 'permission' | 'response' | 'error'
+  draftLength?: number
+  hadContext?: boolean
+  retainPermissions?: boolean
+  protocol?: string
+  workspace?: string
+  closing?: boolean
+  kind: 'window' | 'ready' | 'activity' | 'steered' | 'cancelling' | 'written' | 'prompt' | 'answered' | 'update' | 'permission' | 'response' | 'error' | 'config' | 'warning'
+  option?: string
+  images?: boolean
+  mcp?: string[]
+  resumed?: boolean
+  canResume?: boolean
+  text?: string
+  optionId?: string
   sessionId?: string
   requestId?: unknown
   id?: number
@@ -18,43 +34,61 @@ export interface AcpEvent {
   stage?: string
 }
 
+export async function guiInstalled(executable: string, shell: string): Promise<boolean> {
+  return invoke('gui_installed', { executable, shell })
+}
+
 /** Spawn an ACP agent for a session and run the handshake. */
-export async function acpStart(agent: string, command: string, cwd: string, shell?: string): Promise<void> {
+export async function acpStart(agent: string, command: string, cwd: string, shell?: string, options?: { connection: string; resume?: string; codex?: boolean; mcpServers?: GuiMcpServer[] }): Promise<void> {
   if (!isTauri) throw new Error('ACP sessions require the desktop app')
-  await invoke('acp_start', { agent, command, cwd, shell: shell || null })
+  await invoke('acp_start', { agent, command, cwd, shell: shell || null, ...options })
+}
+
+export async function acpModel(agent: string, option: string, model: string, boolean?: boolean): Promise<void> {
+  await invoke('acp_model', { agent, option, model, boolean })
 }
 
 /** Send one prompt turn (updates stream back as events). */
-export async function acpPrompt(agent: string, text: string): Promise<void> {
-  if (!isTauri) return
-  await invoke('acp_prompt', { agent, text }).catch(() => {})
+export async function acpPrompt(agent: string, text: string, context?: GuiPromptContext): Promise<void> {
+  if (!isTauri) throw new Error('ACP requires the desktop app')
+  await invoke('acp_prompt', { agent, text, context })
+}
+
+export async function acpSteer(agent: string, expectedTurn: number, text: string, context?: GuiPromptContext): Promise<void> {
+  await invoke('acp_steer', { agent, expectedTurn, text, context })
 }
 
 /** Cancel the in-flight turn. */
-export async function acpCancel(agent: string): Promise<void> {
+export async function acpCancel(agent: string, expectedTurn?: number): Promise<void> {
   if (!isTauri) return
-  await invoke('acp_cancel', { agent }).catch(() => {})
+  await invoke('acp_cancel', { agent, expectedTurn })
+}
+
+// The backend atomically checks the live peer and outstanding cancellation.
+// Never use a session-only stop for a confirmation that can outlive a turn.
+export async function endCancellingAgent(agent: string, connection: string, cancellingTurn: number): Promise<void> {
+  await invoke('acp_stop', { agent, connection, cancellingTurn })
 }
 
 /** Answer a pending permission request; omit optionId to respond cancelled. */
 export async function acpRespondPermission(agent: string, requestId: unknown, optionId?: string): Promise<void> {
   if (!isTauri) return
-  await invoke('acp_respond_permission', { agent, requestId, optionId: optionId ?? null }).catch(() => {})
+  await invoke('acp_respond_permission', { agent, requestId, optionId: optionId ?? null })
 }
 
 /** Kill the agent process and forget the session. */
-export async function acpStop(agent: string): Promise<void> {
+export async function acpStop(agent: string, connection?: string): Promise<void> {
   if (!isTauri) return
-  await invoke('acp_stop', { agent }).catch(() => {})
+  await invoke('acp_stop', { agent, connection }).catch(() => {})
 }
 
 /** Subscribe to forwarded protocol events; returns an unsubscribe function. */
-export function onAcpEvent(cb: (e: AcpEvent) => void): () => void {
+export function onAcpEvent(cb: (e: AcpEvent) => void, listening?: () => void): () => void {
   if (!isTauri) return () => {}
   let alive = true
   let unlisten = () => {}
   listen<AcpEvent>('acp-event', e => cb(e.payload)).then(fn => {
-    if (alive) unlisten = fn
+    if (alive) { unlisten = fn; listening?.() }
     else fn()
   })
   return () => { alive = false; unlisten() }

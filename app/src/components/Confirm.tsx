@@ -26,6 +26,7 @@ export function confirmAction(opts: ConfirmOptions): Promise<boolean> {
   return new Promise<boolean>(resolve => {
     const previous = document.activeElement as HTMLElement | null
     let settled = false
+    let detail: HTMLDivElement | undefined
     const overlay = document.createElement('div')
     overlay.setAttribute('role', 'dialog')
     overlay.setAttribute('aria-modal', 'true')
@@ -46,8 +47,8 @@ export function confirmAction(opts: ConfirmOptions): Promise<boolean> {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') { e.stopPropagation(); done(false) }
       else if (e.key === 'Tab') {
-        const buttons = [cancel, ok]
-        const at = buttons.indexOf(document.activeElement as HTMLButtonElement)
+        const buttons: HTMLElement[] = detail?.tabIndex === 0 ? [detail, cancel, ok] : [cancel, ok]
+        const at = buttons.indexOf(document.activeElement as HTMLElement)
         if ((!e.shiftKey && at === buttons.length - 1) || (e.shiftKey && at <= 0)) {
           e.preventDefault()
           buttons[e.shiftKey ? buttons.length - 1 : 0].focus()
@@ -59,7 +60,7 @@ export function confirmAction(opts: ConfirmOptions): Promise<boolean> {
 
     const box = document.createElement('div')
     box.style.cssText =
-      'width:420px;max-width:90vw;background:var(--panel2);border:1px solid var(--line2);' +
+      'display:flex;flex-direction:column;box-sizing:border-box;width:420px;max-width:90vw;max-height:90vh;overflow-wrap:anywhere;background:var(--panel2);border:1px solid var(--line2);' +
       'border-radius:14px;padding:18px;box-shadow:0 26px 70px rgba(0,0,0,.6);animation:cfade .14s ease-out both;'
 
     const title = document.createElement('div')
@@ -71,16 +72,16 @@ export function confirmAction(opts: ConfirmOptions): Promise<boolean> {
     box.appendChild(title)
 
     if (opts.detail) {
-      const detail = document.createElement('div')
+      detail = document.createElement('div')
       detail.id = 'yaam-confirm-detail'
       overlay.setAttribute('aria-describedby', detail.id)
-      detail.style.cssText = 'font-size:12.5px;color:var(--mut);margin-top:6px;line-height:1.55;'
+      detail.style.cssText = 'font-size:12.5px;color:var(--mut);margin-top:6px;line-height:1.55;min-height:0;overflow:auto;white-space:pre-wrap;'
       detail.textContent = opts.detail
       box.appendChild(detail)
     }
 
     const row = document.createElement('div')
-    row.style.cssText = 'display:flex;gap:8px;margin-top:16px;'
+    row.style.cssText = 'display:flex;flex-shrink:0;gap:8px;margin-top:16px;'
 
     const cancel = document.createElement('button')
     cancel.className = 'deny-btn'
@@ -100,6 +101,11 @@ export function confirmAction(opts: ConfirmOptions): Promise<boolean> {
     box.appendChild(row)
     overlay.appendChild(box)
     document.body.appendChild(overlay)
+    if (detail && detail.scrollHeight > detail.clientHeight) {
+      detail.tabIndex = 0
+      detail.setAttribute('role', 'region')
+      detail.setAttribute('aria-label', 'Details')
+    }
     cancel.focus()
   })
 }

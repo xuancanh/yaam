@@ -56,3 +56,8 @@ export async function worktreeRemove(root: string, deleteBranch = true): Promise
   if (!isTauri) return
   await invoke('worktree_remove', { root, deleteBranch })
 }
+
+export async function worktreeCheck(root: string) {
+  if (!isTauri) throw new Error('Worktree checks require the desktop app.')
+  return invoke<string[]>('worktree_check', { root })
+}

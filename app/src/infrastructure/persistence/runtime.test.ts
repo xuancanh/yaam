@@ -2,7 +2,7 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 
 vi.mock('../../core/native', () => ({
-  isTauri: false,
+  isTauri: true,
   saveStateFile: vi.fn(() => Promise.resolve()),
   saveSession: vi.fn(() => Promise.resolve()),
   removeSession: vi.fn(() => Promise.resolve()),
@@ -57,7 +57,7 @@ describe('createPersistenceRuntime', () => {
     const store = fakeStore(baseState())
     const rt = createPersistenceRuntime(store, { onToast: () => {} })
     rt.start(); rt.start()
-    expect(store.listenerCount()).toBe(3)
+    expect(store.listenerCount()).toBe(2)
     rt.dispose()
     expect(store.listenerCount()).toBe(0)
   })
@@ -82,6 +82,40 @@ describe('createPersistenceRuntime', () => {
     store.set({ ...store.getState(), toast: 'hi', composer: 'typing' })
     vi.advanceTimersByTime(1000)
     expect(native.saveStateFile).not.toHaveBeenCalled()
+    rt.dispose()
+  })
+
+  it('keeps encrypted GUI context on the background session removal sweep for an archive', async () => {
+    const a = { id: 'gui', acp: true, log: [] } as unknown as AppState['agents'][number]
+    const store = fakeStore(baseState({ agents: [a] }))
+    const rt = createPersistenceRuntime(store, { onToast: () => {} })
+    rt.start(); rt.markReady()
+    store.set(baseState({ archivedWorkspaces: [{ agents: [a] }] as AppState['archivedWorkspaces'] }))
+    expect(native.saveStateFile).toHaveBeenCalledWith(expect.stringContaining('gui'), true)
+    expect(native.removeSession).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(800)
+    expect(native.removeSession).toHaveBeenCalledWith('gui', true)
+    rt.dispose()
+  })
+
+  it('never deletes a restored session when an earlier archive finishes writing', async () => {
+    const a = { id: 'gui', acp: true, log: [] } as unknown as AppState['agents'][number]
+    let finish!: () => void
+    const store = fakeStore(baseState({ agents: [a] }))
+    const rt = createPersistenceRuntime(store, { onToast: () => {} })
+    rt.start(); rt.markReady()
+    store.set(baseState({ agents: [a] }))
+    await vi.advanceTimersByTimeAsync(800)
+    expect(native.saveStateFile).toHaveBeenCalledTimes(1)
+    vi.mocked(native.saveStateFile).mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
+    store.set(baseState({ archivedWorkspaces: [{ agents: [a] }] as AppState['archivedWorkspaces'] }))
+    store.set(baseState({ agents: [{ ...a, acpDraft: 'new draft' }] }))
+    finish()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(native.removeSession).not.toHaveBeenCalled()
+    expect(native.saveSession).toHaveBeenCalledWith('gui', expect.stringContaining('new draft'))
+    expect(native.saveStateFile).toHaveBeenCalledTimes(3)
+    expect(vi.mocked(native.saveStateFile).mock.calls[2][0]).toEqual(vi.mocked(native.saveStateFile).mock.calls[0][0])
     rt.dispose()
   })
 
@@ -181,6 +215,29 @@ describe('createPersistenceRuntime', () => {
 
     expect(native.secretSet).toHaveBeenCalledTimes(1)
     expect(native.secretSet).toHaveBeenCalledWith('remote.urlToken', 'new-remote-token')
+    rt.dispose()
+  })
+
+  it('waits for a pending MCP edit and a newer rotation before saving or closing', async () => {
+    const store = fakeStore(baseState())
+    const rt = createPersistenceRuntime(store, { onToast: () => {} })
+    rt.start(); rt.markReady()
+    let release!: () => void
+    vi.mocked(native.secretSet).mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+    const server = { id: 's', name: 'test', enabled: true, url: '', env: 'KEY=one' }
+    store.set(baseState({ mcpServers: [server] }))
+    await vi.advanceTimersByTimeAsync(810)
+    store.set(baseState({ mcpServers: [{ ...server, env: 'KEY=two' }] }))
+    const pending = rt.flush()
+    expect(native.saveStateFile).not.toHaveBeenCalled()
+    release()
+    await pending
+    expect(native.secretSet).toHaveBeenLastCalledWith('mcp.s.env', 'KEY=two')
+    expect(native.saveStateFile).toHaveBeenCalled()
+    for (const [json] of vi.mocked(native.saveStateFile).mock.calls) {
+      expect(json).not.toContain('KEY=')
+      expect(JSON.parse(json).mcpServers[0].storedEnv).toBe(true)
+    }
     rt.dispose()
   })
 

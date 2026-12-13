@@ -7,6 +7,7 @@
 import { useMemo } from 'react'
 import type { MutableRefObject } from 'react'
 import type { AddonHookName, AppState, EscOption, EventType, NotifKind } from '../../core/types'
+import { guiTranscript } from './acp-events'
 import { dispatch } from '../../core/store'
 import { mkId } from '../../shared/id'
 import { isAltScreen, readScreen } from '../../core/terminals'
@@ -73,6 +74,8 @@ export function createSessionAttention(ctx: SessionAttentionCtx): SessionAttenti
   return {
     // Prefer the rendered screen for TUI context and fall back to retained log lines.
     sessionScreenTail: (id: string): string => {
+      const agent = stateRef.current.agents.find(a => a.id === id)
+      if (agent?.acp) return guiTranscript(agent, 10) || '(no messages yet)'
       const lines = isAltScreen(id)
         ? readScreen(id)
         : (stateRef.current.agents.find(a => a.id === id)?.log ?? []).map(l => l.x)
@@ -91,6 +94,7 @@ export function createSessionAttention(ctx: SessionAttentionCtx): SessionAttenti
           id: mkId('m'), role: 'master' as const, kind: 'escalate' as const, escFor: id,
           esc: {
             name: agent.name, color: agent.color, repo: agent.repo, reason: question,
+            guiRequest: agent.acp ? Number(agent.acpLive?.pending?.[0]?.requestId) : undefined,
             resolved: false, decision: null,
             options: options?.length ? options : undefined,
             cursorNum: cursorNum ?? 1,

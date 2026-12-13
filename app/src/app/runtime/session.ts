@@ -33,6 +33,7 @@ import { terminalSubmissionNote, trackedTerminalSubmission } from '../../domains
 import { createSessionActivity, withActivityTargets } from '../../domains/activity/history'
 import { isDetachedAgent } from '../../domains/workspace/state'
 import type { ConductorKernel } from '../conductor-runtime'
+import type { WindowHandoff } from './window-handoff'
 import type { RuntimeRefs } from './refs'
 
 export interface SessionRuntime {
@@ -68,7 +69,7 @@ export interface SessionRuntime {
   dispose: () => void
 }
 
-export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMain = true): SessionRuntime {
+export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMain = true, handoff?: WindowHandoff): SessionRuntime {
   const { stateRef, later, flash, logEvent, notify } = k
   const { fireAddonHookRef, monitorEventRef, masterEventRef, runWatcherRef, spawnTaskSessionRef, userStoppedRef, taskSessionsRef } = refs
 
@@ -135,7 +136,7 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
     masterEventRef, monitorEventRef, runWatcherRef,
   })
   const { armResponseWatch, bumpSettle, bufferOutput, clearFlagged, dismissFlagged, disposeSettle } = settle
-  const clearNeeds = (id: string) => {
+  const clearNeeds = (id: string, choice = 'handled in the terminal') => {
     clearFlagged(id)
     dispatch(s => ({
       ...s,
@@ -143,7 +144,7 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
         ? { ...a, attention: false, actionNeeded: undefined, suggestions: undefined, ...(a.status === 'needs' ? { status: 'running' as const, escReason: undefined } : {}) }
         : a),
       messages: s.messages.map(m => (m.escFor === id && m.esc && !m.esc.resolved
-        ? { ...m, esc: { ...m.esc, resolved: true, choice: 'handled in the terminal' } }
+        ? { ...m, esc: { ...m.esc, resolved: true, choice } }
         : m)),
       // implicit-feedback eval: typing into a flagged session means the user IS
       // supplying the input the flag predicted — a correct detection, resolved
@@ -153,7 +154,7 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
       // flagging and suggesting.) The suggestion chips DID go unused, though —
       // that stays an override so chip quality still gets real signal.
       harnessLog: resolveDecision(
-        resolveDecision(s.harnessLog, { kind: 'needs_input', agentId: id }, 'accepted', 'handled in the terminal'),
+        resolveDecision(s.harnessLog, { kind: 'needs_input', agentId: id }, 'accepted', choice),
         { kind: 'suggestion', agentId: id }, 'overridden'),
     }))
   }
@@ -224,7 +225,7 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
     launchSession, launchFromTemplate, spawnTaskSession, spawnSessionForTask, startTaskViaWatcher, probeCliSession,
     start() {
       settle.start()
-      offExit ??= subscribeSessionExits(exitCtx)
+      offExit ??= subscribeSessionExits(exitCtx, handoff?.route)
       offHooks ??= attachHookEvents({
         stateRef, setNeedsInput, clearNeeds,
         // re-point the structured transcript tail at the new conversation
@@ -232,7 +233,11 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
       })
       offTranscript ??= attachTranscriptEvents({ stateRef })
       offOpencode ??= attachOpencodeEvents({ stateRef, setNeedsInput, clearNeeds })
-      offAcp ??= attachAcpEvents({ stateRef, setNeedsInput, clearNeeds })
+      offAcp ??= attachAcpEvents({
+        handoff, terminals: handoff?.terminals,
+        stateRef, setNeedsInput, clearNeeds, armResponseWatch,
+        sendQueued: realSessionProcessPort.acpPrompt, stop: realSessionProcessPort.acpStop, onFinish: settle.finishGuiTurn,
+      })
       offMcpServe ??= attachMcpServe({
         stateRef, applyAgentStatus, taskForSession,
         peer: isMain ? {

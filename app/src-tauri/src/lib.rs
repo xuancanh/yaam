@@ -18,6 +18,9 @@ pub fn detach_entry() -> bool {
     domains::detach::detach_entry()
 }
 
+#[cfg(unix)]
+pub use domains::sandbox::check_write_sandbox;
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -95,6 +98,7 @@ pub fn run() {
             domains::state::load_sessions,
             domains::worktree::worktree_create,
             domains::worktree::worktree_diff,
+            domains::worktree::preflight::worktree_check,
             domains::worktree::worktree_merge,
             domains::worktree::worktree_remove,
             domains::sandbox::sandbox_wrapper,
@@ -113,6 +117,7 @@ pub fn run() {
             domains::detach::detached_spawn,
             domains::detach::detached_list,
             domains::detach::detached_kill,
+            domains::remote::remote_attachment,
             domains::remote::remote_start,
             domains::remote::remote_stop,
             domains::remote::remote_publish,
@@ -147,8 +152,12 @@ pub fn run() {
             domains::opencode::free_port,
             domains::opencode::opencode_watch,
             domains::opencode::opencode_unwatch,
+            domains::acp::gui_installed,
+            domains::acp::acp_window_boundary,
             domains::acp::acp_start,
             domains::acp::acp_prompt,
+            domains::acp::acp_steer,
+            domains::acp::acp_model,
             domains::acp::acp_cancel,
             domains::acp::acp_respond_permission,
             domains::acp::acp_stop,

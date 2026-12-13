@@ -83,10 +83,12 @@ export function createAddonApi(ctx: AddonApiCtx, addonId: string): AddonApi {
         return screen.filter(l => l.trim()).slice(-n).join('\n')
       },
       stop: sid => {
-        if (!stateRef.current.agents.some(a => a.id === sid)) return
+        const agent = stateRef.current.agents.find(a => a.id === sid)
+        if (!agent) return
         // shared command path (audited, addon actor); enforcePermissions already
         // gated sessions:send. Falls back to the port + stop-flag when unwired.
         if (ctx.execCommand) ctx.execCommand('stop_session', { sessionId: String(sid) }, addonId)
+        else if (agent.acp) void native.acpStop(agent.id, agent.acpLive?.connection).catch(() => {})
         else { ctx.markUserStopped(String(sid)); native.killSession(String(sid)).catch(() => {}) }
       },
     },
@@ -168,8 +170,11 @@ export function createAddonApi(ctx: AddonApiCtx, addonId: string): AddonApi {
         if (!t) return
         const prev = t.agentId ? stateRef.current.agents.find(a => a.id === t.agentId) : undefined
         if (prev && (prev.status === 'running' || prev.status === 'needs')) {
-          ctx.markUserStopped(prev.id)
-          native.killSession(prev.id).catch(() => {})
+          if (prev.acp) void native.acpStop(prev.id, prev.acpLive?.connection).catch(() => {})
+          else {
+            ctx.markUserStopped(prev.id)
+            native.killSession(prev.id).catch(() => {})
+          }
         }
         dispatch(s2 => ({ ...s2, tasks: s2.tasks.map(x => (x.id === id ? { ...x, agentId: null } : x)) }))
         ctx.later(50, () => ctx.spawnSessionForTask(String(id)))

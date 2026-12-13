@@ -4,6 +4,7 @@
 
 export interface ReviewComment {
   id: string
+  baseline?: 'staged' | 'working' | 'fork'
   path: string
   /** line in the new file (or the old file for a deleted line) */
   line: number
@@ -11,6 +12,20 @@ export interface ReviewComment {
   /** the diffed line itself, for context in the prompt */
   code: string
   text: string
+}
+
+type ReviewDraft = Omit<ReviewComment, 'id'>
+const openDrafts = new Map<string, ReviewDraft>()
+export function reviewDraft(key: string) { return openDrafts.get(key) }
+export function updateReviewDraft(key: string, draft?: ReviewDraft) {
+  if (draft) openDrafts.set(key, draft)
+  else openDrafts.delete(key)
+  emit()
+}
+export function commentRow(diff: string, comment: ReviewDraft): number {
+  const lines = diff.split('\n')
+  return unifiedLineNumbers(diff).findIndex((at, index) => at?.line === comment.line && at.side === comment.side
+    && lines[index].slice(1) === comment.code)
 }
 
 const store = new Map<string, ReviewComment[]>()
@@ -45,7 +60,8 @@ export function unifiedLineNumbers(diff: string): ({ line: number; side: 'new' |
   return diff.split('\n').map(l => {
     const h = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(l)
     if (h) { oldN = Number(h[1]); newN = Number(h[2]); return null }
-    if (l.startsWith('+++') || l.startsWith('---') || l.startsWith('diff ') || l.startsWith('index ') || !oldN && !newN) return null
+    if (l.startsWith('diff ') || l.startsWith('index ')) { oldN = newN = 0; return null }
+    if (!oldN && !newN) return null
     if (l.startsWith('+')) return { line: newN++, side: 'new' as const }
     if (l.startsWith('-')) return { line: oldN++, side: 'old' as const }
     if (l.startsWith('\\')) return null

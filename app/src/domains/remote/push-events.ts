@@ -3,6 +3,8 @@
 // condition lasts, so an alert fires once when the condition APPEARS (not on
 // every publish) and re-arms once it clears: a session blocked on the same
 // question pings once; answering it and getting blocked again pings again.
+import { guiLink } from './gui-link'
+import type { Agent } from '../../core/types'
 import type { RemotePushRequest } from '../../infrastructure/native/remote'
 import type { RemoteSnapshot } from './snapshot'
 
@@ -11,24 +13,35 @@ const oneLine = (s: string, max = 160) => {
   return t.length > max ? `${t.slice(0, max - 1)}…` : t
 }
 
+// Generic output suppression skips the whole live GUI record, so compare the
+// fields that can raise an alert.
+export function sameGuiAlertInputs(previous: Agent, next: Agent) {
+  if (!next.acp) return true
+  const a = previous.acpLive
+  const b = next.acpLive
+  return a?.pending?.[0] === b?.pending?.[0] && a?.connection === b?.connection
+}
+
 export function pushCandidates(snap: RemoteSnapshot): Map<string, RemotePushRequest> {
   const out = new Map<string, RemotePushRequest>()
   for (const s of snap.sessions) {
+    const open = s.gui ? guiLink(snap.workspaceId, s.id) : 'session:' + s.id
     if (s.status === 'needs' || s.actionNeeded) {
-      out.set(`needs:s:${s.id}:${s.actionNeeded}`, {
+      const key = s.gui ? [s.gui.connection, s.gui.requestId].join('/') : s.actionNeeded
+      out.set(`needs:s:${s.id}:${key}`, {
         kind: 'needs',
-        title: `${s.name} needs you`,
-        body: oneLine(s.actionNeeded || s.nextAction || 'Waiting for your input'),
+        title: s.gui ? 'YAAM · Decision needed' : `${s.name} needs you`,
+        body: s.gui ? 'Review the permission request in YAAM.' : oneLine(s.actionNeeded || s.nextAction || 'Waiting for your input'),
         tag: `s-${s.id}`,
-        open: `session:${s.id}`,
+        open,
       })
     } else if (s.attention) {
       out.set(`done:s:${s.id}`, {
         kind: 'done',
-        title: `${s.name} finished`,
-        body: oneLine(s.summary || s.task || 'Ready for the next step'),
+        title: s.gui?.failed ? 'YAAM · Session needs attention' : s.gui ? 'YAAM · Session finished' : `${s.name} finished`,
+        body: s.gui ? 'Open YAAM to review the result.' : oneLine(s.summary || s.task || 'Ready for the next step'),
         tag: `s-${s.id}`,
-        open: `session:${s.id}`,
+        open,
       })
     }
   }

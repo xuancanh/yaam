@@ -106,7 +106,7 @@ function PaletteBody() {
             icon: 'go',
             run: () => {
               const text = fillPrompt(p.text, { selection: terminalSelection(target.id) })
-              if (text === null) a.flash('Select some terminal output first: this prompt uses {selection}')
+              if (text === null) a.flash('Select some output first: this prompt uses {selection}')
               else a.sendPrompt(target.id, text, `Quick prompt · ${p.label}`)
             },
           })

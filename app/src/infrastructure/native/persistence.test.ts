@@ -5,10 +5,17 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(() => Promise.resolve()) 
 vi.mock('./base', () => ({ isTauri: true }))
 
 import { invoke } from '@tauri-apps/api/core'
-import { saveSession, removeSession } from './persistence'
+import { saveSession, removeSession, saveStateFile } from './persistence'
 
 describe('native persistence session chains', () => {
   beforeEach(() => { vi.clearAllMocks() })
+
+  it('keeps archive writes separate from earlier and later debounced main saves', async () => {
+    vi.mocked(invoke).mockResolvedValue(undefined)
+    await Promise.all([saveStateFile('before'), saveStateFile('archive', true), saveStateFile('after')])
+    expect(vi.mocked(invoke).mock.calls.map(([, args]) => (args as { json: string }).json))
+      .toEqual(['before', 'archive', 'after'])
+  })
 
   it('orders removeSession after an in-flight save for the same id', async () => {
     let resolveSave!: () => void

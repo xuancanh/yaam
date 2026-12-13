@@ -5,12 +5,17 @@
 // Composed into the provider's action surface.
 import { useMemo } from 'react'
 import type { MutableRefObject } from 'react'
-import type { Agent, AppState, EventType, SandboxConfig } from '../../core/types'
+import type { Agent, AppState, EventType, GuiPromptContext, SandboxConfig } from '../../core/types'
 import { defaultDetail, mkMemory, mkTools, TAB_COLORS } from '../../core/data'
 import { mkId } from '../../shared/id'
 import { dispatch } from '../../core/store'
+import { interruptedQueue } from './gui-interruption'
 import { focusSessionIn, removeFromGroups } from './layout-state'
 import { envPrefix, sendPromptToSession, typeForCommand } from './command'
+import { pausedSession } from '../../core/session-record'
+import { guiError, promptGui } from './acp-events'
+import { guiMcpServers } from './gui-mcp'
+import { startGuiAgent } from './start-gui-agent'
 import { adapterFor } from '../../core/agent-adapters'
 import { withSensingFlags } from './sensing-flags'
 import { rememberCwd } from './recent-cwds'
@@ -19,8 +24,10 @@ import { killRemote, tmuxName, wrapLaunch } from './remote-machine'
 import { disposeQuickShell } from './QuickShell'
 import { sandboxLocalWrap, sandboxRemoteWrap } from './sandbox'
 import { probeRemoteCliSession } from './remote-probe'
+import { worktreeBusy } from './worktree-users'
 import { execCommand, worktreeMerge, worktreeRemove } from '../../core/native'
 import { realSessionProcessPort } from './ports'
+import type { LaunchOpts } from './launch'
 import type { SessionProcessPort } from './ports'
 import { dropTranscriptEvents } from './transcript-events'
 import { inferLegacyTerminalShell } from '../../store/state-helpers'
@@ -33,7 +40,7 @@ export interface SessionActionsCtx {
   logEvent: (type: EventType, agentId: string | null, text: string) => void
   markUserStopped: (id: string) => void
   disposeSessionRuntime: (id: string) => void
-  launchSession: (command: string, cwd: string, nameHint?: string, typeId?: string, workspaceId?: string, opts?: { ephemeral?: boolean; autoArchive?: boolean; templateId?: string; terminalShell?: string; isolate?: boolean; detached?: boolean; machineId?: string; sandbox?: SandboxConfig }) => string | null
+  launchSession: (command: string, cwd: string, nameHint?: string, typeId?: string, workspaceId?: string, opts?: LaunchOpts) => string | null
   probeCliSession: (id: string, command: string, cwd: string, isResume: boolean) => void
   armResponseWatch: (id: string) => void
   appendTail: (id: string, line: string) => void
@@ -58,15 +65,15 @@ export interface SessionActions {
   archiveSession: (id: string) => void
   unarchiveSession: (id: string) => void
   deleteSession: (id: string) => void
-  resume: (id: string) => void
+  resume: (id: string, fresh?: boolean, guiMcp?: string[], guiCommand?: string) => void
   /** user-initiated full terminal reset (modes + scrollback) — the manual fix
    *  for a corrupted pane; never triggered automatically */
   refreshTerminal: (id: string) => void
-  newRealSession: (command: string, cwd: string, terminalShell?: string, isolate?: boolean, detached?: boolean, machineId?: string, sandbox?: SandboxConfig, typeId?: string) => void
+  newRealSession: (command: string, cwd: string, terminalShell?: string, isolate?: boolean, detached?: boolean, machineId?: string, sandbox?: SandboxConfig, typeId?: string, draft?: string, guiMcp?: string[]) => string | null
   sendInput: (id: string, text: string) => void
   /** send a possibly multi-line prompt (selection handoffs, quick prompts,
    *  review comments) as one paste, with the same activity record as sendInput */
-  sendPrompt: (id: string, text: string, label?: string) => void
+  sendPrompt: (id: string, text: string, label?: string, context?: GuiPromptContext) => Promise<boolean>
   /** short toast for UI components */
   flash: (text: string) => void
   stopSession: (id: string) => void
@@ -103,12 +110,16 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
       const agent = ctx.stateRef.current.agents.find(a => a.id === id)
       if (!agent?.worktree) return 'this session has no worktree'
       if (agent.status === 'running' || agent.status === 'needs') return 'stop the session before merging its worktree'
+      const busy = worktreeBusy(stateRef.current.agents, agent.worktree.root)
+      if (busy) return busy
       const results = await worktreeMerge(agent.worktree.root, message?.trim() || `yaam: ${agent.name.slice(0, 60)}`).catch(e => [
         { name: 'worktree', status: 'error', detail: e instanceof Error ? e.message : String(e) },
       ])
       const summary = results.map(r => `${r.name}: ${r.status}${r.detail ? ` — ${r.detail}` : ''}`).join('\n')
       if (results.some(r => r.status === 'error')) return summary
       try {
+        const inUse = worktreeBusy(stateRef.current.agents, agent.worktree.root)
+        if (inUse) throw new Error(inUse)
         await worktreeRemove(agent.worktree.root)
       } catch (e) {
         return `changes merged, but worktree cleanup failed: ${e instanceof Error ? e.message : String(e)}`
@@ -132,6 +143,8 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
       if (!agent?.worktree) return 'this session has no worktree'
       if (agent.status === 'running' || agent.status === 'needs') return 'stop the session before discarding its worktree'
       try {
+        const inUse = worktreeBusy(stateRef.current.agents, agent.worktree.root)
+        if (inUse) throw new Error(inUse)
         await worktreeRemove(agent.worktree.root)
       } catch (e) {
         return e instanceof Error ? e.message : String(e)
@@ -152,7 +165,7 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
 
     archiveSession: id => {
       const agent = stateRef.current.agents.find(a => a.id === id)
-      if (agent?.status === 'running' || agent?.status === 'needs') {
+      if (!agent?.acp && (agent?.status === 'running' || agent?.status === 'needs')) {
         markUserStopped(id)
         port.killSession(id).catch(() => {})
       }
@@ -161,7 +174,7 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
       disposeSessionRuntime(id)
       void port.unwatchTranscript(id)
       void port.unwatchOpencode(id)
-      if (agent?.acp) void port.acpStop(id)
+      if (agent?.acp) void port.acpStop(id, agent.acpLive?.connection).catch(() => {})
       dropTranscriptEvents(id)
       // the quick shell rides along with its session — no orphaned PTYs
       disposeQuickShell(id)
@@ -169,7 +182,7 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
       dispatch(s => withActivityTargets({
         ...s,
         ...removeFromGroups(s, id),
-        agents: s.agents.map(a => a.id === id ? { ...a, archived: true, status: 'idle' as const, escReason: undefined } : a),
+        agents: s.agents.map(a => a.id === id ? { ...pausedSession(a), archived: true } : a),
         minimizedIds: s.minimizedIds.filter(x => x !== id),
         drawer: s.drawer?.agentId === id ? null : s.drawer,
       }, event, { sessionId: id, taskId: event.taskId }))
@@ -181,7 +194,7 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
       // the xterm was disposed on archive — recreate it and replay the retained
       // (dimmed) tail, mirroring how restore rebuilds a paused session
       const agent = stateRef.current.agents.find(a => a.id === id)
-      if (agent && agent.kind !== 'chat') {
+      if (agent && agent.kind !== 'chat' && !agent.acp) {
         port.disposeTerminal(id)
         const term = port.attachTerminal(id, line => { appendTail(id, line); ctx.bufferOutput?.(id, line) }, () => clearNeeds(id), () => bumpSettle(id), text => recordTerminalSubmit(id, text))
         for (const l of agent.log) term.writeln(`\x1b[90m${l.x}\x1b[0m`)
@@ -193,12 +206,14 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
 
     deleteSession: id => {
       const agent = stateRef.current.agents.find(a => a.id === id)
-      markUserStopped(id)
-      port.killSession(id).catch(() => {})
+      if (!agent?.acp) {
+        markUserStopped(id)
+        port.killSession(id).catch(() => {})
+      }
       disposeSessionRuntime(id)
       void port.unwatchTranscript(id)
       void port.unwatchOpencode(id)
-      if (agent?.acp) void port.acpStop(id)
+      if (agent?.acp) void port.acpStop(id, agent.acpLive?.connection).catch(() => {})
       dropTranscriptEvents(id)
       port.removeSession(id).catch(() => {}) // drop its persisted file too
       const task = findTaskForAgentInState(stateRef.current, id)
@@ -223,7 +238,7 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
       logEvent('edit', null, `Deleted session ${agent?.name ?? id}`)
     },
 
-    resume: id => {
+    resume: (id, fresh, guiMcp, guiCommand) => {
       // resuming a minted-id CLI keeps writing the same transcript: tail only
       // what the resumed process appends
       // (with recent history read back, so the flow timeline is not empty
@@ -235,16 +250,28 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
       }
       const agent = stateRef.current.agents.find(a => a.id === id)
       if (agent?.kind === 'chat') return // chat agents have no process; just send a message
-      // ACP resume: respawn the stdio agent (a fresh protocol session for now;
-      // session/load comes with the approvals-inbox work)
-      if (agent?.acp && agent.cmd && agent.status !== 'running') {
+      // Keep the old ID until the replacement confirms its identity.
+      if (agent?.acp && agent.cmd) {
+        if (agent.status === 'running' || agent.status === 'needs') return
+        if (guiCommand !== undefined && (!fresh || !guiCommand.trim() || /[\r\n\0]/.test(guiCommand))) return
+        // A different program must never receive the previous provider's resume id.
+        const changed = guiCommand && guiCommand.trim() !== agent.cmd
+          ? { cmd: guiCommand.trim(), model: guiCommand.trim(), cliSessionId: undefined, acpCanResume: false } : {}
+        const acpLive = { connection: crypto.randomUUID(), interruptedQueue: interruptedQueue(agent.acpLive) }
         dispatch(s => ({
           ...s,
           agents: s.agents.map(a => a.id === id
-            ? { ...a, status: 'running' as const, escReason: undefined, cliSessionId: undefined, log: a.log.concat([{ t: 'sys' as const, x: 'acp session restarted' }]) }
+            ? { ...a, ...changed, status: 'running' as const, escReason: undefined, acpLive, responding: false, log: a.log.concat([{ t: 'sys' as const, x: 'acp session restarted' }]) }
             : a),
         }))
-        void port.acpStart(id, agent.cmd, agent.cwd ?? '', stateRef.current.settings?.shell || 'zsh').catch(err => {
+        const env = stateRef.current.agentTypes.find(t => t.id === agent.typeId && t.acp && t.enabled)?.env
+        const restart = async () => {
+          const servers = guiMcpServers(guiMcp ?? [], stateRef.current.mcpServers ?? [])
+          await startGuiAgent(port, { ...agent, ...changed, acpLive }, agent.cwd ?? '', stateRef.current.settings?.shell || 'zsh', env,
+            !fresh && agent.acpCanResume ? agent.cliSessionId : undefined, servers)
+        }
+        void restart().catch(err => {
+          if (stateRef.current.agents.find(a => a.id === id)?.acpLive?.connection !== acpLive.connection) return
           dispatch(s => ({
             ...s,
             agents: s.agents.map(a => a.id === id
@@ -252,7 +279,6 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
               : a),
           }))
         })
-        armResponseWatch(id)
         return
       }
       const terminalShell = agent?.terminalShell ?? inferLegacyTerminalShell(agent?.cmd)
@@ -444,11 +470,12 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
       flash('Terminal cleared')
     },
 
-    newRealSession: (command, cwd, terminalShell, isolate, detached, machineId, sandbox, typeId) => {
+    newRealSession: (command, cwd, terminalShell, isolate, detached, machineId, sandbox, typeId, draft, guiMcp) => {
       // an explicit type matters when several types share a binary (DeepSeek
       // runs `claude` with its own env); the command match is only a fallback
-      const id = launchSession(command, cwd, undefined, typeId, undefined, { terminalShell, isolate, detached, machineId, sandbox })
+      const id = launchSession(command, cwd, undefined, typeId, undefined, { terminalShell, isolate, detached, machineId, sandbox, ...(guiMcp?.length ? { guiMcp } : {}) })
       if (id) {
+        if (draft) dispatch(s => ({ ...s, agents: s.agents.map(a => a.id === id && a.acp ? { ...a, acpDraft: draft } : a) }))
         const usedType = typeId || (terminalShell ? 'shell' : '')
         dispatch(s => ({
           ...s,
@@ -466,6 +493,7 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
         dispatch(s => withActivityTargets(s, event, { sessionId: id }))
         flash('Session launched')
       }
+      return id
     },
 
     sendInput: (id, text) => {
@@ -488,8 +516,12 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
 
     flash: text => flash(text),
 
-    sendPrompt: (id, text, label) => {
-      armResponseWatch(id)
+    sendPrompt: async (id, text, label, context) => {
+      const gui = stateRef.current.agents.find(a => a.id === id)?.acp
+      if (gui) {
+        try { await (context ? port.acpPrompt(id, text, context) : promptGui(id, text, port.acpPrompt)) }
+        catch (err) { guiError(id, err); return false }
+      } else armResponseWatch(id)
       const event = createSessionActivity(stateRef.current, id, {
         category: 'action', actor: 'user', kind: 'send', text: label ?? 'Sent a prompt', detail: text.trim().slice(0, 240) || undefined,
       })
@@ -497,7 +529,8 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
         ...s,
         agents: s.agents.map(a => a.id === id ? { ...a, log: a.log.concat([{ t: 'you', x: text }]) } : a),
       }, event, { sessionId: id, taskId: event.taskId }))
-      sendPromptToSession(id, text)
+      if (!gui) sendPromptToSession(id, text)
+      return true
     },
 
     adoptExternalSession: (kind, sessionId, cwd) => {
@@ -534,8 +567,6 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
 
     stopSession: id => {
       const agent = stateRef.current.agents.find(a => a.id === id)
-      // an ACP session's agent is a stdio child, not a PTY
-      if (agent?.acp) void port.acpStop(id)
       // a LOCAL detached session's PTY lives in a host process — end it for real,
       // not just drop the attach client
       if (agent?.detached && !agent.machine) void port.detachedKill(id)
@@ -556,7 +587,8 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
       // stop-flag + kill go through the shared command (user actor); the UI
       // status/log/toast stay here. Fall back to the port when unwired.
       if (ctx.execCommand) void ctx.execCommand('stop_session', { sessionId: id }, { actor: { kind: 'user' } })
-      else { markUserStopped(id); port.killSession(id).catch(() => {}) }
+      else if (agent?.acp) void port.acpStop(id, agent.acpLive?.connection).catch(() => {})
+      else { markUserStopped(id); void port.killSession(id).catch(() => {}) }
       const event = createSessionActivity(stateRef.current, id, { category: 'action', actor: 'user', kind: 'stop', text: 'Stopped session' })
       dispatch(s => withActivityTargets({
         ...s,

@@ -2,25 +2,31 @@
 // cards with tinted avatars and pulsing status pills, inbox-style approvals,
 // free-flowing assistant chat, and a pill composer with file attachments
 // pulled from the working folder via the rpc bridge.
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createContext, useContext, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Markdown } from '../components/Markdown'
 import { DecisionBar, loadTermFont, persistTermFont, SessionKeyBar } from './SessionControls'
 import { useTailWindow } from './Windowed'
-import { patchMobileSnap, setMobileOnline, setMobileSnap, useMobileSelector } from './store'
+import { getMobileState, patchMobileSnap, setMobileOnline, setMobileSnap, useMobileSelector } from './store'
 
 // Lazy-loaded heavy chunks (xterm+WebGL and file/office/git viewers) so cold
 // boot stays small and fast; served as content-hashed immutable /assets/* files.
 const TerminalView = lazy(() => import('./TerminalView').then(m => ({ default: m.TerminalView })))
 const FilesBrowser = lazy(() => import('./FilesGit').then(m => ({ default: m.FilesBrowser })))
 const GitReview = lazy(() => import('./FilesGit').then(m => ({ default: m.GitReview })))
+import { failedPrompt } from '../domains/session/gui-retry'
 import { SessionFlow } from './SessionFlow'
+import { useSessionWatch } from './useSessionWatch'
+import { GuiAlertTarget } from './GuiAlertTarget'
+import { readGuiLink } from '../domains/remote/gui-link'
 import { PushCard } from './PushCard'
 import { useInstallOffer } from './pwa'
 import { IconAgents, IconBack, IconChat, IconClose, IconDownload, IconInbox, IconKeys, IconMaster, IconMic, IconPhoto, IconPlus, IconSend, IconShare, IconStop, IconTasks } from './icons'
 import { RECLAIM_EVENT, RECLAIM_AFTER_MS } from './reclaim'
+import { ProposedChanges } from '../components/ProposedChanges'
+import type { GuiAction, RemoteGui } from '../domains/remote/gui-snapshot'
 import type { RemoteSnapshot } from '../domains/remote/snapshot'
 import {
-  deviceToken, ensureUrlToken, fetchState, forgetPairing, resetDevice, pairingStatus, pingStatus, rememberUrlToken, requestPairing, sendCommand, streamUrl, uploadImage, flushOutbox, onOutbox, discardOutbox, reportPresence, resyncPush, wsUrl,
+  rpc, deviceToken, ensureUrlToken, fetchState, forgetPairing, resetDevice, pairingStatus, pingStatus, rememberUrlToken, requestPairing, sendCommand, streamUrl, uploadImage, flushOutbox, onOutbox, discardOutbox, reportPresence, resyncPush, wsUrl,
 } from './api'
 import { wsClose, wsIsOpen, wsOpen } from './ws'
 
@@ -32,7 +38,7 @@ const ATT_CONTENT_CAP = 6000
 
 type Pairing = 'checking' | 'bad-token' | 'unreachable' | 'unpaired' | 'waiting' | 'paired'
 type Tab = 'sessions' | 'approvals' | 'tasks' | 'chats' | 'master'
-type Detail = { kind: 'task' | 'chat' | 'session'; id: string } | null
+type Detail = { kind: 'task' | 'chat' | 'session'; id: string; workspace?: string } | null
 interface Attachment { name: string; path: string; text: string }
 
 /** Wide viewport → desktop-style icon rail + master-detail instead of tabs. */
@@ -168,12 +174,12 @@ function PairScreen({ state, onPair }: { state: Pairing; onPair: (name: string) 
     )
   }
   return (
-    <div className="pairwrap">
+    <form className="pairwrap" onSubmit={e => { e.preventDefault(); onPair(name.trim() || detectDeviceName()) }}>
       <h2>Pair this device</h2>
-      <p>YAAM pairs devices explicitly: send a request, then approve it on your desktop. The minted device token is stored on both ends until you revoke it.</p>
-      <input value={name} onChange={e => { edited.current = true; setName(e.target.value) }} placeholder="Device name" maxLength={40} />
-      <button className="btn accent" onClick={() => onPair(name.trim() || detectDeviceName())}>Request pairing</button>
-    </div>
+      <p>Send a request, then approve it on your desktop. Both devices keep the pairing token until you revoke access.</p>
+      <input aria-label="Device name" value={name} onChange={e => { edited.current = true; setName(e.target.value) }} placeholder="Device name" maxLength={40} />
+      <button type="submit" className="btn accent">Request pairing</button>
+    </form>
   )
 }
 
@@ -230,18 +236,25 @@ function speechCtor(): SpeechCtor | null {
 
 interface Photo { key: string; preview: string; path?: string; error?: string }
 
-function Composer({ placeholder, onSend, onAttach, children, lead, draftKey, photos, terminal }: {
+function Composer({ placeholder, label, retry, blocked, onSend, commands, secondary, onAttach, children, lead, draftKey, photos, imageBlocks, hidden, terminal }: {
   placeholder: string
-  onSend: (text: string) => void
+  label?: string
+  blocked?: boolean
+  commands?: RemoteGui['commands']
+  secondary?: { label: string; deliver: (text: string, paths?: string[]) => Promise<boolean> }[]
+  onSend: (text: string, paths?: string[]) => void | Promise<boolean>
   onAttach?: () => void
   children?: React.ReactNode
   /** accessory rendered at the left of the input row (e.g. the terminal keys) */
   lead?: React.ReactNode
   /** keeps the unsent draft across navigation and reloads */
   draftKey?: string
+  retry?: ReturnType<typeof failedPrompt>
   /** offer a photo button; uploaded images are sent as desktop file paths
    *  (CLI agents read an image when its path is in the prompt) */
   photos?: boolean
+  imageBlocks?: boolean
+  hidden?: boolean
   /** disable mobile autocorrect/autocapitalize for CLI terminal prompts */
   terminal?: boolean
 }) {
@@ -249,8 +262,15 @@ function Composer({ placeholder, onSend, onAttach, children, lead, draftKey, pho
   const [shots, setShots] = useState<Photo[]>([])
   const [listening, setListening] = useState(false)
   const taRef = useRef<HTMLTextAreaElement>(null)
+  const composing = useRef(false)
   const fileRef = useRef<HTMLInputElement>(null)
   const recRef = useRef<InstanceType<SpeechCtor> | null>(null)
+  useEffect(() => {
+    if (hidden) {
+      composing.current = false
+      recRef.current?.stop()
+    }
+  }, [hidden])
   const draftRef = useRef(draft)
   const setDraft = (v: string) => { draftRef.current = v; setDraftState(v); saveDraft(draftKey, v) }
 
@@ -274,7 +294,7 @@ function Composer({ placeholder, onSend, onAttach, children, lead, draftKey, pho
     if (!ta) return
     ta.style.height = 'auto'
     ta.style.height = `${ta.scrollHeight}px`
-  }, [draft])
+  }, [draft, hidden])
 
   const shotsRef = useRef(shots)
   shotsRef.current = shots
@@ -285,18 +305,28 @@ function Composer({ placeholder, onSend, onAttach, children, lead, draftKey, pho
 
   const uploading = shots.some(p => !p.path && !p.error)
   const ready = shots.filter(p => p.path)
-  const canSend = !uploading && (!!draft.trim() || ready.length > 0 || !!children)
-  const send = () => {
-    if (!canSend) return
-    const text = [draft.trim(), ...ready.map(p => p.path)].filter(Boolean).join(' ')
-    onSend(text)
+  const composed = !uploading && !shots.some(p => p.error) && (!!draft.trim() || ready.length > 0 || !!children)
+  const matches = commands?.length && /^\/[^\s/]*$/.test(draft)
+    ? commands.filter(c => c.name.toLowerCase().startsWith(draft.slice(1).toLowerCase())) : []
+  const canSend = !blocked && composed
+  const send = async (alternate?: (text: string, paths?: string[]) => Promise<boolean>) => {
+    if (alternate ? !composed : !canSend) return
+    const paths = ready.map(p => p.path!)
+    const delivered = imageBlocks && paths.length
+      ? (alternate ?? onSend)(draft.trim() || 'Review the attached photos.', paths)
+      : (alternate ?? onSend)([draft.trim(), ...paths].filter(Boolean).join(' '))
+    if (delivered && !await delivered) return
+    // A slow acknowledgement must never erase a new draft or a new photo.
+    if (keyRef.current !== draftKey || draftRef.current !== draft || shotsRef.current !== shots) return
+    const stored = delivered && loadDraft(draftKey)
+    if (stored && stored !== draft) return
     setDraft('')
     shots.forEach(p => URL.revokeObjectURL(p.preview))
     setShots([])
   }
 
   const pick = (files: FileList | null) => {
-    for (const f of Array.from(files ?? []).slice(0, 4)) {
+    for (const f of Array.from(files ?? []).slice(0, Math.max(0, 4 - shots.length))) {
       const key = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
       setShots(cur => cur.concat([{ key, preview: URL.createObjectURL(f) }]))
       uploadImage(f).then(
@@ -333,7 +363,26 @@ function Composer({ placeholder, onSend, onAttach, children, lead, draftKey, pho
   }
 
   return (
-    <div className="composerwrap">
+    <div className="composerwrap" hidden={hidden}>
+      {retry && !draft && !shots.length && <div className="guinote">
+        Check for partial changes. {retry.hadContext && 'Reattach any files or photos. '}
+        <button className="back" onClick={() => {
+          if (draftRef.current || shotsRef.current.length || loadDraft(draftKey)) return
+          setDraft(retry.text)
+          taRef.current?.focus()
+        }}>Edit failed prompt</button>
+      </div>}
+      {!!matches.length && <div className="guicommands" role="group" aria-label="Agent commands">
+        {matches.map(c => <button key={c.name} onClick={() => {
+          setDraft('/' + c.name + ' ')
+          taRef.current?.focus()
+        }}><strong>/{c.name}</strong> {c.description}</button>)}
+      </div>}
+      {composed && !!secondary?.length && <div className="btnrow" style={{ margin: '0 0 6px' }}>
+        {secondary.map(a => <button key={a.label} className="btn ghost" style={{ minHeight: 44 }} onClick={() => void send(a.deliver)}>{a.label}</button>)}
+      </div>}
+      {!!shots.length && <div className="guinote" role="status">{shots.find(p => p.error)?.error
+        || (imageBlocks ? 'Sending photos · JPEG, PNG or WebP · 4 MiB combined' : 'Sending desktop file paths')}</div>}
       {(children || shots.length > 0) && (
         <div className="attbar">
           {children}
@@ -352,7 +401,7 @@ function Composer({ placeholder, onSend, onAttach, children, lead, draftKey, pho
         {onAttach && <button className="attachbtn" title="Attach a file from the working folder" aria-label="Attach a file" onClick={onAttach}><IconPlus /></button>}
         {photos && (
           <>
-            <button className="attachbtn" title="Send a photo" aria-label="Send a photo" onClick={() => fileRef.current?.click()}><IconPhoto /></button>
+            <button className="attachbtn" disabled={shots.length >= 4} title="Send a photo" aria-label="Send a photo" onClick={() => fileRef.current?.click()}><IconPhoto /></button>
             <input
               ref={fileRef}
               type="file"
@@ -365,7 +414,11 @@ function Composer({ placeholder, onSend, onAttach, children, lead, draftKey, pho
         )}
         <textarea
           ref={taRef}
+          aria-label={label ?? placeholder}
           rows={1}
+          onCompositionStart={() => { composing.current = true }}
+          onCompositionEnd={() => { composing.current = false }}
+          onBlur={() => { composing.current = false }}
           value={draft}
           placeholder={placeholder}
           enterKeyHint={coarsePointer() ? 'enter' : 'send'}
@@ -374,19 +427,22 @@ function Composer({ placeholder, onSend, onAttach, children, lead, draftKey, pho
           spellCheck={terminal ? false : undefined}
           onChange={e => setDraft(e.target.value)}
           onKeyDown={e => {
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !coarsePointer()) { e.preventDefault(); send() }
+            if (composing.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
+            if (e.key === 'Enter' && !e.shiftKey && !coarsePointer()) { e.preventDefault(); send() }
           }}
           onFocus={e => {
             // iOS overlays the keyboard without resizing the layout — nudge
             // the composer back into the visible viewport
             const el = e.currentTarget
-            setTimeout(() => el.scrollIntoView({ block: 'end' }), 250)
+            setTimeout(() => {
+              if (el.isConnected && el.ownerDocument.activeElement === el) el.scrollIntoView?.({ block: 'end' })
+            }, 250)
           }}
         />
         {Speech && (
-          <button className={`attachbtn${listening ? ' rec' : ''}`} title={listening ? 'Stop dictation' : 'Dictate'} aria-label="Dictate" onClick={toggleMic}><IconMic /></button>
+          <button className={`attachbtn${listening ? ' rec' : ''}`} title={listening ? 'Stop dictation' : 'Dictate'} aria-label={listening ? 'Stop dictation' : 'Dictate'} onClick={toggleMic}><IconMic /></button>
         )}
-        <button className="sendbtn" disabled={!canSend} onClick={send} aria-label="Send"><IconSend /></button>
+        <button className="sendbtn" disabled={!canSend} onClick={() => void send()} aria-label="Send"><IconSend /></button>
       </div>
     </div>
   )
@@ -396,7 +452,7 @@ function Composer({ placeholder, onSend, onAttach, children, lead, draftKey, pho
  *  to read history must not get yanked down by a streaming reply; instead a
  *  "new messages" pill offers the jump. Sending (`mine` grows) always
  *  follows. The scroller is the enclosing `.body`. */
-function useStickToBottom(count: number, lastLen: number, mine: number) {
+function useStickToBottom(count: number | string, lastLen: number, mine: number) {
   const endRef = useRef<HTMLDivElement>(null)
   const atBottom = useRef(true)
   const [unseen, setUnseen] = useState(false)
@@ -450,14 +506,16 @@ const MsgRow = memo(function MsgRow({ m, botWho, botAvatar }: { m: ChatMsg; botW
 
 /** Chat transcript in the assistant design: user bubbles right, bot content
  *  free-flowing beside a small avatar, system lines centered mono. */
-const Messages = memo(function Messages({ msgs, echoes, botWho, botAvatar }: {
+const Messages = memo(function Messages({ msgs, echoes, botWho, botAvatar, listKey }: {
+  /** the conversation identity: trimming old history must not reset the window */
+  listKey: string
   msgs: ChatMsg[]
   echoes: string[]
   botWho?: string
   botAvatar?: React.ReactNode
 }) {
   const nonEmpty = useMemo(() => msgs.filter(m => m.text), [msgs])
-  const { slice, hidden, showMore } = useTailWindow(nonEmpty, `${botWho ?? ''}:${msgs[0]?.id ?? ''}`, 50, 50)
+  const { slice, hidden, showMore } = useTailWindow(nonEmpty, listKey, 50, 50)
   const count = nonEmpty.length + echoes.length
   const lastLen = nonEmpty.length ? nonEmpty[nonEmpty.length - 1].text.length : 0
   const { endRef, unseen, jump } = useStickToBottom(count, lastLen, echoes.length)
@@ -562,7 +620,7 @@ function TaskDetail({ snap, id }: { snap: RemoteSnapshot; id: string }) {
           </div>
         )}
         <div className="section">WATCHER</div>
-        <Messages msgs={msgs} echoes={echoes} botWho="watcher" />
+        <Messages listKey={'task:' + t.id} msgs={msgs} echoes={echoes} botWho="watcher" />
       </div>
       <Composer placeholder="Message the watcher…" draftKey={`task:${t.id}`} onSend={text => { if (!text) return; addEcho(text); void sendCommand({ kind: 'task_chat', id: t.id, text }) }} />
     </>
@@ -596,7 +654,7 @@ function ChatDetail({ snap, id }: { snap: RemoteSnapshot; id: string }) {
             {folder && <div style={{ fontSize: 13, color: 'var(--mut)', marginTop: 6 }}>Working in <span className="mono" style={{ color: 'var(--text2)' }}>{folder.slice(folder.lastIndexOf('/') + 1)}</span></div>}
           </div>
         )}
-        <Messages msgs={c.msgs} echoes={echoes} botWho={c.name} />
+        <Messages listKey={'chat:' + c.id} msgs={c.msgs} echoes={echoes} botWho={c.name} />
         {c.busy && <div className="sysline">· thinking… ·</div>}
         {(() => {
           // quick-reply chips + 👍/👎 on the latest reply, mirroring desktop
@@ -668,7 +726,131 @@ function savedView(): SessionView {
   } catch { return 'term' }
 }
 
-const SessionDetail = memo(function SessionDetail({ snap, id }: { snap: RemoteSnapshot; id: string }) {
+function permissionLabel(label: string, kind: string) {
+  const once = kind === 'allow_once' ? 'Allow once' : 'Deny once'
+  if (/^(?:allow|deny|decline|reject|accept)(?: once)?$/i.test(label)) return once
+  return label + ' · ' + once
+}
+
+function GuiConversation({ session, workspace, gui }: { session: SessionRow; workspace: string; gui: RemoteGui }) {
+  const { id, cwd } = session
+  useSessionWatch(id, !gui.history)
+  const online = useMobileSelector(s => s.online)
+  const [failure, setFailure] = useState('')
+  const [sending, setSending] = useState(false)
+  const [sent, setSent] = useState(0)
+  const items = gui.history?.items ?? []
+  const last = items.at(-1)
+  const { endRef, unseen, jump } = useStickToBottom(last?.id ?? '', last?.text.length ?? 0, sent)
+  const running = session.status === 'running' || session.status === 'needs'
+  const busy = sending || !online || gui.sending || gui.cancelling
+  const state = session.status === 'error' ? 'Failed' : !running ? 'Stopped' : !gui.ready ? 'Connecting' : gui.cancelling ? 'Stopping'
+    : gui.pending ? 'Needs you' : gui.busy ? 'Working' : last?.authRequired ? 'Sign-in required' : 'Ready'
+
+  const act = async (action: GuiAction) => {
+    if (busy || !getMobileState().online) return false
+    setSending(true)
+    setFailure('')
+    try {
+      const payload = { workspace, id, connection: gui.connection, turnId: gui.turnId, ...action }
+      const response = await rpc<{ ok: boolean }>('rpc_gui', JSON.stringify(payload), 20_000)
+      if (!response?.ok) throw new Error('No confirmation from desktop.')
+      if (action.action === 'send' || action.action === 'steer') setSent(n => n + 1)
+      return true
+    } catch (e) {
+      setFailure((e instanceof Error ? e.message : 'No confirmation from desktop.') + ' Check the session before retrying.')
+      return false
+    } finally {
+      setSending(false)
+    }
+  }
+
+  const requestId = gui.requestId
+  const decision = gui.decision
+  return (
+    <>
+      <div className="guiinfo">
+        <div>
+          <strong role="status" aria-live={gui.pending ? 'off' : 'polite'}>{state}</strong> · {gui.model || 'YAAM GUI'}{gui.sandboxLabel && ' · ' + gui.sandboxLabel}
+          {gui.usage && ' · ' + Math.round(gui.usage.used / gui.usage.size * 100) + '% context'}
+          {gui.queued > 0 && <div>{gui.queued} queued{gui.paused ? ' · paused' : ''} on desktop</div>}
+        </div>
+        {gui.busy && <button className="btn ghost" disabled={busy} onClick={() => void act({ action: 'cancel' })}>Stop</button>}
+      </div>
+      <div className="body">
+        <div className="msgs guifeed">
+          {gui.settings && <details className="guidraft">
+            <summary>Agent settings{gui.changingModel && ' · Waiting for agent'}</summary>
+            {gui.settings.map(o => <label key={o.id} style={{ display: 'grid', gap: 4, marginBlock: 8 }}>
+              {o.label}
+              <select value={o.current} disabled={busy || !gui.canSend || !gui.ready}
+                style={{ fontSize: 16, minHeight: 42, maxWidth: '100%', color: 'inherit', background: 'var(--bg)' }}
+                onChange={e => void act({ action: 'configure', option: o.id, previous: o.current, model: gui.model, value: e.target.value })}>
+                {!o.options.some(v => v.value === o.current) && <option value={o.current}>{o.current || 'Default'}</option>}
+                {o.options.map(v => <option key={v.value} value={v.value}>{v.name}</option>)}
+              </select>
+            </label>)}
+          </details>}
+          {(gui.history?.clipped || gui.history?.desktopClipped) && <div className="guinote">Showing recent messages</div>}
+          {!gui.history ? <div className="empty">Loading conversation…</div>
+            : !items.length && <div className="empty">{gui.ready ? 'What should the agent work on?' : 'No messages yet.'}</div>}
+          {items.map(row => {
+            if (row.kind === 'user' || row.kind === 'correction') return <div key={row.id} className="bubble-user">{row.text}</div>
+            if (row.kind === 'assistant') return <div key={row.id} className="botbody"><Markdown text={row.text} /></div>
+            const failed = row.kind === 'error' || row.status === 'failed' || !!row.exitCode
+            return (
+              <div key={row.id} className={'guinote ' + row.kind + (failed ? ' failed' : '')}>
+                {row.kind === 'tool' && <strong>{row.status || 'Tool'}{row.exitCode != null && ' · exit ' + row.exitCode}  </strong>}
+                {row.text}
+                {row.children?.map((c, i) => <details key={i}>
+                  <summary style={{ paddingBlock: 7 }}>↳ {c.name || 'Subagent'} · {c.status || 'Unknown'}</summary>
+                  {c.tools?.length ? c.tools.map((t, n) => <div key={n}>{t.status || 'Tool'} · {t.name}</div>) : 'No tool activity reported.'}
+                </details>)}
+              </div>
+            )
+          })}
+          <div ref={endRef} />
+        </div>
+      </div>
+      <NewBelow show={unseen} onJump={jump} />
+      {(failure || gui.error) && <div className="guierror" role="alert">{failure || gui.error}</div>}
+      {gui.pending > 0 && requestId != null && gui.history && (
+        <div className="decisionbar guidecision" role="group" aria-label="Permission request" key={requestId}>
+          <div className="dtext" role="alert">{gui.pending > 1 && '1 of ' + gui.pending + ' · '}{decision?.question || 'Open desktop to review the full request.'}</div>
+          <div className="guidetail">{[cwd, decision?.detail].filter(Boolean).join('\n')}</div>
+          {decision?.proposal ? <ProposedChanges changes={decision.proposal} />
+            : decision?.hasProposal && <div className="guidetail">Edit too large for the phone. Review it on desktop.</div>}
+          {decision?.options.map(option => (
+            <button key={option.num} className="btn ghost" disabled={busy || !gui.ready}
+              onClick={() => void act({ action: 'answer', requestId, choice: option.num })}>
+              {permissionLabel(option.label, option.kind)}
+            </button>
+          ))}
+          {!decision?.options.some(o => o.kind === 'reject_once') && (
+            <button className="btn ghost" disabled={busy || !gui.ready}
+              onClick={() => void act({ action: 'answer', requestId, choice: 'deny' })}>Deny this request</button>
+          )}
+        </div>
+      )}
+      {running ? (
+        <Composer label={session.name ? 'Message ' + session.name : 'Message agent'} terminal photos hidden={gui.pending > 0} retry={!busy && !gui.busy ? failedPrompt(items) : undefined} imageBlocks={gui.images} commands={gui.ready ? gui.commands : undefined} draftKey={'gui:' + id} blocked={busy || !gui.canSend || !gui.ready || !gui.history}
+          secondary={busy || !gui.ready || !gui.history ? [] : [
+            ...(gui.canSteer ? [{ label: 'Steer now', deliver: (text: string, photos?: string[]) => act({ action: 'steer', text, photos }) }] : []),
+          ]}
+          placeholder={gui.busy ? 'Draft a follow-up…' : gui.commands?.length ? 'Message or / command…' : 'Message this agent…'}
+          onSend={(text, photos) => act({ action: 'send', text, photos })} />
+      ) : (
+        <div className="composerwrap">
+          {gui.canResume
+            ? <button className="btn primary" style={{ width: '100%' }} disabled={busy} onClick={() => void act({ action: 'resume' })}>Resume</button>
+            : <div className="guinote">Session ended. Start a new one on desktop.</div>}
+        </div>
+      )}
+    </>
+  )
+}
+
+export const SessionDetail = memo(function SessionDetail({ snap, id }: { snap: RemoteSnapshot; id: string }) {
   const [view, setViewState] = useState<SessionView>(savedView)
   const [keysOpen, setKeysOpen] = useState(false)
   const [copyMode, setCopyMode] = useState(false)
@@ -685,11 +867,12 @@ const SessionDetail = memo(function SessionDetail({ snap, id }: { snap: RemoteSn
   return (
     <>
       <div className="subtabs bar">
-        {SESSION_VIEWS.map(([v, label]) => (
+        {s.gui && <button className={reading ? 'on' : ''} onClick={() => setViewState('term')}>Conversation{s.gui.pending && !reading ? ' •' : ''}</button>}
+        {SESSION_VIEWS.filter(([v]) => !s.gui || v === 'files' || v === 'git').map(([v, label]) => (
           <button key={v} className={view === v ? 'on' : ''} onClick={() => setView(v)}>{label}</button>
         ))}
       </div>
-      {reading ? (
+      {reading && s.gui ? <GuiConversation key={s.id} session={s} workspace={snap.workspaceId} gui={s.gui} /> : reading ? (
         <>
           {view === 'term'
             ? (
@@ -751,7 +934,8 @@ const SessionDetail = memo(function SessionDetail({ snap, id }: { snap: RemoteSn
           {s.cwd
             ? (
               <Suspense fallback={<div className="empty"><div className="spinner" /></div>}>
-                {view === 'files' ? <FilesBrowser root={s.cwd} /> : <GitReview root={s.cwd} />}
+                {view === 'files' ? <FilesBrowser root={s.cwd} /> : <GitReview key={s.id + s.cwd} root={s.cwd} target={s.gui ? { workspace: snap.workspaceId, id: s.id,
+                  connection: s.gui.connection, turnId: s.gui.turnId, ready: s.gui.ready && s.gui.canSend } : undefined} />}
               </Suspense>
               )
             : <div className="empty">No working folder.</div>}
@@ -796,7 +980,10 @@ function MasterRouteCard({ msg }: { msg: MasterMsg }) {
   )
 }
 
+const OpenGuiSession = createContext<(id: string) => void>(() => {})
+
 function MasterEscalationCard({ msg }: { msg: MasterMsg }) {
+  const openSession = useContext(OpenGuiSession)
   const esc = msg.esc
   if (!esc) return <div className="mcard"><Markdown text={msg.text} /></div>
   const sid = msg.escFor ?? ''
@@ -813,7 +1000,9 @@ function MasterEscalationCard({ msg }: { msg: MasterMsg }) {
       </div>
       <div className="mcardtext">{esc.reason}</div>
       {!esc.resolved ? (
-        esc.options?.length ? (
+        esc.guiRequest != null ? (
+          <button className="btn ghost" disabled={!sid} onClick={() => openSession(sid)}>Review current request</button>
+        ) : esc.options?.length ? (
           <div className="moptions">
             {esc.options.map(o => (
               <button key={o.num} onClick={() => void choose(o.num)}>
@@ -894,7 +1083,9 @@ function MasterPayload({ msg }: { msg: MasterMsg }) {
 }
 
 const MasterRow = memo(function MasterRow({ m }: { m: MasterMsg }) {
-  if (m.role === 'user') return <div className="bubble-user">{m.text}</div>
+  if (m.role === 'user') return <div className="bubble-user">{m.text}
+    {m.delegationInterrupted && <div role="status"><small>Interrupted · Check the session before retrying on desktop.</small></div>}
+  </div>
   return (
     <div className="botrow masterrow">
       <div className="botavatar masteravatar" title="Master"><MobileMasterMark size={24} /></div>
@@ -1092,7 +1283,24 @@ const ChatCard = memo(function ChatCard({ c, sel, open }: { c: RemoteSnapshot['c
 type SessionRow = RemoteSnapshot['sessions'][number]
 type Triage = 'needs' | 'running' | 'idle'
 const triageOf = (s: SessionRow): Triage =>
-  (s.status === 'needs' || s.actionNeeded ? 'needs' : s.status === 'running' ? 'running' : 'idle')
+  (s.status === 'needs' || s.actionNeeded ? 'needs' : s.status === 'running' && (!s.gui?.ready || s.gui.busy) ? 'running' : 'idle')
+
+function SessionRequestButtons({ session, open, compact }: { session: SessionRow; open: Open; compact?: boolean }) {
+  const { id, gui } = session
+  const primary = compact ? 'pbtn go' : 'btn primary'
+  const secondary = compact ? 'pbtn ghost' : 'btn ghost'
+  return (
+    <div className={compact ? 'aacts' : 'btnrow'}>
+      {!gui && (
+        <>
+          <button className={primary} onClick={() => void sendCommand({ kind: 'prompt_approve', id })}>Approve</button>
+          <button className={compact ? 'pbtn' : secondary} onClick={() => void sendCommand({ kind: 'prompt_deny', id })}>Deny</button>
+        </>
+      )}
+      <button className={gui ? primary : secondary} onClick={() => open({ kind: 'session', id })}>{gui ? 'Review request' : 'Open'}</button>
+    </div>
+  )
+}
 
 /** One agent, triage-first: what state it is in at a glance, and when it is
  *  waiting on you, the question with one-tap answers right on the card. */
@@ -1100,7 +1308,7 @@ const SessionCard = memo(function SessionCard({ s, sel, open }: { s: SessionRow;
   const t = triageOf(s)
   const tone = t === 'needs' ? 'needs' : t === 'running' ? 'running' : s.status === 'error' ? 'error' : s.attention ? 'done' : 'idle'
   const label = { needs: 'Needs you', running: 'Running', error: 'Failed', done: 'Finished', idle: 'Idle' }[tone]
-  const sub = [s.repo, s.task].filter(Boolean).join(' · ')
+  const sub = [s.gui && 'YAAM GUI', s.repo, s.task].filter(Boolean).join(' · ')
   return (
     <div className={`acard ${tone}${sel ? ' sel' : ''}`}>
       <button className="amain" onClick={() => open({ kind: 'session', id: s.id })}>
@@ -1117,11 +1325,7 @@ const SessionCard = memo(function SessionCard({ s, sel, open }: { s: SessionRow;
       {t === 'needs' && (
         <div className="aask">
           <div className="aq">{s.actionNeeded || 'Waiting for your input'}</div>
-          <div className="aacts">
-            <button className="pbtn go" onClick={() => void sendCommand({ kind: 'prompt_approve', id: s.id })}>Approve</button>
-            <button className="pbtn" onClick={() => void sendCommand({ kind: 'prompt_deny', id: s.id })}>Deny</button>
-            <button className="pbtn ghost" onClick={() => open({ kind: 'session', id: s.id })}>Open</button>
-          </div>
+          <SessionRequestButtons session={s} open={open} compact />
         </div>
       )}
     </div>
@@ -1281,11 +1485,7 @@ function Lists({ tab, snap, open, selected, onNewChat }: {
           </div>
           <div className="ititle">{x.actionNeeded || 'Waiting for input'}</div>
           {x.summary && <div className="icmd">{x.summary}</div>}
-          <div className="btnrow">
-            <button className="btn primary" onClick={() => void sendCommand({ kind: 'prompt_approve', id: x.id })}>Approve</button>
-            <button className="btn ghost" onClick={() => void sendCommand({ kind: 'prompt_deny', id: x.id })}>Deny</button>
-            <button className="btn ghost" onClick={() => open({ kind: 'session', id: x.id })}>Open</button>
-          </div>
+          <SessionRequestButtons session={x} open={open} />
         </div>
       ))}
       {waitingTasks.map(t => (
@@ -1422,28 +1622,43 @@ export function MobileApp() {
   // from the service worker when the app was already running
   const goRef = useRef<(open: string) => void>(() => {})
   goRef.current = (open: string) => {
+    if (open.startsWith('gui:')) {
+      const d = readGuiLink(open)
+      if (!d) return
+      pickTab('sessions')
+      history.pushState({ tab: 'sessions', d }, '')
+      setDetail(d)
+      return
+    }
     const i = open.indexOf(':')
     const kind = i < 0 ? open : open.slice(0, i)
     const id = i < 0 ? '' : open.slice(i + 1)
     const tabFor: Record<string, Tab> = { session: 'sessions', agents: 'sessions', task: 'tasks', chat: 'chats', master: 'master', inbox: 'approvals' }
-    if (!tabFor[kind]) return
+    if (!Object.prototype.hasOwnProperty.call(tabFor, kind)) return
     pickTab(tabFor[kind])
     if (id && (kind === 'session' || kind === 'task' || kind === 'chat')) openDetail({ kind, id })
   }
+  // A worker can find this window during its initial pairing check. Keep
+  // only the latest tap and handle it once authenticated.
+  const pendingOpen = useRef('')
   useEffect(() => {
-    if (pairing !== 'paired') return
-    const want = new URLSearchParams(location.search).get('open')
-    if (want) {
-      const url = new URL(location.href)
-      url.searchParams.delete('open')
-      history.replaceState(history.state, '', url.toString())
-      goRef.current(want)
-    }
     const onMsg = (e: MessageEvent) => {
       const d = e.data as { type?: string; open?: unknown } | null
-      if (d?.type === 'yaam-open' && typeof d.open === 'string') goRef.current(d.open)
+      if (d?.type !== 'yaam-open' || typeof d.open !== 'string') return
+      if (pairing === 'paired') goRef.current(d.open)
+      else pendingOpen.current = d.open
     }
     navigator.serviceWorker?.addEventListener('message', onMsg)
+    if (pairing === 'paired') {
+      const url = new URL(location.href)
+      const want = pendingOpen.current || url.searchParams.get('open')
+      pendingOpen.current = ''
+      if (url.searchParams.has('open')) {
+        url.searchParams.delete('open')
+        history.replaceState(history.state, '', url.toString())
+      }
+      if (want) goRef.current(want)
+    }
     return () => navigator.serviceWorker?.removeEventListener('message', onMsg)
   }, [pairing])
   // Master is optional: when its brain is off (or turned off while open), the
@@ -1544,8 +1759,14 @@ export function MobileApp() {
       let wsActive = false
       let wsBlockedFails = 0
       let iv: ReturnType<typeof setInterval> | null = null
-      let lastRaw = ''
+      // A poll from the old connection can finish after a newer stream.
+      // Retire its callbacks on disconnect or any newer state frame.
       let lastHeard = 0
+      let poll: object | undefined
+      const invalidate = () => {
+        poll = undefined
+        setMobileOnline(false, lastHeard)
+      }
       let sseFails = 0
       let nextSseAt = 0
       // structural sharing: unchanged sessions/chats/messages keep their
@@ -1582,22 +1803,26 @@ export function MobileApp() {
           es = src
           let first = true
           src.addEventListener('ping', () => {
+            if (first || es !== src) return
             sseFails = 0
             stopPolling()
             heard(false)
           })
           src.onmessage = e => {
+            if (es !== src) return
+            let next: RemoteSnapshot
+            try { next = JSON.parse(String(e.data)) as RemoteSnapshot } catch { return }
+            poll = undefined
             sseFails = 0
             stopPolling()
+            apply(next)
             heard(first)
             first = false
-            const raw = String(e.data)
-            if (raw === lastRaw) return // keep-alive resend of the same state
-            try { apply(JSON.parse(raw) as RemoteSnapshot); lastRaw = raw } catch { /* partial frame */ }
           }
           src.onerror = () => {
             if (es !== src) return
             es?.close(); es = null
+            invalidate()
             sseFails++
             nextSseAt = Date.now() + Math.min(60_000, 2_000 * 2 ** sseFails)
             startPolling()
@@ -1615,20 +1840,24 @@ export function MobileApp() {
             onOpen: () => {
               wsBlockedFails = 0
               sseFails = 0
-              stopPolling()
-              heard(true)
+              // Opening the transport says nothing about the displayed turn.
               reportPresence(document.visibilityState === 'visible')
             },
             onSnap: next => {
+              poll = undefined
+              stopPolling()
               apply(next)
               heard(first)
               first = false
             },
             onPatch: patch => {
+              if (first) return
+              poll = undefined
               applyPatch(patch)
               heard(false)
             },
             onHeartbeat: () => {
+              if (first) return
               sseFails = 0
               stopPolling()
               heard(false)
@@ -1636,6 +1865,7 @@ export function MobileApp() {
             onClose: hadOpened => {
               if (dead) return
               wsActive = false
+              if (hadOpened) invalidate()
               if (!hadOpened) {
                 wsBlockedFails++
                 if (wsBlockedFails >= 2) { openSse(); return }
@@ -1650,36 +1880,39 @@ export function MobileApp() {
         }
         openSse()
       }
-      let tickInFlight = false
       function tick() {
-        if (tickInFlight || dead) return
-        tickInFlight = true
+        if (poll || dead) return
+        const current = {}
+        poll = current
         fetchState()
           .then(st => {
-            if (dead) return
+            if (dead || poll !== current) return
             apply(st)
-            heard()
+            heard(!getMobileState().online)
             openStream()
           })
           .catch(e => {
-            if (dead) return
+            if (dead || poll !== current) return
             setMobileOnline(false, lastHeard) // shown only while offline
             // a sleeping laptop leaves the stream open but silent; once a
             // direct fetch fails, stop trusting it and poll until it is back
             dropStream()
             startPolling()
             if (!String(e).includes('403')) return
-            void pairingStatus()
+            return pairingStatus()
               .then(async st => {
+                if (dead || poll !== current) return
                 if (st === 'lost') { resetDevice(); setPairing('unpaired'); setMobileSnap(null); return }
                 if (st !== 'unknown') return
                 await new Promise(r => setTimeout(r, 1500))
+                if (dead || poll !== current) return
                 const again = await pairingStatus().catch(() => 'pending' as const)
+                if (dead || poll !== current) return
                 if (again === 'unknown') { forgetPairing(); setPairing('unpaired'); setMobileSnap(null) }
               })
-              .catch(() => setPairing('bad-token'))
+              .catch(() => { if (!dead && poll === current) setPairing('bad-token') })
           })
-          .finally(() => { tickInFlight = false })
+          .finally(() => { if (poll === current) poll = undefined })
       }
       // an idle fleet pushes nothing, so silence alone proves nothing: after
       // a quiet spell (missed WS/SSE pings too), ask directly
@@ -1689,8 +1922,14 @@ export function MobileApp() {
       // phones suspend background tabs and silently kill their TCP sockets
       // without firing EventSource.onerror: tear down the stale stream on wake
       // so openStream() opens a fresh live socket immediately
+      const offline = () => {
+        invalidate()
+        dropStream()
+        startPolling()
+      }
       const wake = () => {
         if (document.visibilityState !== 'visible') return
+        invalidate()
         nextSseAt = 0
         wsBlockedFails = 0
         dropStream()
@@ -1698,6 +1937,7 @@ export function MobileApp() {
       }
       const onPageShow = (e: PageTransitionEvent) => { if (e.persisted) wake() }
       document.addEventListener('visibilitychange', wake)
+      window.addEventListener('offline', offline)
       window.addEventListener('online', wake)
       window.addEventListener('pageshow', onPageShow)
       // "on screen" heartbeat: the desktop holds lock-screen alerts while the
@@ -1718,6 +1958,7 @@ export function MobileApp() {
         stopPolling()
         clearInterval(watchdog)
         document.removeEventListener('visibilitychange', wake)
+        window.removeEventListener('offline', offline)
         window.removeEventListener('online', wake)
         window.removeEventListener('pageshow', onPageShow)
       }
@@ -1733,22 +1974,29 @@ export function MobileApp() {
     )
   }
 
-  const detailTitle = detail
+  const linkedWorkspace = detail?.kind === 'session' ? detail.workspace : undefined
+  const needsTarget = !!linkedWorkspace && (linkedWorkspace !== snap?.workspaceId ||
+    !snap.sessions.some(s => s.id === detail?.id && s.gui))
+  const detailTitle = needsTarget ? 'Session alert' : detail
     ? (detail.kind === 'task' ? snap?.tasks.find(t => t.id === detail.id)?.title
       : detail.kind === 'chat' ? snap?.chats.find(c => c.id === detail.id)?.name
       : snap?.sessions.find(s => s.id === detail.id)?.name) ?? '…'
     : ''
-  const detailSub = detail?.kind === 'session'
+  const detailSub = !needsTarget && detail?.kind === 'session'
     ? snap?.sessions.find(s => s.id === detail.id)?.repo ?? ''
     : detail?.kind === 'chat'
       ? snap?.chats.find(c => c.id === detail.id)?.model ?? ''
       : ''
-  const detailStatus = detail?.kind === 'session' ? snap?.sessions.find(s => s.id === detail.id)?.status : undefined
+  const detailSession = !needsTarget && detail?.kind === 'session' ? snap?.sessions.find(s => s.id === detail.id) : undefined
+  const detailStatus = detailSession?.status
 
   const detailView = !snap ? null
+    : needsTarget && detail ? <GuiAlertTarget key={JSON.stringify([linkedWorkspace, detail.id])} id={detail.id}
+        target={snap.workspaceId !== linkedWorkspace ? snap.workspaces.find(w => w.id === linkedWorkspace) : undefined}
+        online={online} leave={() => pickTab('sessions')} />
     : detail?.kind === 'task' ? <TaskDetail snap={snap} id={detail.id} />
     : detail?.kind === 'chat' ? <ChatDetail snap={snap} id={detail.id} />
-    : detail?.kind === 'session' ? <SessionDetail snap={snap} id={detail.id} />
+    : detail?.kind === 'session' ? <SessionDetail key={detail.id} snap={snap} id={detail.id} />
     : null
 
   const tabs = tabsFor(snap)
@@ -1781,7 +2029,7 @@ export function MobileApp() {
               : <Lists tab={tab} snap={snap} open={openDetail} selected={detail?.id} onNewChat={newChat} />}
           </div>
           <div className="detailcol">
-            {snap && tab === 'master' ? <MasterView snap={snap} />
+            {snap && tab === 'master' ? <OpenGuiSession.Provider value={id => goRef.current('session:' + id)}><MasterView snap={snap} /></OpenGuiSession.Provider>
               : detailView ?? <div className="placeholder">{snap ? (tab === 'approvals' ? 'Decisions are answered directly in the list' : `Select a ${tab.slice(0, -1)} on the left`) : ''}</div>}
           </div>
         </div>
@@ -1799,9 +2047,9 @@ export function MobileApp() {
             <div className="htitle">{detailTitle}</div>
             {detailSub && <div className="hsub">{detailSub}</div>}
           </div>
-          {detail.kind === 'session' && (detailStatus === 'running' || detailStatus === 'needs')
+          {detail.kind === 'session' && !detailSession?.gui && (detailStatus === 'running' || detailStatus === 'needs')
             ? <StopButton onStop={() => void sendCommand({ kind: 'session_stop', id: detail.id })} />
-            : detailStatus ? <StatusPill status={detailStatus} /> : null}
+            : detailStatus && !detailSession?.gui ? <StatusPill status={detailStatus} /> : null}
         </div>
       ) : (
         <div className="pagehead">
@@ -1819,7 +2067,7 @@ export function MobileApp() {
       {!snap ? (
         online ? <div className="pairwrap"><div className="spinner" /></div> : <OfflineHero />
       ) : tab === 'master' && !detail ? (
-        <MasterView snap={snap} />
+        <OpenGuiSession.Provider value={id => goRef.current('session:' + id)}><MasterView snap={snap} /></OpenGuiSession.Provider>
       ) : (
         detailView ?? <Lists tab={tab} snap={snap} open={openDetail} onNewChat={newChat} />
       )}

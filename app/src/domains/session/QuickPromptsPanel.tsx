@@ -23,7 +23,7 @@ export function QuickPromptsPanel({ agent }: { agent: Agent }) {
 
   const run = (p: QuickPrompt, broadcast: boolean) => {
     const text = fillPrompt(p.text, { selection: terminalSelection(agent.id) })
-    if (text === null) { flash('Select some terminal output first: this prompt uses {selection}'); return }
+    if (text === null) { flash('Select some output first: this prompt uses {selection}'); return }
     const targets = broadcast ? [agent.id, ...(peers ? peers.split(',') : [])] : [agent.id]
     for (const id of targets) sendPrompt(id, text, `Quick prompt · ${p.label}`)
   }
@@ -69,7 +69,7 @@ export function QuickPromptsPanel({ agent }: { agent: Agent }) {
             onChange={e => setEditing({ ...editing, text: e.target.value })}
             onKeyDown={e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) commit(editing); if (e.key === 'Escape') setEditing(null) }}
             rows={4}
-            placeholder="Prompt text. {selection} inserts the selected terminal output."
+            placeholder="Prompt text. {selection} inserts the selected output."
             style={{ ...FIELD, resize: 'vertical', fontFamily: 'var(--font-sans)' }}
           />
           <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--mut)' }}>

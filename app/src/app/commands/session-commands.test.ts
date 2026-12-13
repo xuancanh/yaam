@@ -9,7 +9,7 @@ function fakePort(over: Partial<SessionProcessPort> = {}): SessionProcessPort {
   return {
     isTauri: false,
     spawnSession: vi.fn(async () => {}), killSession: vi.fn(async () => {}), removeSession: vi.fn(async () => {}),
-    writeSession: vi.fn(async () => {}), sendLine: vi.fn(), detectCliSession: vi.fn(async () => null), hooksInfo: vi.fn(async () => null), installKiroHooks: vi.fn(async () => {}), watchTranscript: vi.fn(async () => {}), claudeTranscriptExists: vi.fn(async () => true), unwatchTranscript: vi.fn(async () => {}), freePort: vi.fn(async () => null), watchOpencode: vi.fn(async () => {}), unwatchOpencode: vi.fn(async () => {}), acpStart: vi.fn(async () => {}), acpCancel: vi.fn(async () => {}), acpStop: vi.fn(async () => {}),
+    writeSession: vi.fn(async () => {}), sendLine: vi.fn(), detectCliSession: vi.fn(async () => null), hooksInfo: vi.fn(async () => null), installKiroHooks: vi.fn(async () => {}), watchTranscript: vi.fn(async () => {}), claudeTranscriptExists: vi.fn(async () => true), unwatchTranscript: vi.fn(async () => {}), freePort: vi.fn(async () => null), watchOpencode: vi.fn(async () => {}), unwatchOpencode: vi.fn(async () => {}), acpPrompt: vi.fn(async () => {}), acpStart: vi.fn(async () => {}), acpCancel: vi.fn(async () => {}), acpStop: vi.fn(async () => {}),
     createWorktree: vi.fn(async () => { throw new Error('no worktrees in tests') }),
     sandboxWrapper: vi.fn(async () => "sandbox-exec -f '/fake.sb'"),
     detachedSpawn: vi.fn(async () => 'attach-cmd'),
@@ -87,4 +87,15 @@ describe('session commands', () => {
     expect(h.markUserStopped).not.toHaveBeenCalled()
     expect(h.port.killSession).not.toHaveBeenCalled()
   })
+})
+
+it('routes structured Master commands to the peer and reports rejected delivery', async () => {
+  const h = harness([{ ...agent('gui'), acp: true, acpLive: { connection: 'current' } }])
+  const master = { actor: { kind: 'master' } as const }
+  vi.mocked(h.port.acpPrompt).mockRejectedValueOnce(new Error('busy'))
+  await expect(h.registry.execute('send_to_session', { sessionId: 'gui', text: 'run tests' }, master)).rejects.toThrow('busy')
+  expect(h.port.sendLine).not.toHaveBeenCalled()
+  await h.registry.execute('stop_session', { sessionId: 'gui' }, master)
+  expect(h.port.acpStop).toHaveBeenCalledWith('gui', 'current')
+  expect(h.port.killSession).not.toHaveBeenCalled()
 })

@@ -62,11 +62,25 @@ export async function httpGetText(url: string): Promise<string> {
 }
 
 /** POST text (JSON-RPC etc.) through Tauri's HTTP plugin; returns body + headers of interest. */
-export async function httpPostText(url: string, body: string, headers: Record<string, string>): Promise<{ text: string; contentType: string; mcpSessionId: string | null }> {
-  const res = await (isTauri ? tauriFetch : fetch)(url, { method: 'POST', headers: { ...UA_HEADER, ...headers }, body })
-  const text = await res.text()
-  if (!res.ok) throw new Error(`HTTP ${res.status}${text ? `: ${text.slice(0, 200)}` : ''}`)
-  return { text, contentType: res.headers.get('content-type') ?? '', mcpSessionId: res.headers.get('mcp-session-id') }
+export async function httpPostText(url: string, body: string, headers: Record<string, string>, signal?: AbortSignal): Promise<{ text: string; contentType: string; mcpSessionId: string | null }> {
+  // plugin-http keeps abort listeners on the signal after the native
+  // request is freed. Never give it the long-lived connection signal.
+  signal?.throwIfAborted()
+  const request = new AbortController()
+  const cancel = () => request.abort()
+  signal?.addEventListener('abort', cancel, { once: true })
+  try {
+    const res = await (isTauri ? tauriFetch : fetch)(url, { method: 'POST', headers: { ...UA_HEADER, ...headers }, body, signal: request.signal })
+    if (!res.ok) {
+      // MCP failures can echo credentials, URLs or the entire request.
+      await res.body?.cancel().catch(() => {})
+      throw new Error('HTTP ' + res.status)
+    }
+    const text = await res.text()
+    return { text, contentType: res.headers.get('content-type') ?? '', mcpSessionId: res.headers.get('mcp-session-id') }
+  } finally {
+    signal?.removeEventListener('abort', cancel)
+  }
 }
 
 /** Generic HTTP request through Tauri's plugin (CORS-free on desktop); returns

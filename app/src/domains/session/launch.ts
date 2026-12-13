@@ -5,7 +5,22 @@ import type { Agent, AgentType, Machine, SandboxConfig } from '../../core/types'
 import { defaultDetail, mkMemory, mkTools, TAB_COLORS } from '../../core/data'
 import { mkId } from '../../shared/id'
 import { adapterFor } from '../../core/agent-adapters'
+import { guiAgents } from './gui-agents'
 import { typeForCommand } from './command'
+
+export interface LaunchOpts {
+  ephemeral?: boolean
+  autoArchive?: boolean
+  templateId?: string
+  terminalShell?: string
+  isolate?: boolean
+  detached?: boolean
+  machineId?: string
+  sandbox?: SandboxConfig
+  guiMcp?: string[]
+  /** GUI sessions: the first prompt, sent when the agent is ready */
+  guiPrompt?: string
+}
 
 export interface LaunchInput {
   command: string
@@ -13,7 +28,7 @@ export interface LaunchInput {
   nameHint?: string
   typeId?: string
   workspaceId?: string
-  opts?: { ephemeral?: boolean; autoArchive?: boolean; templateId?: string; terminalShell?: string; isolate?: boolean; detached?: boolean; machineId?: string; sandbox?: SandboxConfig }
+  opts?: LaunchOpts
 }
 
 export interface LaunchPlan {
@@ -35,7 +50,8 @@ export function buildLaunch(input: LaunchInput, agentTypes: AgentType[], activeW
   const bin = trimmed.split(/\s+/)[0].split('/').pop() || trimmed
   const color = TAB_COLORS[Math.floor(Math.random() * TAB_COLORS.length)]
   const dir = cwd.trim()
-  const launchType = agentTypes.find(t => t.id === (typeId ?? '')) ?? typeForCommand(trimmed, agentTypes)
+  const launchType = (typeId?.endsWith('-acp') || typeId === 'codex-app-server' ? guiAgents(agentTypes).find(t => t.id === typeId) : undefined)
+    ?? agentTypes.find(t => t.id === typeId) ?? typeForCommand(trimmed, agentTypes)
   // Deterministic session ids where the CLI allows it: mint-strategy adapters
   // (Claude's `--session-id <uuid>`) get the id injected at launch, so we know
   // it immediately — no fragile file detection. The flag goes only into the
@@ -48,17 +64,19 @@ export function buildLaunch(input: LaunchInput, agentTypes: AgentType[], activeW
   // stays the clean agent command here.
   let knownSessionId: string | undefined
   let spawnCommand = trimmed
-  const adapter = adapterFor(launchType, trimmed)
+  const adapter = launchType?.acp ? undefined : adapterFor(launchType, trimmed)
   if (adapter?.sessionId === 'mint' && adapter.mintFlag && !adapter.sessionFlagRe?.test(trimmed)) {
     knownSessionId = crypto.randomUUID()
     spawnCommand = trimmed.replace(/^(\s*\S+)/, `$1 ${adapter.mintFlag(knownSessionId)}`)
   }
+  const name = nameHint || (launchType?.acp ? launchType.name : bin)
   const agent: Agent = {
-    id, name: nameHint || bin, short: (nameHint || bin).slice(0, 2).toUpperCase(), color,
+    id, name, short: name.slice(0, 2).toUpperCase(), color,
     repo: dir ? dir.split('/').pop() || dir : '~', branch: 'live',
     status: 'running', model: trimmed, kind: 'real', cmd: trimmed, cwd: dir, launchedAt: Date.now(),
     cliSessionId: knownSessionId,
     acp: launchType?.acp || undefined,
+    ...(launchType?.acp ? { acpLive: { connection: crypto.randomUUID(), ...(opts?.guiPrompt?.trim() && { boot: opts.guiPrompt.trim() }) } } : {}),
     typeId: typeId ?? typeForCommand(trimmed, agentTypes)?.id,
     workspaceId: workspaceId ?? activeWorkspace,
     machineId: machine?.id,
@@ -67,7 +85,7 @@ export function buildLaunch(input: LaunchInput, agentTypes: AgentType[], activeW
     machine: machine ? { ...machine } : undefined,
     // a machine session behaves like a local one unless detached is requested,
     // in which case it runs in tmux on the host (durable across disconnects)
-    detached: machine ? (opts?.detached || undefined) : undefined,
+    detached: launchType?.acp ? undefined : machine ? (opts?.detached || undefined) : undefined,
     ephemeral: opts?.ephemeral, autoArchive: opts?.autoArchive, templateId: opts?.templateId,
     terminalShell: opts?.terminalShell,
     // plain terminals spawn `shell -l -i` with no command string, so the

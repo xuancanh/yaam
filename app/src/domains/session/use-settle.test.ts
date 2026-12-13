@@ -37,6 +37,15 @@ const agent = (over: Partial<Agent> = {}): Agent =>
   ({ id: 'a1', name: 'W', kind: 'real', status: 'running', log: [{ t: 'out', x: 'building...' }], ...over } as unknown as Agent)
 
 describe('createSessionSettle', () => {
+  it('alerts once on a failed GUI turn without repeating provider output', () => {
+    const h = harness([agent({ acp: true })])
+    h.rt.armResponseWatch('a1')
+    h.state.update(s => ({ ...s, agents: [agent({ acp: true, log: [{ t: 'err', x: 'private' }],
+      acpFeed: [{ kind: 'error', id: 'failure', text: 'private', authRequired: true }] })] }))
+    h.rt.finishGuiTurn('a1', 'private')
+    expect(h.deps.notify).toHaveBeenCalledExactlyOnceWith('done', 'YAAM · Session needs attention', 'Check the agent sign-in on desktop.', 'a1')
+  })
+
   it('bumpSettle schedules a quiet-period check that clears a resolved scanner-set "needs" prompt', () => {
     const h = harness([agent({
       status: 'needs',

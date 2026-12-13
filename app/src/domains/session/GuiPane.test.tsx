@@ -1,0 +1,157 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render } from '@testing-library/react'
+import { ActionsCtx } from '../../core/context'
+import { useAppStore } from '../../core/store'
+import type { ConductorActions } from '../../app/actions'
+import { NewSessionDialog } from './NewSessionDialog'
+import { GuiPane } from './GuiPane'
+import { buildLaunch } from './launch'
+import { applyAcpEvent } from './acp-events'
+import { acpCancel } from '../../core/native'
+
+vi.mock('../../core/native', () => ({ isTauri: true, guiInstalled: async () => true, gitStatus: async () => ({ files: [] }), listDir: async () => [], acpCancel: vi.fn(async () => {}) }))
+afterEach(() => { cleanup(); useAppStore.setState({ agents: [] }) })
+
+describe('Work session interface', () => {
+  it('defaults to the original CLI and switches the selected agent to a local GUI peer', () => {
+    const newRealSession = vi.fn()
+    const view = render(<ActionsCtx.Provider value={{ newRealSession } as unknown as ConductorActions}>
+      <NewSessionDialog onClose={() => {}} initialCwd="/repo" />
+    </ActionsCtx.Provider>)
+    const button = (name: string) => view.getByRole('button', { name })
+    expect(button('Native CLI').getAttribute('aria-pressed')).toBe('true')
+    fireEvent.click(button('Codex'))
+    fireEvent.click(button('YAAM GUI'))
+    expect((view.getByLabelText('Command') as HTMLInputElement).value).toBe('codex app-server')
+    expect(view.queryByText('Keep running after quit')).toBeNull()
+    fireEvent.click(button('Native CLI'))
+    expect((view.getByLabelText('Command') as HTMLInputElement).value).toBe('codex')
+    fireEvent.click(button('YAAM GUI'))
+    fireEvent.change(view.getByLabelText('First prompt'), { target: { value: 'Fix checkout' } })
+    fireEvent.click(button('Start GUI session'))
+    expect(newRealSession).toHaveBeenCalledWith('codex app-server', '/repo', undefined, undefined, undefined, undefined, undefined, 'codex-app-server', 'Fix checkout')
+  })
+
+  it('blocks submission before ready, retains failed drafts, and renders streamed work and decisions', async () => {
+    const sendPrompt = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    const { agent } = buildLaunch({ command: 'opencode acp', typeId: 'opencode-acp', cwd: '/repo' }, [], 'ws')!
+    useAppStore.setState({ agents: [agent] })
+    const view = render(<ActionsCtx.Provider value={{ sendPrompt } as unknown as ConductorActions}>
+      <GuiPane agent={agent} active changesOpen={false} toggleChanges={() => {}} />
+    </ActionsCtx.Provider>)
+    const deps = { stateRef: { get current() { return useAppStore.getState() } }, setNeedsInput: vi.fn(), clearNeeds: vi.fn() }
+    const field = view.getByLabelText('Message OpenCode') as HTMLTextAreaElement
+    fireEvent.change(field, { target: { value: 'Check this' } })
+    fireEvent.keyDown(field, { key: 'Enter' })
+    expect(sendPrompt).not.toHaveBeenCalled()
+    act(() => applyAcpEvent(deps, { agent: agent.id, kind: 'ready', sessionId: 'n1' }))
+    fireEvent.keyDown(field, { key: 'Enter', shiftKey: true })
+    fireEvent.keyDown(field, { key: 'Enter', isComposing: true })
+    fireEvent.keyDown(field, { key: 'Enter', keyCode: 229 })
+    expect(sendPrompt).not.toHaveBeenCalled()
+    await act(async () => { fireEvent.keyDown(field, { key: 'Enter' }) })
+    expect(field.value).toBe('Check this')
+    await act(async () => { fireEvent.click(view.getByText('Send')) })
+    expect(sendPrompt).toHaveBeenCalledWith(agent.id, 'Check this')
+    expect(field.value).toBe('')
+    act(() => {
+      applyAcpEvent(deps, { agent: agent.id, kind: 'prompt', text: 'Check this' })
+      applyAcpEvent(deps, { agent: agent.id, kind: 'update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: '**Checking**' } } } })
+      applyAcpEvent(deps, { agent: agent.id, kind: 'permission', requestId: 8, params: { toolCall: { title: 'Run tests' }, options: [] } })
+    })
+    expect(view.getByText('Checking')).toBeTruthy()
+    expect(view.getByText('Stop')).toBeTruthy()
+    expect(view.getByText('Deny')).toBeTruthy()
+    fireEvent.click(view.getByText('Review request ↑'))
+    const group = view.getByRole('group', { name: 'Permission request' })
+    expect(document.activeElement).toBe(group)
+    fireEvent.keyDown(group, { key: 'Escape' })
+    expect(document.activeElement).toBe(field)
+    view.getByText('Deny').focus()
+    act(() => applyAcpEvent(deps, { agent: agent.id, kind: 'answered', requestId: 8 }))
+    expect(document.activeElement).toBe(field)
+  })
+})
+
+it('restores just the typed instruction and focuses the composer after a failed turn', () => {
+  const { agent } = buildLaunch({ command: 'opencode acp', typeId: 'opencode-acp', cwd: '/repo' }, [], 'ws')!
+  const draft = 'Review 🧪\n\nAttached · literal text'
+  agent.acpLive = { connection: 'live', ready: true }
+  agent.acpFeed = [
+    { id: 'p', kind: 'user', text: draft + '\n\nAttached · test.ts', hadContext: true, draftLength: draft.length },
+    { id: 'r', kind: 'error', text: 'Sign in again', authRequired: true, retryOf: 'p' },
+  ]
+  useAppStore.setState({ agents: [agent] })
+  const openShell = vi.fn()
+  const sendPrompt = vi.fn()
+  const view = render(<ActionsCtx.Provider value={{ sendPrompt } as unknown as ConductorActions}>
+    <GuiPane agent={agent} active changesOpen={false} toggleChanges={() => {}} openShell={openShell} />
+  </ActionsCtx.Provider>)
+  const field = view.getByLabelText('Message OpenCode') as HTMLTextAreaElement
+  fireEvent.click(view.getByText('Open terminal'))
+  expect(openShell).toHaveBeenCalledOnce()
+  const edit = view.getByText('Edit and retry') as HTMLButtonElement
+  edit.focus()
+  fireEvent.click(edit)
+  expect(document.activeElement).toBe(field)
+  expect(field.value).toBe(draft)
+  expect(edit.disabled).toBe(true)
+  expect(sendPrompt).not.toHaveBeenCalled()
+})
+
+it('offers resume or a new conversation once the agent stops', () => {
+  const resume = vi.fn()
+  const { agent } = buildLaunch({ command: 'demo', typeId: 'opencode-acp', cwd: '/repo' }, [], 'ws')!
+  const stopped = { ...agent, status: 'error' as const, acpCanResume: true, cliSessionId: 'provider-id' }
+  useAppStore.setState({ agents: [stopped] })
+  const view = render(<ActionsCtx.Provider value={{ resume } as unknown as ConductorActions}>
+    <GuiPane agent={stopped} active changesOpen={false} toggleChanges={() => {}} />
+  </ActionsCtx.Provider>)
+  fireEvent.click(view.getByText('Resume'))
+  fireEvent.click(view.getByText('New conversation'))
+  expect(resume.mock.calls).toEqual([[agent.id, false, undefined], [agent.id, true, undefined]])
+})
+
+it('offers a cancellable command correction after a failed launch', () => {
+  const resume = vi.fn()
+  const { agent } = buildLaunch({ command: 'bad', typeId: 'opencode-acp', cwd: '/repo' }, [], 'ws')!
+  const failed = { ...agent, status: 'error' as const, acpDraft: 'Keep this draft' }
+  useAppStore.setState({ agents: [failed] })
+  const view = render(<ActionsCtx.Provider value={{ resume } as unknown as ConductorActions}>
+    <GuiPane agent={failed} active changesOpen={false} toggleChanges={() => {}} />
+  </ActionsCtx.Provider>)
+  fireEvent.click(view.getByText('Edit command'))
+  const field = () => view.getByLabelText('Launch command') as HTMLInputElement
+  expect(document.activeElement).toBe(field())
+  fireEvent.change(field(), { target: { value: ' ' } })
+  expect((view.getByText('Run') as HTMLButtonElement).disabled).toBe(true)
+  fireEvent.keyDown(field(), { key: 'Escape' })
+  expect(view.queryByLabelText('Launch command')).toBeNull()
+  expect(resume).not.toHaveBeenCalled()
+  fireEvent.click(view.getByText('Edit command'))
+  expect(field().value).toBe('bad')
+  fireEvent.change(field(), { target: { value: 'opencode acp' } })
+  fireEvent.click(view.getByText('Run'))
+  expect(resume).toHaveBeenCalledWith(failed.id, true, undefined, 'opencode acp')
+})
+
+
+it('recalls the last message with up arrow and stops a running turn with Esc', () => {
+  const { agent } = buildLaunch({ command: 'opencode acp', typeId: 'opencode-acp', cwd: '/repo' }, [], 'ws')!
+  useAppStore.setState({ agents: [agent] })
+  const deps = { stateRef: { get current() { return useAppStore.getState() } }, setNeedsInput: vi.fn(), clearNeeds: vi.fn() }
+  act(() => {
+    applyAcpEvent(deps, { agent: agent.id, kind: 'ready', sessionId: 'n1' })
+    applyAcpEvent(deps, { agent: agent.id, kind: 'prompt', id: 4, text: 'Run the tests' })
+  })
+  const view = render(<ActionsCtx.Provider value={{} as unknown as ConductorActions}>
+    <GuiPane agent={agent} active changesOpen={false} toggleChanges={() => {}} />
+  </ActionsCtx.Provider>)
+  const field = view.getByLabelText('Message OpenCode') as HTMLTextAreaElement
+  expect(view.getAllByRole('status').map(el => el.textContent)).toContain('Sending · 0s · Esc to stop')
+  fireEvent.keyDown(field, { key: 'ArrowUp' })
+  expect(field.value).toBe('Run the tests')
+  fireEvent.keyDown(field, { key: 'Escape' })
+  expect(acpCancel).toHaveBeenCalledWith(agent.id, 4)
+})

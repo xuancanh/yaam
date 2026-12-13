@@ -20,6 +20,7 @@ describe('secretEntries', () => {
       { account: 'chat.ct1.apiKey', value: 'sk-chat' },
       { account: 'chat.ct2.apiKey', value: '' },
       { account: 'mcp.m1.headers', value: 'Authorization: Bearer tok' },
+      { account: 'mcp.m1.env', value: '' },
     ])
   })
   it('includes per-brain-profile API keys', () => {
@@ -68,6 +69,18 @@ describe('applyResolvedSecrets', () => {
     const next = applyResolvedSecrets(s, { 'brain.bp1.apiKey': 'sk-restored', 'brain.bp2.apiKey': 'ignored' })
     expect(next.settings.brainProfiles![0].apiKey).toBe('sk-restored')
     expect(next.settings.brainProfiles![1].apiKey).toBe('sk-kept')
+  })
+
+  it('marks private MCP fields until their exact credentials have been recovered', () => {
+    const state = mkState()
+    state.mcpServers[0].env = 'TOKEN=private'
+    const main = state as unknown as MainPartition
+    const partial = redactSecrets(main, new Set(['mcp.m1.headers']))
+    expect(partial.mcpServers![0]).toMatchObject({ headers: '', storedHeaders: true, env: 'TOKEN=private' })
+    const safe = redactSecrets(main, new Set(['mcp.m1.headers', 'mcp.m1.env']))
+    expect(safe.mcpServers![0]).toMatchObject({ headers: '', storedHeaders: true, env: '', storedEnv: true })
+    const recovered = applyResolvedSecrets({ ...state, mcpServers: safe.mcpServers! }, { 'mcp.m1.env': 'TOKEN=private' })
+    expect(recovered.mcpServers[0]).toMatchObject({ headers: '', storedHeaders: true, env: 'TOKEN=private', storedEnv: undefined })
   })
 
   it('redacts and restores remote bearer credentials', () => {

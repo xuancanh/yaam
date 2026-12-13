@@ -238,7 +238,7 @@ export function TaskSpecFields({ v, set, questions, error, autoFocus }: {
           <FieldLabel hint="always runs one-shot">Run with</FieldLabel>
           <select value={v.runWith} onChange={e => set({ ...v, runWith: e.target.value })} className="select-field" style={FIELD}>
             <option value="">default · {enabledTypes[0]?.name ?? 'first enabled type'}</option>
-            {enabledTypes.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+            {enabledTypes.map(t => <option key={t.id} value={t.id}>{t.name}{t.acp ? ' · GUI' : ''}</option>)}
             {templates.length > 0 && (
               <optgroup label="Templates">
                 {templates.map(t => <option key={t.id} value={`tpl:${t.id}`}>{t.name} · {t.mode === 'ephemeral' ? 'one-shot' : 'interactive'}</option>)}

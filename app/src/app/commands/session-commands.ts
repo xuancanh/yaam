@@ -6,6 +6,7 @@ import type { MutableRefObject } from 'react'
 import type { AppState } from '../../core/types'
 import type { SessionProcessPort } from '../../domains/session/ports'
 import { realSessionProcessPort } from '../../domains/session/ports'
+import { promptGui } from '../../domains/session/acp-events'
 import type { CommandRegistry } from './registry'
 
 export interface SendToSessionInput {
@@ -46,7 +47,9 @@ export function registerSessionCommands(registry: CommandRegistry, deps: Session
     validate: i => { if (!i.sessionId) throw new Error('send_to_session: sessionId is required') },
     handler: i => {
       // ignore writes to sessions that no longer exist (they may have exited)
-      if (exists(i.sessionId)) port.sendLine(i.sessionId, String(i.text))
+      const agent = deps.stateRef.current.agents.find(a => a.id === i.sessionId)
+      if (agent?.acp) return promptGui(i.sessionId, String(i.text), port.acpPrompt)
+      if (agent) port.sendLine(i.sessionId, String(i.text))
     },
   })
 
@@ -76,7 +79,7 @@ export function registerSessionCommands(registry: CommandRegistry, deps: Session
       const agent = deps.stateRef.current.agents.find(a => a.id === i.sessionId)
       if (!agent) return
       // ACP has a first-class cancel; PTY TUIs interrupt on Escape
-      if (agent.acp) void port.acpCancel(i.sessionId)
+      if (agent.acp) return port.acpCancel(i.sessionId)
       else port.writeSession(i.sessionId, '\x1b').catch(() => {})
     },
   })
@@ -87,7 +90,8 @@ export function registerSessionCommands(registry: CommandRegistry, deps: Session
     validate: i => { if (!i.sessionId) throw new Error('stop_session: sessionId is required') },
     handler: i => {
       if (!exists(i.sessionId)) return
-      // flag the stop first so the exit handler treats it as a user stop, then kill
+      const agent = deps.stateRef.current.agents.find(a => a.id === i.sessionId)
+      if (agent?.acp) return port.acpStop(i.sessionId, agent.acpLive?.connection)
       deps.markUserStopped(i.sessionId)
       port.killSession(i.sessionId).catch(() => {})
     },

@@ -372,12 +372,25 @@ function builtinTools(skills: CatalogSkill[]) {
   ]
 }
 
-function mcpToolDefs(sessions: McpSession[]) {
-  return sessions.flatMap(s => s.tools.map(t => ({
-    name: `${MCP_PREFIX}${ident(s.serverName)}__${ident(t.name)}`,
-    description: `[MCP: ${s.serverName}] ${t.description}`.slice(0, 1000),
-    input_schema: t.inputSchema,
-  })))
+// Bind the exact advertised identifier once per turn. Splitting on "__"
+// cannot recover names containing separators or normalized punctuation.
+export function mcpToolBindings(sessions: McpSession[]) {
+  const routes = new Map<string, { session: McpSession; toolName: string }>()
+  const definitions = sessions.flatMap(session => session.tools.map(tool => {
+    const base = MCP_PREFIX + ident(session.serverName) + '__' + ident(tool.name)
+    let name = base.slice(0, 64)
+    for (let i = 2; routes.has(name); i++) {
+      const suffix = '_' + i
+      name = base.slice(0, 64 - suffix.length) + suffix
+    }
+    routes.set(name, { session, toolName: tool.name })
+    return {
+      name,
+      description: ('[MCP: ' + session.serverName + ' / ' + tool.name + '] ' + tool.description).slice(0, 1000),
+      input_schema: tool.inputSchema,
+    }
+  }))
+  return { routes, definitions }
 }
 
 /** Collapse `.`/`..` segments in a POSIX-style path without touching the disk. */
@@ -720,7 +733,8 @@ export async function runChatTurn(
   sanitizeChatHistory(history)
   capChatHistory(history, 58)
   history.push({ role: 'user', content: userText })
-  const tools = [...builtinTools(skills), ...mcpToolDefs(mcp)]
+  const { routes, definitions } = mcpToolBindings(mcp)
+  const tools = [...builtinTools(skills), ...definitions]
   let usage: ApiUsage | undefined
   // the compaction trigger needs the actual context size — the LAST round's
   // input tokens — not the billed sum (every round re-sends the full history)
@@ -795,15 +809,14 @@ export async function runChatTurn(
             return { type: 'tool_result', tool_use_id: b.id, content }
           }
         }
+        if (signal?.aborted) return { type: 'tool_result', tool_use_id: b.id, content: 'Turn stopped.' }
         // live activity line while the call runs — long commands/fetches
         // otherwise read as the agent being stuck
         onEvent({ kind: 'activity', text: `${name} · ${approvalPreview(name, input).split('\n')[0].slice(0, 90)}` })
         try {
           if (name.startsWith(MCP_PREFIX)) {
-            const [, server, ...rest] = name.split('__')
-            const session = mcp.find(m => ident(m.serverName) === server)
-            const toolName = session?.tools.find(t => ident(t.name) === rest.join('__'))?.name
-            content = session && toolName ? await mcpCallTool(session, toolName, input) : `unknown MCP tool ${name}`
+            const route = routes.get(name)
+            content = route ? await mcpCallTool(route.session, route.toolName, input) : `unknown MCP tool ${name}`
           } else {
             content = await runBuiltin(name, input, getAgent() ?? ({} as Agent), skills, app)
           }

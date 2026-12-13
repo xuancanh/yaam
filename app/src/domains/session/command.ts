@@ -1,6 +1,7 @@
 // Session command helpers: agent-type resolution, env prefixing, native process
 // spawn, key map, and TUI-safe line sending.
 import * as native from '../../core/native'
+import { guiError, promptGui } from './acp-events'
 import { binOf } from '../../core/agent-adapters'
 import { useAppStore } from '../../core/store'
 import { bracketedPasteOn } from '../../core/terminals'
@@ -10,7 +11,7 @@ import type { AppState } from '../../core/types'
 export function typeForCommand(command: string, types: AppState['agentTypes']) {
   // basename match, so `/usr/local/bin/claude` still resolves the claude type
   const bin = binOf(command)
-  return bin ? types.find(t => binOf(t.model) === bin) : undefined
+  return bin ? types.find(t => !t.acp && binOf(t.model) === bin) : undefined
 }
 
 // KEY=value lines → shell assignment prefix (we spawn via sh -lc)
@@ -61,7 +62,7 @@ export function sendLineToSession(id: string, text: string) {
   // ACP sessions have no PTY — a sent line IS the next prompt turn
   const agent = useAppStore.getState().agents.find(a => a.id === id)
   if (agent?.acp) {
-    void native.acpPrompt(id, text)
+    void promptGui(id, text, native.acpPrompt).catch(err => guiError(id, err))
     return
   }
   native.writeSession(id, text).catch(() => {})

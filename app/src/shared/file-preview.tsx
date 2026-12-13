@@ -94,7 +94,7 @@ interface DiffLine { plain: boolean; markColor: string; bg: string; mark?: strin
  *  desktop diff view uses, shared with the mobile companion so both read alike.
  *  `name` picks the highlighter; the highlighting is memoized on the diff text
  *  so a static diff isn't re-highlighted when a parent re-renders. */
-export function DiffLines({ diff, name }: { diff: string; name?: string }) {
+export function DiffLines({ diff, name, gutter, below }: { diff: string; name?: string; gutter?: (row: number) => React.ReactNode; below?: (row: number) => React.ReactNode }) {
   const lines = useMemo<DiffLine[]>(() => {
     const lang = name ? langForFile(name) : 'text'
     return diff.split('\n').map(line => {
@@ -117,8 +117,10 @@ export function DiffLines({ diff, name }: { diff: string; name?: string }) {
         <div key={i} style={{ color: l.markColor, background: l.bg, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{l.html}</div>
       ) : (
         <div key={i} style={{ background: l.bg, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+          {gutter?.(i)}
           <span style={{ color: l.markColor, userSelect: 'none' }}>{l.mark}</span>
           <span dangerouslySetInnerHTML={{ __html: l.html }} />
+          {below?.(i)}
         </div>
       ))}
     </pre>

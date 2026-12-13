@@ -23,10 +23,12 @@ import type { RemoteCommand } from '../../core/native'
 import { appClickInput, appScrollInput, appScrolls, isAppCursorMode, reclaimTerminal, remoteResize, repaintSession, serializeScreen, terminalSize } from '../../core/terminals'
 import { confirmAction } from '../../components/Confirm'
 import { b64ToBytes, extractFileText } from '../../shared/filetext'
+import { applyGuiCommand } from './gui-command'
 import { buildRemoteSnapshot } from './snapshot'
-import { newAlerts, pushCandidates } from './push-events'
+import { newAlerts, pushCandidates, sameGuiAlertInputs } from './push-events'
 import { flowFor, onFlow } from '../session/session-flow'
-import { authorizedRemoteRoot, remoteCommandAllowed, remoteFileRoots } from './authorization'
+import { checkedGitFile, phoneGitStatus } from './git-review'
+import { authorizedRemoteRoot, remoteCommandAllowed } from './authorization'
 
 /** how often to re-read how many devices take push alerts */
 const PUSH_COUNT_EVERY_MS = 30_000
@@ -86,14 +88,18 @@ function termFor(id: string): TermSnap {
 }
 
 const RPC_READ_CAP = 200_000
-const approvedGitRoots = new Set<string>()
+const approvedGitRoots = new Map<string, string>()
 
 /** fs/git browsing computed on the desktop with its normal native adapters;
  *  the answer lands in the server's response store for the phone to pick up. */
-async function answerRpc(kind: string, requestId: string, payload: string): Promise<void> {
+async function answerRpc(kind: string, requestId: string, payload: string, actions: ReturnType<typeof useActions>): Promise<void> {
   const respond = (v: unknown) => remoteRespond(requestId, JSON.stringify(v))
   try {
     switch (kind) {
+      case 'rpc_gui': {
+        await applyGuiCommand(useAppStore.getState(), JSON.parse(payload), actions)
+        return await respond({ ok: true })
+      }
       case 'rpc_fs_list': {
         const root = authorizedRemoteRoot(useAppStore.getState(), payload)
         if (!root) return await respond({ error: 'path outside active session folders' })
@@ -124,19 +130,22 @@ async function answerRpc(kind: string, requestId: string, payload: string): Prom
         const root = authorizedRemoteRoot(useAppStore.getState(), payload)
         if (!root) return await respond({ error: 'path outside active session folders' })
         await listDir(payload, root) // canonical/symlink-safe authorization
-        const st = await gitStatus(payload)
+        const { status: st, cwd, repositories } = await phoneGitStatus(payload, root)
+        if (!authorizedRemoteRoot(useAppStore.getState(), cwd)) throw new Error('Session folder changed.')
         if (approvedGitRoots.size >= 100) approvedGitRoots.clear()
-        approvedGitRoots.add(st.root.replace(/\/+$/, ''))
-        return await respond({ root: st.root, branch: st.branch, files: st.files.map(f => ({ path: f.path, status: f.status, index: f.index, work: f.work })) })
+        approvedGitRoots.set(st.root, cwd)
+        return await respond({ root: st.root, branch: st.branch, repositories, files: st.files })
       }
       case 'rpc_git_diff': {
         const req = JSON.parse(payload) as { root: string; path: string; staged: boolean }
-        // a repo root may sit ABOVE the session cwd — accept ancestors of
-        // allowed folders too (the root came from our own rpc_git_status)
-        const roots = remoteFileRoots(useAppStore.getState())
-        const base = req.root.replace(/\/+$/, '')
-        const active = roots.some(r => r === base || r.startsWith(`${base}/`) || base.startsWith(`${r}/`))
-        if (!approvedGitRoots.has(base) || !active) return await respond({ error: 'git root was not authorized by status' })
+        // A repository root can be above the session directory.
+        const cwd = approvedGitRoots.get(req.root)
+        const scope = cwd && authorizedRemoteRoot(useAppStore.getState(), cwd)
+        if (!cwd || !scope) throw new Error('Refresh Git status for the active folder.')
+        await listDir(cwd, scope)
+        const status = await gitStatus(cwd)
+        if (status.root !== req.root || !checkedGitFile(status.files, req.path, req.staged) ||
+          !authorizedRemoteRoot(useAppStore.getState(), cwd)) throw new Error('Changes moved. Refresh Git status.')
         return await respond({ diff: await gitFileDiffSide(req.root, req.path, req.staged) })
       }
       default:
@@ -236,6 +245,7 @@ export function RemoteCompanion() {
       ((focusedRemote.get(id)?.size ?? 0) > 0 ? termFor(id) : { data: '', ...termSize(id) })
     // sessions whose structured flow a phone has open (session_watch); the
     // flow ring lives outside the store, so its changes schedule a publish
+    const viewers = new Map<string, Set<string>>()
     const watched = new Map<string, () => void>()
     const snapFlowFor = (id: string) => (watched.has(id) ? flowFor(id) : null)
     // lock-screen alerts. Unlike snapshots these matter most when NO phone is
@@ -266,6 +276,7 @@ export function RemoteCompanion() {
       alertInputs = { agents: st.agents, tasks: st.tasks, messages: st.messages, approvals: st.pendingToolApprovals, busy: st.masterBusy, ws: st.activeWorkspace }
       return !!prev && prev.tasks === st.tasks && prev.messages === st.messages && prev.approvals === st.pendingToolApprovals
         && prev.busy === st.masterBusy && prev.ws === st.activeWorkspace && sameAgentsIgnoringOutput(prev.agents, st.agents)
+        && st.agents.every((a, i) => sameGuiAlertInputs(prev.agents[i], a))
     }
     const checkAlerts = (prebuilt?: ReturnType<typeof buildRemoteSnapshot>) => {
       if (!pushSubs) return
@@ -303,7 +314,7 @@ export function RemoteCompanion() {
           return
         }
         // Build the snapshot once and share it with push alert checking.
-        const snap = buildRemoteSnapshot(useAppStore.getState(), snapTermFor, snapFlowFor)
+        const snap = buildRemoteSnapshot(useAppStore.getState(), snapTermFor, snapFlowFor, id => viewers.has(id))
         checkAlerts(snap)
         // ts zeroed: a clock in the payload would make every publish unique
         // and defeat the server's skip-identical-snapshot check
@@ -348,7 +359,7 @@ export function RemoteCompanion() {
         console.warn('[yaam] rejected out-of-scope remote command:', c.kind)
         return
       }
-      if (c.kind.startsWith('rpc_')) { void answerRpc(c.kind, c.id, c.text); return }
+      if (c.kind.startsWith('rpc_')) { void answerRpc(c.kind, c.id, c.text, actionsRef.current); return }
       const a = actionsRef.current
       switch (c.kind) {
         case 'master_send': return a.sendMessage(c.text)
@@ -423,13 +434,17 @@ export function RemoteCompanion() {
           return
         }
         case 'session_watch': {
-          if (!watched.has(c.id)) watched.set(c.id, onFlow(c.id, schedule))
+          addOwner(viewers, c.id, c.device_id || '_default')
+          if (!watched.has(c.id) && !useAppStore.getState().agents.find(agent => agent.id === c.id)?.acp) {
+            watched.set(c.id, onFlow(c.id, schedule))
+          }
           return schedule()
         }
         case 'session_unwatch': {
+          if (!delOwner(viewers, c.id, c.device_id || '_default')) return
           watched.get(c.id)?.()
           watched.delete(c.id)
-          return
+          return schedule()
         }
         case 'session_stop': return a.stopSession(c.id)
         case 'session_resume': return a.resume(c.id)
@@ -502,6 +517,7 @@ export function RemoteCompanion() {
           // every phone is gone: stop paying for their open views
           for (const off of watched.values()) off()
           watched.clear()
+          viewers.clear()
           focusedRemote.clear()
           for (const id of resizedByPhone.keys()) reclaimTerminal(id)
           resizedByPhone.clear()

@@ -129,6 +129,16 @@ describe('buildRemoteSnapshot', () => {
     expect(snap.master.msgs[2].text).toBe('') // mobile renders the structured route card, not a synthetic line
   })
 
+  it('shows an interruption on mobile without exporting desktop recovery metadata', () => {
+    const messages: Message[] = [{
+      id: 'm', role: 'you', kind: 'text', text: 'Test',
+      guiDelegation: { session: 'private-id', task: 'private-draft', state: 'interrupted' },
+    }]
+    const snapshot = buildRemoteSnapshot(state({ messages }))
+    expect(snapshot.master.msgs[0].delegationInterrupted).toBe(true)
+    expect(JSON.stringify(snapshot.master)).not.toContain('private-')
+  })
+
   it('masterMsgText flattens structured payloads to a readable line', () => {
     expect(masterMsgText({ id: 'x', role: 'master', kind: 'text', text: 'plain' })).toBe('plain')
     expect(masterMsgText({ id: 'x', role: 'master', kind: 'escalate', esc: { name: 'w', color: '#fff', repo: 'r', reason: 'need input', resolved: false, decision: null } })).toContain('need input')

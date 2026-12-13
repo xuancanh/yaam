@@ -3,6 +3,7 @@
 // No dispatch, no terminals, no native calls — so migrations are unit-testable.
 // The provider effect applies `next` and reattaches terminals for `restoredAgents`.
 import type { AppState, Agent, Addon, BoardTask, DurableAgent, PersistedState } from '../../core/types'
+import { pausedArchive } from '../../core/session-record'
 import { ALL_PERMISSIONS, DANGEROUS_PERMISSIONS } from '../../core/addons'
 import { mkMemory, mkTools } from '../../core/data'
 import { estimateLogUsage } from '../../core/usage'
@@ -60,7 +61,12 @@ export function buildHydration(p: Partial<PersistedState>, seed: AppState): Hydr
   const activeWorkspace = p.activeWorkspace && workspaces.some(w => w.id === p.activeWorkspace)
     ? p.activeWorkspace
     : workspaces[0].id
+  // A crash after writing the archive but before retiring individual files
+  // must not resurrect those sessions in the fallback workspace.
+  const archivedWorkspaces = (p.archivedWorkspaces ?? []).map(pausedArchive)
+  const archivedIds = new Set(archivedWorkspaces.flatMap(w => w.agents.map(a => a.id)))
   const restoredAgents: Agent[] = (p.agents ?? [])
+    .filter(a => !archivedIds.has(a.id))
     .filter(a => (a.kind === 'real' && a.cmd) || a.kind === 'chat')
     .map(a => {
       const log = (a.log ?? []).slice(-200)
@@ -92,6 +98,7 @@ export function buildHydration(p: Partial<PersistedState>, seed: AppState): Hydr
         memory: a.memory ?? mkMemory(),
         status: 'idle' as const,
         escReason: undefined,
+        acpLive: undefined,
         terminalShell: a.terminalShell ?? inferLegacyTerminalShell(a.cmd),
         workspaceId: a.workspaceId && workspaces.some(w => w.id === a.workspaceId) ? a.workspaceId : activeWorkspace,
         log,
@@ -123,11 +130,17 @@ export function buildHydration(p: Partial<PersistedState>, seed: AppState): Hydr
   const activeGroup = p.activeGroup && groups.some(g => g.id === p.activeGroup)
     ? p.activeGroup
     : groups[0]?.id ?? null
+  const guiIds = new Set(restoredAgents.filter(a => a.acp).map(a => a.id))
+  const expireRequests = (messages: AppState['messages']) => messages.map(m =>
+    m.guiDelegation?.state === 'pending'
+      ? { ...m, guiDelegation: { ...m.guiDelegation, state: 'interrupted' as const } }
+      : m.esc && !m.esc.resolved && (m.esc.guiRequest != null || guiIds.has(m.escFor ?? ''))
+      ? { ...m, esc: { ...m.esc, resolved: true, choice: 'Request expired' } } : m)
   const workspaceData = Object.fromEntries(Object.entries(p.workspaceData ?? {}).map(([wid, d]) =>
     [wid, {
       ...d,
       tasks: migrateCols(d.tasks ?? []),
-      crons: d.crons ?? [], messages: d.messages ?? [], events: d.events ?? [],
+      crons: d.crons ?? [], messages: expireRequests(d.messages ?? []), events: d.events ?? [],
       notifications: d.notifications ?? [], minimizedIds: d.minimizedIds ?? [],
       pendingMasterNotes: d.pendingMasterNotes ?? [],
     }]))
@@ -145,7 +158,7 @@ export function buildHydration(p: Partial<PersistedState>, seed: AppState): Hydr
           .concat(p.agentTypes.filter(x => x.custom && !seed.agentTypes.some(t => t.id === x.id)))
       : seed.agentTypes,
     templates: p.templates ?? seed.templates ?? [],
-    mcpServers: p.mcpServers ?? seed.mcpServers,
+    mcpServers: (p.mcpServers ?? seed.mcpServers ?? []).map(server => ({ ...server, toolCount: undefined, lastError: undefined })),
     skills: p.skills ?? seed.skills,
     skillRegistries: p.skillRegistries ?? seed.skillRegistries,
     chatAgentTypes: p.chatAgentTypes ?? seed.chatAgentTypes,
@@ -156,7 +169,7 @@ export function buildHydration(p: Partial<PersistedState>, seed: AppState): Hydr
     workspaces,
     activeWorkspace,
     workspaceData,
-    archivedWorkspaces: p.archivedWorkspaces ?? [],
+    archivedWorkspaces,
     addonStorage: p.addonStorage ?? {},
     chatMemory: p.chatMemory ?? {},
     // the built-in assistant survives even snapshots from before durable agents
@@ -179,7 +192,7 @@ export function buildHydration(p: Partial<PersistedState>, seed: AppState): Hydr
         granted: partial.granted ?? permissions.filter(p => !DANGEROUS_PERMISSIONS.includes(p)),
       }
     }),
-    messages: p.messages?.length ? p.messages : seed.messages,
+    messages: p.messages?.length ? expireRequests(p.messages) : seed.messages,
     events: p.events ?? seed.events,
     notifications: p.notifications ?? seed.notifications,
   }

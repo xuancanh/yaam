@@ -181,26 +181,26 @@ fn macos_wrapper(roots: &[String], deny_network: bool) -> Result<String, String>
         return Err("sandbox: /usr/bin/sandbox-exec is missing on this system".to_string());
     }
     Ok(format!(
-        "sandbox-exec -p {}",
+        "/usr/bin/sandbox-exec -p {}",
         shq(&render_profile(roots, deny_network))
     ))
-}
-
-/// Is an executable reachable through PATH?
-fn on_path(bin: &str) -> bool {
-    std::env::var("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
-        .unwrap_or(false)
 }
 
 /// Linux: build the bubblewrap prefix — read-only root, writable binds for
 /// each root, PTY-friendly /dev, and the sandbox dying with the session.
 fn linux_wrapper(roots: &[String], deny_network: bool) -> Result<String, String> {
-    if !on_path("bwrap") {
-        return Err(
-            "sandbox: bwrap (bubblewrap) is not installed — install it (e.g. apt install bubblewrap) or launch without the sandbox".to_string(),
-        );
-    }
+    // Pin the executable chosen by the backend before the login shell changes PATH.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let bwrap = std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("bwrap"))
+        .find(|path| path.is_file())
+        .ok_or("sandbox: bwrap (bubblewrap) is not installed — install it (e.g. apt install bubblewrap) or launch without the sandbox")?;
+    linux_prefix(&bwrap, roots, deny_network)
+}
+
+fn linux_prefix(bwrap: &Path, roots: &[String], deny_network: bool) -> Result<String, String> {
+    let bwrap = shq(bwrap.to_str().ok_or("sandbox: invalid bwrap path")?);
     let binds: Vec<String> = roots
         .iter()
         .map(|r| format!("--bind {} {}", shq(r), shq(r)))
@@ -262,12 +262,97 @@ fn linux_wrapper(roots: &[String], deny_network: bool) -> Result<String, String>
         })
         .collect();
     Ok(format!(
-        "bwrap --ro-bind / / --dev /dev --unshare-pid --unshare-ipc --proc /proc --die-with-parent {} {} {}{}",
+        "{bwrap} --ro-bind / / --dev /dev --unshare-pid --unshare-ipc --proc /proc --die-with-parent {} {} {}{}",
         binds.join(" "),
         readonly_masks.join(" "),
         socket_masks.join(" "),
         if deny_network { " --unshare-net" } else { "" },
     ))
+}
+
+// Some adapters will happily start and report a resumable session when their
+// transcript directory is unwritable. Seed only the selected built-in root
+// before capturing the policy, including on a first launch in a clean home.
+fn prepare_gui_root(home: &Path, kind: &str) -> Result<(), String> {
+    let root = match kind {
+        "claude-acp" => ".claude",
+        "codex-acp" | "codex-app-server" => ".codex",
+        "gemini-acp" => ".gemini",
+        _ => return Ok(()),
+    };
+    let path = home.join(root);
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists &&
+            path.symlink_metadata().is_ok_and(|m| m.is_dir()) => Ok(()),
+        Err(e) => Err(format!("sandbox: cannot prepare {root} for session recovery: {e}")),
+    }
+}
+
+// The GUI handshake can only follow this check in the same Seatbelt profile
+// or mount namespace. Do not touch the user's project or accept probe paths.
+#[cfg(target_os = "macos")]
+pub fn check_write_sandbox() -> bool {
+    use std::os::unix::fs::DirBuilderExt;
+    let Ok(token) = crate::domains::remote::rand_token(24) else {
+        return false;
+    };
+    let root = Path::new("/private/tmp").join(format!("yaam-probe-{token}"));
+    if std::fs::DirBuilder::new().mode(0o700).create(&root).is_err() {
+        return false;
+    }
+    let git = root.join(".git");
+    let control = git.join("control");
+    let protected = git.join("config");
+    let passed = std::fs::create_dir(&git).is_ok()
+        && std::fs::File::create_new(&control).is_ok()
+        && std::fs::File::create_new(&protected)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+    if !passed {
+        let _ = std::fs::remove_file(protected);
+    }
+    let _ = std::fs::remove_file(control);
+    let _ = std::fs::remove_dir(git);
+    let _ = std::fs::remove_dir(root);
+    passed
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn readonly_root(mounts: &str) -> bool {
+    // Field 6 holds per-mount flags. The underlying filesystem can still be rw.
+    let mut found = false;
+    for line in mounts.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        if fields.nth(4) == Some("/") {
+            if !fields.next().is_some_and(|opts| opts.split(',').any(|opt| opt == "ro")) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
+#[cfg(target_os = "linux")]
+pub fn check_write_sandbox() -> bool {
+    std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|mounts| readonly_root(&mounts))
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+pub fn check_write_sandbox() -> bool {
+    false
+}
+
+fn checked_gui_wrapper(wrapper: String, exe: &Path) -> Result<String, String> {
+    let exe = exe.to_str().ok_or("sandbox: invalid executable path")?;
+    let check = r#""$1" --yaam-check-write-sandbox || exit 94; shift; exec "$@""#;
+    Ok(format!("{wrapper} /bin/sh -c {} yaam {}", shq(check), shq(exe)))
 }
 
 /// Build the OS sandbox wrapper prefix for a local session. The frontend runs
@@ -279,8 +364,19 @@ pub async fn sandbox_wrapper(
     cwd: String,
     extra_paths: Vec<String>,
     deny_network: bool,
+    gui_agent: Option<String>,
 ) -> Result<String, String> {
-    crate::util::blocking(move || sandbox_wrapper_impl(cwd, extra_paths, deny_network)).await
+    crate::util::blocking(move || {
+        if let (Some(kind), Some(home)) = (&gui_agent, std::env::var_os("HOME")) {
+            prepare_gui_root(Path::new(&home), kind)?;
+        }
+        let wrapper = sandbox_wrapper_impl(cwd, extra_paths, deny_network)?;
+        if gui_agent.is_some() {
+            let exe = std::env::current_exe().map_err(|e| format!("sandbox: {e}"))?;
+            return checked_gui_wrapper(wrapper, &exe);
+        }
+        Ok(wrapper)
+    }).await
 }
 
 fn sandbox_wrapper_impl(cwd: String, extra_paths: Vec<String>, deny_network: bool) -> Result<String, String> {
@@ -297,6 +393,90 @@ fn sandbox_wrapper_impl(cwd: String, extra_paths: Vec<String>, deny_network: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_mount_flags_instead_of_superblock_flags() {
+        assert!(readonly_root("2 1 0:1 / / ro,relatime - ext4 /dev/root rw\n3 2 0:3 / /tmp rw - tmpfs tmpfs rw"));
+        assert!(!readonly_root("2 1 0:1 / / rw - ext4 /dev/root ro"));
+        assert!(!readonly_root("2 1 0:1 / /tmp ro - tmpfs tmpfs ro"));
+        assert!(!readonly_root(""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_probe_prevents_command_execution() {
+        let wrapper = checked_gui_wrapper(String::new(), Path::new("/usr/bin/false")).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("{wrapper} /bin/sh -c 'echo ran'")])
+            .output().unwrap();
+        assert_eq!(out.status.code(), Some(94));
+        assert!(out.stdout.is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    #[cfg_attr(target_os = "linux", ignore = "requires bubblewrap and user namespaces")]
+    fn live_gui_write_sandbox() {
+        const CHILD: &str = "YAAM_TEST_INSIDE_PROFILE";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(check_write_sandbox());
+            return;
+        }
+        assert!(!check_write_sandbox());
+        let dir = std::env::temp_dir().join(format!(
+            "yaam agent's test-{}", crate::domains::remote::rand_token(20).unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir_all(dir.join(".git/hooks")).unwrap();
+        std::fs::write(dir.join(".git/config"), "original").unwrap();
+        let wrapper = sandbox_wrapper_impl(dir.to_str().unwrap().into(), vec![], true).unwrap();
+        // Run the same kernel probe in a second copy of the test runner.
+        // All write targets belong to the disposable project in this parent.
+        let exe = std::env::current_exe().unwrap();
+        let probe = format!(
+            "{} --include-ignored live_gui_write_sandbox",
+            shq(exe.to_str().unwrap())
+        );
+        let script = format!(
+            r#"{probe} || exit 1
+            echo ok > control || exit 2
+            if echo changed > .git/config; then exit 3; fi
+            if echo changed > .git/hooks/pre-commit; then exit 4; fi
+            exit 0"#
+        );
+        let result = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("{wrapper} /bin/sh -c {}", shq(&script))])
+            .current_dir(&dir)
+            .env(CHILD, "1")
+            .output().unwrap();
+        let control = std::fs::read_to_string(dir.join("control"));
+        let config = std::fs::read_to_string(dir.join(".git/config"));
+        let hook = dir.join(".git/hooks/pre-commit").exists();
+        std::fs::remove_dir_all(dir).unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success(), "{stdout} {}", String::from_utf8_lossy(&result.stderr));
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        assert_eq!(control.unwrap(), "ok\n");
+        assert_eq!(config.unwrap(), "original");
+        assert!(!hook);
+    }
+
+    #[test]
+    fn gui_state_roots_are_specific_and_refuse_links() {
+        let dir = std::env::temp_dir().join(crate::domains::remote::rand_token(20).unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        prepare_gui_root(&dir, "../bad").unwrap();
+        assert_eq!(dir.read_dir().unwrap().count(), 0);
+        prepare_gui_root(&dir, "claude-acp").unwrap();
+        prepare_gui_root(&dir, "claude-acp").unwrap();
+        assert!(dir.join(".claude").is_dir() && !dir.join(".codex").exists());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(".claude", dir.join(".codex")).unwrap();
+            assert!(prepare_gui_root(&dir, "codex-app-server").is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     /// The profile allows by default, denies writes, and re-allows each root.
@@ -344,16 +524,14 @@ mod tests {
     /// spaced/quoted paths as single bwrap arguments.
     fn builds_linux_prefix() {
         let roots = ["/home/u/my proj".to_string(), "/tmp".to_string()];
-        let binds: Vec<String> = roots
-            .iter()
-            .map(|r| format!("--bind {} {}", shq(r), shq(r)))
-            .collect();
-        let p = format!(
-            "bwrap --ro-bind / / --dev /dev --unshare-pid --unshare-ipc --proc /proc --die-with-parent {}",
-            binds.join(" "),
-        );
+        let bwrap = Path::new("/test tools/bwrap");
+        let p = linux_prefix(bwrap, &roots, false).unwrap();
+        assert!(p.starts_with("'/test tools/bwrap' --ro-bind / / "));
+        assert!(p.contains("--die-with-parent"));
         assert!(p.contains("--bind '/home/u/my proj' '/home/u/my proj'"));
+        assert!(p.contains("--bind '/tmp' '/tmp'"));
         assert!(!p.contains("--unshare-net"));
+        assert!(linux_prefix(bwrap, &roots, true).unwrap().ends_with("--unshare-net"));
     }
 
     #[test]
@@ -429,7 +607,7 @@ mod tests {
     /// wrapper never writes through a sandbox-controlled filesystem path.
     fn builds_macos_wrapper() {
         let w = sandbox_wrapper_impl("/tmp".into(), vec![], true).unwrap();
-        assert!(w.starts_with("sandbox-exec -p '"));
+        assert!(w.starts_with("/usr/bin/sandbox-exec -p '"));
         assert!(w.contains("(deny network*)"));
     }
 

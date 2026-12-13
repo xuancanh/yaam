@@ -24,7 +24,10 @@ export function secretEntries(s: AppState): SecretEntry[] {
     out.push({ account: `remote.device.${d.id}.token`, value: d.token ?? '' })
   }
   for (const t of s.chatAgentTypes ?? []) out.push({ account: `chat.${t.id}.apiKey`, value: t.apiKey ?? '' })
-  for (const m of s.mcpServers ?? []) out.push({ account: `mcp.${m.id}.headers`, value: m.headers ?? '' })
+  for (const m of s.mcpServers ?? []) {
+    out.push({ account: 'mcp.' + m.id + '.headers', value: m.headers ?? '' })
+    out.push({ account: 'mcp.' + m.id + '.env', value: m.env ?? '' })
+  }
   for (const p of s.settings.brainProfiles ?? []) out.push({ account: `brain.${p.id}.apiKey`, value: p.apiKey ?? '' })
   return out
 }
@@ -54,8 +57,11 @@ export function redactSecrets(main: MainPartition, keychainReady: Set<string>): 
       keychainReady.has(`chat.${t.id}.apiKey`) ? { ...t, apiKey: '' } : t)
   }
   if (red.mcpServers) {
-    red.mcpServers = red.mcpServers.map(m =>
-      keychainReady.has(`mcp.${m.id}.headers`) ? { ...m, headers: '' } : m)
+    red.mcpServers = red.mcpServers.map(m => ({
+      ...m,
+      ...(keychainReady.has('mcp.' + m.id + '.headers') ? { headers: '', storedHeaders: true } : {}),
+      ...(keychainReady.has('mcp.' + m.id + '.env') ? { env: '', storedEnv: true } : {}),
+    }))
   }
   if (red.settings?.brainProfiles?.length) {
     red.settings = {
@@ -91,8 +97,13 @@ export function applyResolvedSecrets(s: AppState, resolved: Record<string, strin
     return v && !t.apiKey ? { ...t, apiKey: v } : t
   })
   next.mcpServers = (next.mcpServers ?? []).map(m => {
-    const v = resolved[`mcp.${m.id}.headers`]
-    return v && !m.headers ? { ...m, headers: v } : m
+    const headers = resolved['mcp.' + m.id + '.headers']
+    const env = resolved['mcp.' + m.id + '.env']
+    return {
+      ...m,
+      ...(headers && !m.headers ? { headers, storedHeaders: undefined } : {}),
+      ...(env && !m.env ? { env, storedEnv: undefined } : {}),
+    }
   })
   if (next.settings.brainProfiles?.length) {
     next.settings = {

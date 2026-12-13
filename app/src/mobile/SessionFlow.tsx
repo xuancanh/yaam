@@ -3,10 +3,9 @@
 // turn with failures marked. Far easier to follow on a small screen than a
 // raw terminal, and it scrolls natively. Watching is opt-in per session so
 // the desktop only ships flows a phone actually has open.
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { RemoteFlowStep } from '../domains/remote/snapshot'
-import { sendCommand } from './api'
-import { useReclaim } from './reclaim'
+import { useSessionWatch } from './useSessionWatch'
 import { useTailWindow } from './Windowed'
 
 const KIND: Record<string, { glyph: string; color: string }> = {
@@ -53,12 +52,7 @@ const Step = memo(function Step({ s }: { s: RemoteFlowStep }) {
 
 export function SessionFlow({ sessionId, flow }: { sessionId: string; flow?: RemoteFlowStep[] }) {
   const [errorsOnly, setErrorsOnly] = useState(false)
-  useEffect(() => {
-    void sendCommand({ kind: 'session_watch', id: sessionId })
-    return () => { void sendCommand({ kind: 'session_unwatch', id: sessionId }) }
-  }, [sessionId])
-  useReclaim(() => { void sendCommand({ kind: 'session_watch', id: sessionId }) })
-
+  useSessionWatch(sessionId, !flow)
   // follow the newest step only while the reader is at the bottom
   const scRef = useRef<HTMLDivElement>(null)
   const atBottom = useRef(true)

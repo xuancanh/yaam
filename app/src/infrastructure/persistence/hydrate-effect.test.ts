@@ -80,6 +80,21 @@ describe('detached runtime hydration', () => {
     expect(nativeMocks.spawnSession).not.toHaveBeenCalled()
   })
 
+  it('keeps recovered credentials on both sides of a denied Keychain lookup', async () => {
+    const ctx = context()
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      nativeMocks.secretGet.mockResolvedValueOnce('master').mockRejectedValueOnce(new Error('denied')).mockResolvedValueOnce('remote')
+      runHydration(ctx)
+      await vi.waitFor(() => expect(ctx.persistence.markReady).toHaveBeenCalled())
+      expect(ctx.persistence.keychainReady).toEqual(new Set(['master.apiKey', 'remote.urlToken']))
+      expect(ctx.stateRef.current.settings).toMatchObject({ apiKey: 'master', remoteToken: 'remote' })
+      expect(ctx.startIntegrations).toHaveBeenCalledOnce()
+    } finally {
+      error.mockRestore()
+    }
+  })
+
   it('does not access Keychain while hydrating a satellite window', async () => {
     const ctx = context(false)
     runHydration(ctx)

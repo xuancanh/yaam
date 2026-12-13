@@ -1,4 +1,4 @@
-import { addComment, clearComments, commentsFor, onComments, removeComment, reviewPrompt, unifiedLineNumbers } from './review-comments'
+import { addComment, clearComments, commentRow, reviewDraft, updateReviewDraft, commentsFor, onComments, removeComment, reviewPrompt, unifiedLineNumbers } from './review-comments'
 import type { ReviewComment } from './review-comments'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
@@ -213,14 +213,14 @@ function useReviewComments(key: string | undefined): ReviewComment[] {
 }
 
 /** Inline editor for one review comment. */
-function CommentBox({ initial, onSave, onCancel }: { initial?: string; onSave: (text: string) => void; onCancel: () => void }) {
+function CommentBox({ initial, onChange, onSave, onCancel }: { initial?: string; onChange: (text: string) => void; onSave: (text: string) => void; onCancel: () => void }) {
   const [text, setText] = useState(initial ?? '')
   return (
     <div style={{ margin: '4px 14px 6px 28px', padding: 8, border: '1px solid var(--accent-border)', borderRadius: 8, background: 'var(--panel2)', fontFamily: 'var(--font-sans)' }}>
       <textarea
         autoFocus
         value={text}
-        onChange={e => setText(e.target.value)}
+        onChange={e => { setText(e.target.value); onChange(e.target.value) }}
         onKeyDown={e => {
           e.stopPropagation()
           if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && text.trim()) onSave(text)
@@ -244,7 +244,7 @@ function CommentBox({ initial, onSave, onCancel }: { initial?: string; onSave: (
 // Memoized, with highlighting cached per diff: every parent render (a pane
 // beside a busy session re-renders often) re-highlighted every line of up to
 // 60 diffs.
-const DiffView = memo(function DiffView({ diff, split, path, commentKey }: { diff: string; split?: boolean; path?: string; commentKey?: string }) {
+const DiffView = memo(function DiffView({ diff, split, path, commentKey, baseline }: { baseline: ReviewComment['baseline']; diff: string; split?: boolean; path?: string; commentKey?: string }) {
   const lang = useMemo(() => (path ? langForFile(path) : 'text') as HighlightLang, [path])
   const nums = useMemo(() => unifiedLineNumbers(diff), [diff])
   const lines = useMemo(() => diff.split('\n'), [diff])
@@ -255,8 +255,9 @@ const DiffView = memo(function DiffView({ diff, split, path, commentKey }: { dif
   }), [lines, lang])
   const rows = useMemo(() => (split ? splitDiffRows(diff) : []), [diff, split])
   const all = useReviewComments(commentKey)
-  const mine = path ? all.filter(c => c.path === path) : []
-  const [draftRow, setDraftRow] = useState<number | null>(null)
+  const mine = path ? all.filter(c => c.path === path && c.baseline === baseline) : []
+  const draft = commentKey ? reviewDraft(commentKey) : undefined
+  const draftRow = draft && draft.path === path && draft.baseline === baseline ? commentRow(diff, draft) : -1
   const canComment = Boolean(commentKey && path)
   if (!diff.trim()) return <div style={{ padding: 16, fontSize: 12, color: 'var(--dim)' }}>no diff — select a file on the left</div>
   if (split) {
@@ -279,7 +280,7 @@ const DiffView = memo(function DiffView({ diff, split, path, commentKey }: { dif
   return (
     <pre className="mono" style={{ margin: 0, padding: '8px 0', fontSize: 12, lineHeight: 1.6 }}>
       {lines.map((line, i) => {
-        const isMeta = line.startsWith('+++') || line.startsWith('---')
+        const isMeta = !nums[i] && (line.startsWith('+++') || line.startsWith('---'))
         const isAdd = line.startsWith('+') && !isMeta
         const isDel = line.startsWith('-') && !isMeta
         const isHunk = line.startsWith('@@')
@@ -293,7 +294,7 @@ const DiffView = memo(function DiffView({ diff, split, path, commentKey }: { dif
         const mark = isAdd || isDel || line.startsWith(' ') ? line.slice(0, 1) : ''
         const code = mark ? line.slice(1) : line
         const at = nums[i]
-        const here = at ? mine.filter(c => c.line === at.line && c.side === at.side) : []
+        const here = at ? mine.filter(c => c.line === at.line && c.side === at.side && c.code === code) : []
         return (
           <div key={i}>
             <div className={canComment && at ? 'diff-line' : undefined} style={{ position: 'relative', padding: '0 14px', background: bg, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
@@ -301,7 +302,8 @@ const DiffView = memo(function DiffView({ diff, split, path, commentKey }: { dif
                 <button
                   className="diff-comment-btn"
                   title={`Comment on line ${at.line}`}
-                  onClick={() => setDraftRow(i)}
+                  disabled={!!draft}
+                  onClick={() => updateReviewDraft(commentKey!, { baseline, path: path!, line: at.line, side: at.side, code, text: '' })}
                   style={{ position: 'absolute', left: 0, top: 1, width: 12, height: 15, lineHeight: '13px', padding: 0, border: 'none', borderRadius: 3, background: 'var(--accent)', color: '#1a1300', fontSize: 11, fontWeight: 800, cursor: 'pointer' }}
                 >+</button>
               )}
@@ -317,10 +319,12 @@ const DiffView = memo(function DiffView({ diff, split, path, commentKey }: { dif
                 </button>
               </div>
             ))}
-            {draftRow === i && at && (
+            {draft && draftRow === i && at && (
               <CommentBox
-                onCancel={() => setDraftRow(null)}
-                onSave={text => { addComment(commentKey!, { path: path!, line: at.line, side: at.side, code, text: text.trim() }); setDraftRow(null) }}
+                initial={draft.text}
+                onChange={text => updateReviewDraft(commentKey!, { ...draft, text })}
+                onCancel={() => updateReviewDraft(commentKey!)}
+                onSave={text => { addComment(commentKey!, { ...draft, text: text.trim() }); updateReviewDraft(commentKey!) }}
               />
             )}
           </div>
@@ -366,13 +370,15 @@ export function GitWorkbench({ cwd, worktree, footer, fs = sessionFs(undefined, 
   const [diff, setDiff] = useState('')
   /** single = one file at a time · all = continuous scroll of every diff
    *  (worktree sessions review vs their fork point in all-files mode) */
-  const [viewMode, setViewMode] = useState<'single' | 'all'>('single')
+  const [viewMode, setViewMode] = useState<'single' | 'all'>(() =>
+    agentId && cwd && reviewDraft(JSON.stringify([agentId, cwd, worktree?.root]))?.baseline === 'fork' ? 'all' : 'single')
   /** side-by-side (old | new) instead of the unified diff */
   const [sideBySide, setSideBySide] = useState(false)
   // review comments (unified view): keyed by the reviewed folder; only when
   // a session owns the changes, since the comments are sent to it
-  const reviewKey = agentId && cwd ? `${agentId}:${cwd}` : undefined
+  const reviewKey = agentId && cwd ? JSON.stringify([agentId, cwd, worktree?.root]) : undefined
   const reviewComments = useReviewComments(reviewKey)
+  const draft = reviewKey ? reviewDraft(reviewKey) : undefined
   const { sendPrompt } = useActions()
   /** editing the selected file in place of its diff */
   const [editing, setEditing] = useState(false)
@@ -418,7 +424,7 @@ export function GitWorkbench({ cwd, worktree, footer, fs = sessionFs(undefined, 
     const rel = f.rel ?? f.path
     if (!f.staged && f.status === '??') {
       const text = await fs.readTextFile(`${root}/${rel}`).catch(() => '(binary or unreadable file)')
-      return `+++ ${f.path} (untracked)\n${text.split('\n').slice(0, 800).map(l => `+${l}`).join('\n')}`
+      return `+++ ${f.path} (untracked)\n@@ -0,0 +1 @@\n${text.split('\n').slice(0, 800).map(l => `+${l}`).join('\n')}`
     }
     return await fs.gitFileDiffSide(root, rel, f.staged)
   }, [fs, cwd])
@@ -445,6 +451,12 @@ export function GitWorkbench({ cwd, worktree, footer, fs = sessionFs(undefined, 
       path: multi ? `${r.label}/${f.path}` : f.path, status: f.status === '??' ? '??' : f.work, staged: false, root: r.st.root, rel: f.path,
     })))
   const allRows = [...stagedFiles, ...unstagedFiles]
+  const resumeFile = draft && allRows.find(r => r.path === draft.path && r.staged === (draft.baseline === 'staged'))
+
+  useEffect(() => {
+    if (selected || !draft || draft.baseline === 'fork') return
+    if (resumeFile) setSelected(resumeFile)
+  }, [resumeFile, draft, selected])
 
   // all-files view: every diff in one scroll. Worktree sessions review against
   // the fork point (committed + uncommitted — exactly what a merge brings back)
@@ -473,6 +485,17 @@ export function GitWorkbench({ cwd, worktree, footer, fs = sessionFs(undefined, 
     return () => { live = false }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewMode, statuses, worktree, loadFileDiff])
+
+  async function validateReview() {
+    const fork = reviewComments.some(c => c.baseline === 'fork') && worktree ? await worktreeDiff(worktree.root) : []
+    for (const c of reviewComments) {
+      const row = allRows.find(r => r.path === c.path && r.staged === (c.baseline === 'staged'))
+      const fresh = c.baseline === 'fork'
+        ? fork.flatMap(r => splitUnifiedDiff(r.diff).map(f => ({ ...f, path: (fork.length > 1 ? r.name + '/' : '') + f.path }))).find(f => f.path === c.path)?.diff
+        : row && await loadFileDiff(row)
+      if (!fresh || commentRow(fresh, c) < 0) return c
+    }
+  }
 
   // open the selected file in the inline editor (fix-as-you-review)
   const startEdit = async () => {
@@ -618,13 +641,26 @@ export function GitWorkbench({ cwd, worktree, footer, fs = sessionFs(undefined, 
             ? <Icon paths={['M4 5h16', 'M4 9h16', 'M4 13h16', 'M4 17h16']} size={13} stroke={1.8} />
             : <Icon paths={['M5 4h14v16H5z', 'M9 9h6', 'M9 13h6']} size={13} stroke={1.7} />}
         </button>
+        {reviewKey && draft && <button className="open-btn" title={draft.path + ' · ' + draft.text} onClick={() => {
+          if (draft.baseline === 'fork') setViewMode('all')
+          else {
+            const file = allRows.find(f => f.path === draft.path && f.staged === (draft.baseline === 'staged'))
+            if (file) { setViewMode('single'); selectFile(file) }
+          }
+          setSideBySide(false)
+        }}>Draft · L{draft.line}</button>}
         {reviewKey && reviewComments.length > 0 && <>
           <button
             className="open-btn"
             title={reviewComments.map(c => `${c.path}:${c.line} ${c.text}`).join('\n')}
-            onClick={() => {
-              sendPrompt(agentId!, reviewPrompt(reviewComments), `Sent ${reviewComments.length} review comment${reviewComments.length > 1 ? 's' : ''}`)
-              clearComments(reviewKey)
+            onClick={async () => {
+              try {
+                const stale = await validateReview()
+                if (stale) { setNote('Line changed · ' + stale.path + ' line ' + stale.line + '. Refresh and revise the comment.'); return }
+                if (commentsFor(reviewKey) !== reviewComments) return
+              } catch (err) { setNote('Could not verify review lines · ' + String(err)); return }
+              const sent = await sendPrompt(agentId!, reviewPrompt(reviewComments), `Sent ${reviewComments.length} review comment${reviewComments.length > 1 ? 's' : ''}`)
+              if (sent && commentsFor(reviewKey) === reviewComments) clearComments(reviewKey)
             }}
             style={{ padding: '3px 10px', fontSize: 11.5, borderColor: 'var(--accent-border)', color: 'var(--accent)' }}
           >
@@ -639,6 +675,11 @@ export function GitWorkbench({ cwd, worktree, footer, fs = sessionFs(undefined, 
         </button>
       </div>
 
+      {reviewKey && draft && !editing && viewMode === 'single' && selected?.path === draft.path && diff && commentRow(diff, draft) < 0 &&
+        <div style={{ padding: 8, color: 'var(--amber)' }}>Line changed · Copy your draft before discarding it
+          <textarea readOnly value={draft.text} />
+          <button className="open-btn" onClick={() => updateReviewDraft(reviewKey)}>Discard draft</button>
+        </div>}
       <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
         <div style={{
           ...(fileColShare != null
@@ -744,7 +785,7 @@ export function GitWorkbench({ cwd, worktree, footer, fs = sessionFs(undefined, 
                   onClose={() => { setEditing(false); setEditText(null); void refresh() }}
                 />
               ) : (
-                <DiffView diff={diff} split={sideBySide} path={selected?.path} commentKey={reviewKey} />
+                <DiffView baseline={selected?.staged ? 'staged' : 'working'} diff={diff} split={sideBySide} path={selected?.path} commentKey={reviewKey} />
               )}
             </>
           ) : sections.length ? (
@@ -768,7 +809,7 @@ export function GitWorkbench({ cwd, worktree, footer, fs = sessionFs(undefined, 
                     · {worktree ? 'vs fork point' : sec.staged ? 'staged' : 'unstaged'}
                   </span>
                 </div>
-                <DiffView diff={sec.diff} split={sideBySide} path={sec.label} commentKey={reviewKey} />
+                <DiffView baseline={worktree ? 'fork' : sec.staged ? 'staged' : 'working'} diff={sec.diff} split={sideBySide} path={sec.label} commentKey={reviewKey} />
               </div>
             ))
           ) : (

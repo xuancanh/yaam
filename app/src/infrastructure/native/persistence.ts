@@ -31,8 +31,17 @@ function savePartitionSerialized(partition: string, invokeName: string, args: (j
 
 /** Persist the main app-state partition, with localStorage fallback.
  *  Rejects on failure so callers can surface the error. */
-export function saveStateFile(json: string): Promise<void> {
+export function saveStateFile(json: string, exact = false): Promise<void> {
   if (!isTauri) { localStorage.setItem('conductor-state', json); return Promise.resolve() }
+  if (exact) {
+    // An archive moves data between partitions. Its caller must observe this
+    // specific write succeeding before it can retire the original files.
+    const key = 'conductor-state'
+    const previous = saveChains.get(key)?.chain ?? Promise.resolve()
+    const link = previous.then(() => invoke<void>('save_state', { json }))
+    saveChains.set(key, { chain: link.catch(() => {}), queued: null })
+    return link
+  }
   return savePartitionSerialized('conductor-state', 'save_state', j => ({ json: j }), json)
 }
 
@@ -82,12 +91,12 @@ export function saveSession(id: string, json: string): Promise<void> {
  *  saveSession: a delete must land AFTER any in-flight save for that id, or the
  *  save would complete afterwards and resurrect the deleted session on next
  *  boot. A queued-but-not-started save for the removed id is dropped. */
-export function removeSession(id: string): Promise<void> {
+export function removeSession(id: string, keepDraft = false): Promise<void> {
   if (!isTauri) { localStorage.removeItem(`conductor-session-${id}`); return Promise.resolve() }
   const partition = `session:${id}`
   const entry = saveChains.get(partition) ?? { chain: Promise.resolve(), queued: null }
   entry.queued = null // a pending save for a removed session must never run
-  const link = entry.chain.then(() => invoke<void>('remove_session', { id }))
+  const link = entry.chain.then(() => invoke<void>('remove_session', keepDraft ? { id, keepDraft } : { id }))
   entry.chain = link.catch(() => {})
   saveChains.set(partition, entry)
   return link

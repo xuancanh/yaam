@@ -12,8 +12,11 @@ import { useAppStore, dispatch } from '../core/store'
 import { browserClock, createStorePort, type Disposable } from '../core/ports'
 import type { WindowRole } from '../core/window-role'
 import { workspaceWindowLabel } from '../core/window-role'
+import { isTauri } from '../infrastructure/native/base'
 import { MASTER_GREETING } from '../core/data'
 import { scopedFromState, switchWorkspaceIn } from '../domains/workspace/state'
+import { captureWorkspace, createWindowHandoff, receiveWorkspace, type WorkspaceHandoff } from './runtime/window-handoff'
+import { workspaceBoundary, sendWorkspaceHandoff, listenWorkspaceHandoff } from '../infrastructure/native/windows'
 import { emitWsSync, emitWsReattach, onWsEvent, onThisWindowClose, closeAllSatellites, requestAllSatellitesClose, runMainWindowClose, destroyThisWindow, type WsSyncPayload } from '../infrastructure/native/windows'
 import { createActivityService } from '../domains/activity/service'
 import { createRuntimeRefs } from './runtime/refs'
@@ -140,7 +143,7 @@ export function createAppRuntime(role: WindowRole = { kind: 'main' }): AppRuntim
   const addonExec = (name: string, input: unknown, addonId: string) =>
     void registry.execute(name, input, { actor: { kind: 'addon', addonId } }).catch(() => {})
   const masterSendLine = (sid: string, text: string) =>
-    void registry.execute('send_to_session', { sessionId: sid, text }, { actor: { kind: 'master' } }).catch(() => {})
+    registry.execute<void>('send_to_session', { sessionId: sid, text }, { actor: { kind: 'master' } })
   const masterStopLine = (sid: string) =>
     void registry.execute('stop_session', { sessionId: sid }, { actor: { kind: 'master' } }).catch(() => {})
   const masterAnswerLine = (sid: string, choice: number | 'approve' | 'deny') =>
@@ -148,7 +151,8 @@ export function createAppRuntime(role: WindowRole = { kind: 'main' }): AppRuntim
   const masterInterruptLine = (sid: string) =>
     void registry.execute('interrupt_turn', { sessionId: sid }, { actor: { kind: 'master' } }).catch(() => {})
 
-  const session = createSessionRuntime(kernel, refs, role.kind === 'main')
+  const handoff = createWindowHandoff(role, () => stateRef.current)
+  const session = createSessionRuntime(kernel, refs, role.kind === 'main', handoff)
   const addon = createAddonSubsystem(kernel, refs, session, addonExec)
   const chat = createChatBoot(kernel, refs, session, role)
   const master = createMasterSubsystem(kernel, refs, session, addon, chat.runChatMessage, masterSendLine, masterStopLine, masterAnswerLine, masterInterruptLine, role)
@@ -182,10 +186,33 @@ export function createAppRuntime(role: WindowRole = { kind: 'main' }): AppRuntim
         master.start(); addon.start()
         // main is the sole persistence writer: absorb each satellite's workspace
         // slice into the background copy so its edits round-trip to disk.
-        windowDisposers.push(onWsEvent<WsSyncPayload>('ws:sync', p =>
-          actions.mergeDetachedWorkspace(p.workspaceId, p.data as WorkspaceData, p.agents as Agent[])))
+        // Also release ownership if a nonresponsive window is reclaimed by
+        // the switcher's fallback or a detached workspace is deleted.
+        windowDisposers.push(useAppStore.subscribe((s, previous) => {
+          if (s.detachedWorkspaces === previous.detachedWorkspaces) return
+          for (const id of previous.detachedWorkspaces ?? []) {
+            if (!s.detachedWorkspaces?.includes(id)) handoff.receive(id)
+          }
+        }))
+        handoff.outgoing = id => {
+          const snapshot = captureWorkspace(stateRef.current, id)
+          if (snapshot) snapshot.terminals = handoff.terminals.snapshot(snapshot.agents)
+          if (snapshot) void sendWorkspaceHandoff(id, snapshot).catch(() => {
+            actions.reattachWorkspace(id, undefined, undefined)
+            kernel.flash('Could not move the workspace. It is available in this window.')
+          })
+        }
+        windowDisposers.push(onWsEvent<WsSyncPayload>('ws:sync', p => {
+          if (stateRef.current.detachedWorkspaces?.includes(p.workspaceId)) {
+            actions.mergeDetachedWorkspace(p.workspaceId, p.data as WorkspaceData, p.agents as Agent[])
+          }
+        }))
         windowDisposers.push(onWsEvent<WsSyncPayload>('ws:reattach', p => {
-          actions.reattachWorkspace(p.workspaceId, p.data as WorkspaceData, p.agents as Agent[])
+          if (stateRef.current.detachedWorkspaces?.includes(p.workspaceId)) {
+            if (p.terminals) handoff.terminals.restore(p.agents as Agent[], p.terminals)
+            actions.reattachWorkspace(p.workspaceId, p.data as WorkspaceData, p.agents as Agent[])
+            if (!p.data) kernel.flash('Workspace returned here because the new window could not finish opening.')
+          }
           const label = workspaceWindowLabel(p.workspaceId)
           for (const cb of reattachWatchers) cb(label)
         }))
@@ -212,6 +239,55 @@ export function createAppRuntime(role: WindowRole = { kind: 'main' }): AppRuntim
           agents: stateRef.current.agents.filter(a => a.workspaceId === wsId),
         })
         let pinned = false
+        let requested = false
+        let closing = false
+        let disposed = false
+        const abandon = () => {
+          if (disposed || pinned) return
+          // Never send a stale disk slice if the live copy failed to arrive.
+          disposed = true
+          void emitWsReattach({ workspaceId: wsId }).finally(destroyThisWindow)
+        }
+        const startup = isTauri ? browserClock.setTimeout(abandon, 15000) : undefined
+        windowDisposers.push(() => { disposed = true; startup?.dispose() })
+        handoff.outgoing = () => {
+          syncTimer?.dispose()
+          const last = slice()
+          last.terminals = handoff.terminals.snapshot(last.agents as Agent[])
+          void emitWsReattach(last).then(destroyThisWindow)
+        }
+        const close = () => {
+          if (!closing) {
+            closing = true
+            syncTimer?.dispose()
+            if (!pinned) abandon()
+            else void workspaceBoundary(wsId, true).catch(() => {
+              closing = false
+              kernel.flash('Could not return this workspace. Please close the window again.')
+            })
+          }
+        }
+        const request = async () => {
+          requested = true
+          if (!isTauri) {
+            pinned = true
+            handoff.receive(wsId)
+            dispatch(s => switchWorkspaceIn(s, wsId, MASTER_GREETING))
+            return
+          }
+          const stop = await listenWorkspaceHandoff<WorkspaceHandoff>(snapshot => {
+            if (disposed || pinned || snapshot.workspace.id !== wsId) return
+            startup?.dispose()
+            handoff.terminals.restore(snapshot.agents, snapshot.terminals ?? [])
+            dispatch(s => receiveWorkspace(s, snapshot))
+            pinned = true
+            handoff.receive(wsId)
+          })
+          if (disposed) { stop(); return }
+          windowDisposers.push(stop)
+          await handoff.ready
+          if (!disposed) await workspaceBoundary(wsId, false)
+        }
         // trailing debounce with a max-wait: a busy satellite changes state
         // every 100ms while its sessions print, so a pure trailing timer would
         // never hand main its slice until output went quiet
@@ -225,19 +301,12 @@ export function createAppRuntime(role: WindowRole = { kind: 'main' }): AppRuntim
         }
         windowDisposers.push(useAppStore.subscribe(() => {
           const st = stateRef.current
-          if (!pinned && st.bootStatus === 'ready') {
-            pinned = true
-            if (st.activeWorkspace !== wsId) dispatch(s => switchWorkspaceIn(s, wsId, MASTER_GREETING))
-          }
-          if (pinned && st.activeWorkspace === wsId) armSync()
+          if (!requested && !disposed && st.bootStatus === 'ready') void request().catch(abandon)
+          if (pinned && !closing && st.activeWorkspace === wsId) armSync()
         }))
         // closing only this satellite: hand its final slice back to main, then
         // destroy just this window (the app and main keep running).
-        windowDisposers.push(onThisWindowClose(async () => {
-          syncTimer?.dispose()
-          await emitWsReattach(slice())
-          await destroyThisWindow()
-        }))
+        windowDisposers.push(onThisWindowClose(close))
       }
     },
     dispose() {

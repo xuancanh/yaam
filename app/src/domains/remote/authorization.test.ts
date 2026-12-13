@@ -48,6 +48,21 @@ describe('remote command authorization', () => {
     workspaces: [{ id: 'active', name: 'Active' }, { id: 'background', name: 'Background' }],
   } as AppState
 
+  it('requires a GUI notification to match an unarchived session in the target workspace', () => {
+    const cmd = { ...command('workspace_switch', 'background', 'linked'), text: 'active' }
+    const agent = { id: 'linked', kind: 'real', workspaceId: 'background', acp: true }
+    const allowed = (over = {}) => remoteCommandAllowed({ ...scoped, agents: [{ ...agent, ...over }] } as AppState, cmd)
+    expect(allowed()).toBe(true)
+    expect(allowed({ archived: true })).toBe(false)
+    expect(allowed({ acp: false })).toBe(false)
+    expect(allowed({ workspaceId: 'active' })).toBe(false)
+    expect(allowed({ id: 'other' })).toBe(false)
+    const moved = { ...scoped, agents: [agent], detachedWorkspaces: ['background'] } as AppState
+    expect(remoteCommandAllowed(moved, cmd)).toBe(false)
+    expect(remoteCommandAllowed(moved, { ...cmd, ok: true })).toBe(true)
+    expect(remoteCommandAllowed(moved, { ...cmd, ok: true, text: 'old' })).toBe(false)
+  })
+
   it('allows visible targets and matching pending approvals', () => {
     expect(remoteCommandAllowed(scoped, command('session_input', 'session'))).toBe(true)
     expect(remoteCommandAllowed(scoped, command('session_watch', 'session'))).toBe(true)

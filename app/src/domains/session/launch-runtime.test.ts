@@ -24,7 +24,7 @@ function fakePort(over: Partial<SessionProcessPort> = {}): SessionProcessPort {
     removeSession: vi.fn(async () => {}),
     writeSession: vi.fn(async () => {}),
     sendLine: vi.fn(),
-    detectCliSession: vi.fn(async () => null), hooksInfo: vi.fn(async () => null), installKiroHooks: vi.fn(async () => {}), watchTranscript: vi.fn(async () => {}), claudeTranscriptExists: vi.fn(async () => true), unwatchTranscript: vi.fn(async () => {}), freePort: vi.fn(async () => null), watchOpencode: vi.fn(async () => {}), unwatchOpencode: vi.fn(async () => {}), acpStart: vi.fn(async () => {}), acpCancel: vi.fn(async () => {}), acpStop: vi.fn(async () => {}),
+    detectCliSession: vi.fn(async () => null), hooksInfo: vi.fn(async () => null), installKiroHooks: vi.fn(async () => {}), watchTranscript: vi.fn(async () => {}), claudeTranscriptExists: vi.fn(async () => true), unwatchTranscript: vi.fn(async () => {}), freePort: vi.fn(async () => null), watchOpencode: vi.fn(async () => {}), unwatchOpencode: vi.fn(async () => {}), acpPrompt: vi.fn(async () => {}), acpStart: vi.fn(async () => {}), acpCancel: vi.fn(async () => {}), acpStop: vi.fn(async () => {}),
     createWorktree: vi.fn(async () => { throw new Error('no worktrees in tests') }),
     sandboxWrapper: vi.fn(async () => "sandbox-exec -f '/fake.sb'"),
     detachedSpawn: vi.fn(async () => 'attach-cmd'),
@@ -149,6 +149,28 @@ describe('createLaunchRuntime.launchSession', () => {
     expect(port2.watchOpencode).not.toHaveBeenCalled()
   })
 
+  it('passes only selected enabled MCP servers to the local ACP process', async () => {
+    const port = fakePort()
+    const mcpServers = [{ id: 'local', name: 'Local', command: 'mcp-tool', args: ['--stdio'], url: '', enabled: true, transport: 'stdio' as const }]
+    useAppStore.setState({ mcpServers })
+    const rt = createLaunchRuntime(ctx(port))
+    const launch = () => rt.launchSession('opencode acp', '/repo', 'Code', 'opencode-acp', undefined, { guiMcp: ['local'] })
+    const id = launch()
+    await flush()
+    expect(port.acpStart).toHaveBeenCalledWith(id, 'opencode acp', '/repo', 'zsh', {
+      connection: expect.any(String), mcpServers: [{ name: 'Local', command: 'mcp-tool', args: ['--stdio'], env: [] }],
+    })
+    expect(JSON.stringify(useAppStore.getState().agents.find(a => a.id === id))).not.toContain('mcp-tool')
+    useAppStore.setState({ mcpServers: [{ ...mcpServers[0], enabled: false }] })
+    launch()
+    await flush()
+    useAppStore.setState({ mcpServers: [{ ...mcpServers[0], env: 'KEY=secret' }] })
+    launch()
+    await flush()
+    expect(port.acpStart).toHaveBeenCalledTimes(1)
+    useAppStore.setState({ mcpServers: [] })
+  })
+
   it('kiro: refreshes the global hook bridge and exports the session id', async () => {
     const port = fakePort({ hooksInfo: vi.fn(async () => ({ port: 4242, token: 'tok' })) })
     useAppStore.setState({ agentTypes: [agentType({ id: 'kiro', model: 'kiro-cli chat' })] } as Partial<AppState> as AppState)
@@ -169,7 +191,7 @@ describe('createLaunchRuntime.launchSession', () => {
     const id = rt.launchSession('kiro-cli acp', '/repo', 'K', 'kiro-acp')!
     await flush()
     await flush()
-    expect(port.acpStart).toHaveBeenCalledWith(id, 'kiro-cli acp', '/repo', 'zsh')
+    expect(port.acpStart).toHaveBeenCalledWith(id, 'kiro-cli acp', '/repo', 'zsh', { connection: expect.any(String) })
     expect(port.spawnSession).not.toHaveBeenCalled()
     expect(useAppStore.getState().agents.find(a => a.id === id)?.acp).toBe(true)
   })
@@ -401,5 +423,31 @@ describe('task template launches', () => {
     expect(launched?.history?.[0]).toMatchObject({ kind: 'task', taskId: 't1', actor: 'watcher' })
     expect(useAppStore.getState().tasks[0].history?.[0]).toMatchObject({ sessionId: id, kind: 'task' })
     expect(port.spawnSession).toHaveBeenCalledWith(id, expect.stringContaining("'task@task.test'"), undefined, undefined, undefined, undefined, 'zsh')
+  })
+})
+
+describe('GUI transport', () => {
+  it('keeps a shared binary on the PTY until GUI mode is explicitly selected', async () => {
+    const port = fakePort()
+    const runtime = createLaunchRuntime(ctx(port))
+    const id = runtime.launchSession('opencode acp', '/repo', undefined, 'opencode-acp')!
+    await flush()
+    expect(port.acpStart).toHaveBeenCalledWith(id, 'opencode acp', '/repo', 'zsh', { connection: expect.any(String) })
+    expect(port.attachTerminal).not.toHaveBeenCalled()
+    expect(port.spawnSession).not.toHaveBeenCalled()
+    expect(useAppStore.getState().agents[0]).toMatchObject({ name: 'OpenCode', acp: true, kind: 'real' })
+    runtime.launchSession('opencode', '/repo')
+    await flush()
+    expect(port.spawnSession).toHaveBeenCalledTimes(1)
+    expect(port.acpStart).toHaveBeenCalledTimes(1)
+  })
+
+  it('fails closed if GUI sandbox setup fails', async () => {
+    const port = fakePort({ sandboxWrapper: vi.fn(async () => { throw new Error('unavailable') }) })
+    const runtime = createLaunchRuntime(ctx(port))
+    runtime.launchSession('my-agent', '/repo', undefined, 'custom-acp', undefined, { sandbox: {} })
+    await flush()
+    expect(port.acpStart).not.toHaveBeenCalled()
+    expect(useAppStore.getState().agents[0].status).toBe('error')
   })
 })

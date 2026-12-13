@@ -4,8 +4,17 @@
 // bwrap prefix here since it runs on the remote Linux host. Both produce a
 // single shell string, so the existing spawn/detach/resume/ssh paths carry the
 // sandbox unchanged. Everything fails closed: no wrapper, no session.
-import type { SandboxConfig } from '../../core/types'
+import type { Agent, SandboxConfig } from '../../core/types'
 import { remotePathExpr, shq } from './remote-machine'
+
+// A saved policy is only a request. The native wrapper verifies the restriction
+// before it starts the peer, so only a connected peer can show an active label.
+export function guiSandboxStatus(agent: Agent) {
+  if (!agent.sandbox) return { active: false, label: 'OS sandbox off' }
+  if (agent.status === 'idle' || agent.status === 'error') return { active: false, label: 'Sandbox inactive' }
+  const active = !!agent.acpLive?.connection && !!agent.acpLive.ready
+  return { active, label: active ? 'Sandboxed' : 'Sandbox starting' }
+}
 
 /** Built-in coding-agent state roots — mirrors HOME_WRITE_DIRS in the backend.
  * Generic config/cache/local-data roots would expose startup files and PATH. */

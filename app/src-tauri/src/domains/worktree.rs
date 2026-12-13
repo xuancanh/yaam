@@ -4,6 +4,7 @@
 //! `~/.yaam/worktrees/<slug>/` with one `git worktree` (branch `yaam/<slug>`)
 //! per repo and symlinks for non-repo entries, so an agent sees the same
 //! folder shape without touching the original checkouts.
+pub mod preflight;
 use crate::util::expand_tilde;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -326,14 +327,24 @@ fn diff_impl(root: &str) -> Result<Vec<RepoDiff>, String> {
 
 fn merge_impl(root: &str, message: &str) -> Result<Vec<MergeResult>, String> {
     let info = load_info(root)?;
+    // Check every repository before committing or merging the first one.
+    let plans = preflight::plan(&info)?;
     let root_path = PathBuf::from(&info.root);
     let mut out = Vec::new();
-    for repo in &info.repos {
+    for (repo, plan) in info.repos.iter().zip(plans) {
         let wt = root_path.join(&repo.name);
         let source = PathBuf::from(&repo.source);
         let result = (|| -> Result<(String, String), String> {
-            // commit any uncommitted work on the isolation branch
+            if git(&source, &["rev-parse", "HEAD"])? != plan.source
+                || git(&wt, &["rev-parse", "HEAD"])? != plan.tip
+                || git(&wt, &["symbolic-ref", "--short", "HEAD"])? != repo.branch
+            {
+                return Err("Checkout changed during preflight. Review changes again.".into());
+            }
             git(&wt, &["add", "-A"])?;
+            if git(&wt, &["write-tree"])? != plan.tree {
+                return Err("Isolated files changed during preflight. Review changes again.".into());
+            }
             let dirty = git(&wt, &["status", "--porcelain"])?;
             if !dirty.is_empty() {
                 git(&wt, &["commit", "-m", message, "--no-verify"])?;
@@ -358,17 +369,32 @@ fn merge_impl(root: &str, message: &str) -> Result<Vec<MergeResult>, String> {
                     repo.base_ref
                 ));
             }
-            match git(&source, &["merge", "--no-ff", "--no-edit", &repo.branch]) {
+            preflight::check_index(&source)?;
+            let target = git(&wt, &["rev-parse", "HEAD"])?;
+            if git(&source, &["rev-parse", "HEAD"])? != plan.source
+                || git(&source, &["rev-parse", "--verify", "MERGE_HEAD"]).is_ok()
+                || git(&wt, &["rev-parse", &repo.branch])? != target
+                || git(&wt, &["rev-parse", &format!("{target}^{{tree}}")])? != plan.tree
+            {
+                return Err("Checkout changed before merge. Review changes again.".into());
+            }
+            match git(&source, &["merge", "--no-overwrite-ignore", "--no-ff", "--no-edit", &target]) {
                 Ok(_) => Ok(("merged".into(), format!("{ahead} commit(s) merged"))),
                 Err(e) => {
-                    let _ = git(&source, &["merge", "--abort"]);
-                    Err(format!("merge conflict — aborted: {e}"))
+                    if git(&source, &["rev-parse", "--verify", "MERGE_HEAD"]).ok().as_deref() == Some(&target) {
+                        git(&source, &["merge", "--abort"])
+                            .map_err(|abort| format!("Merge failed and could not be aborted. {e} {abort}"))?;
+                    }
+                    Err(format!("Merge failed. {e}"))
                 }
             }
         })();
         match result {
             Ok((status, detail)) => out.push(MergeResult { name: repo.name.clone(), status, detail }),
-            Err(e) => out.push(MergeResult { name: repo.name.clone(), status: "error".into(), detail: e }),
+            Err(e) => {
+                out.push(MergeResult { name: repo.name.clone(), status: "error".into(), detail: e });
+                break;
+            }
         }
     }
     Ok(out)
@@ -418,7 +444,7 @@ pub async fn worktree_remove(root: String, delete_branch: Option<bool>) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{create_impl, diff_impl, load_info, merge_impl, remove_impl};
+    use super::{create_impl, diff_impl, git, preflight, load_info, merge_impl, remove_impl};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -484,6 +510,71 @@ mod tests {
 
     fn init_repo(dir: &Path) {
         sh(dir, "git init -q -b main && git config user.email t@t && git config user.name t && echo hi > a.txt && git add -A && git commit -qm init");
+    }
+
+    #[test]
+    fn preflight_catches_conflicts_without_changing_either_index_or_creating_a_commit() {
+        let base = TestDir::new("preflight");
+        init_repo(&base.0);
+        let info = create_impl(&base.0.to_string_lossy(),&format!("t-check-{}",std::process::id())).unwrap();
+        let wt = Path::new(&info.workdir);
+        std::fs::write(wt.join("a.txt"),"isolated\n").unwrap();
+        std::fs::write(wt.join("new.txt"),"new\n").unwrap();
+        let tip = git(wt,&["rev-parse","HEAD"]).unwrap();
+        let before = git(wt,&["status","--porcelain"]).unwrap();
+        assert!(preflight::check(&info).unwrap()[0].contains("2 files"));
+        std::fs::write(base.0.join("a.txt"),"source\n").unwrap();
+        assert!(preflight::check(&info).unwrap_err().contains("Local changes"));
+        sh(&base.0,"git add a.txt && git commit -qm changed");
+        assert!(merge_impl(&info.root,"blocked").err().unwrap().contains("Merge conflict"));
+        assert_eq!(git(wt,&["rev-parse","HEAD"]).unwrap(),tip);
+        assert_eq!(git(wt,&["status","--porcelain"]).unwrap(),before);
+        assert_eq!(git(&base.0,&["status","--porcelain"]).unwrap(),"");
+        assert_eq!(std::fs::read_to_string(base.0.join("a.txt")).unwrap(),"source\n");
+        remove_impl(&info.root,true).unwrap();
+    }
+
+    #[test]
+    fn checks_all_sources_before_integrating_and_preserves_unrelated_edits() {
+        let base = TestDir::new("external");
+        for name in ["one", "two"] {
+            let repo = base.0.join(name);
+            std::fs::create_dir(&repo).unwrap();
+            init_repo(&repo);
+        }
+        let slug = format!("t-external-{}", std::process::id());
+        let info = create_impl(&base.0.to_string_lossy(), &slug).unwrap();
+        let root = Path::new(&info.root);
+        let first = Path::new(&info.repos[0].source);
+        let last = Path::new(&info.repos[1].source);
+        let first_wt = root.join(&info.repos[0].name);
+        let last_wt = root.join(&info.repos[1].name);
+        let tip = git(first, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(first_wt.join("a.txt"), "first edit").unwrap();
+        std::fs::write(last_wt.join("generated"), "proposed").unwrap();
+        assert_eq!(preflight::check(&info).unwrap().len(), 2);
+
+        sh(last, "echo generated >> .git/info/exclude && echo private > generated");
+        sh(&last_wt, "git add -f generated");
+        assert!(merge_impl(&info.root, "blocked").err().unwrap().contains("Local changes"));
+        assert_eq!(std::fs::read_to_string(last.join("generated")).unwrap(), "private\n");
+        std::fs::rename(last.join("generated"), last.join("keep")).unwrap();
+        sh(last, "git add keep");
+        assert!(merge_impl(&info.root, "blocked").err().unwrap().contains("staged changes"));
+        assert_eq!(git(first, &["rev-parse", "HEAD"]).unwrap(), tip);
+        assert_eq!(git(&first_wt, &["rev-parse", "HEAD"]).unwrap(), tip);
+        assert_eq!(git(last, &["diff", "--cached", "--name-only"]).unwrap(), "keep");
+
+        sh(last, "git commit -qm external && echo local >> keep");
+        let result = merge_impl(&info.root, "both").unwrap();
+        assert_eq!(result.len(), 2);
+        for row in result {
+            assert_eq!(row.status, "merged", "{}", row.detail);
+        }
+        assert_eq!(std::fs::read_to_string(first.join("a.txt")).unwrap(), "first edit");
+        assert_eq!(std::fs::read_to_string(last.join("generated")).unwrap(), "proposed");
+        assert_eq!(std::fs::read_to_string(last.join("keep")).unwrap(), "private\nlocal\n");
+        remove_impl(&info.root, true).unwrap();
     }
 
     #[test]

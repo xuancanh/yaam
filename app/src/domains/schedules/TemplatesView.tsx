@@ -27,7 +27,10 @@ function TemplateEditor({ tpl, onClose }: { tpl: AgentTemplate; onClose: () => v
   const machines = s.machines ?? []
   const { updateTemplate, runTemplate } = useActions()
   const type = s.agentTypes.find(t => t.id === tpl.typeId)
-  const preview = buildTemplateCommand(tpl, type, tpl.prompt.includes('{task}') ? '<task>' : undefined)
+  // GUI agents take the prompt as their first message and ask for approvals in
+  // the pane, so CLI flags, the model flag and SSH machines don't apply.
+  const gui = !!type?.acp
+  const preview = gui ? type.model : buildTemplateCommand(tpl, type, tpl.prompt.includes('{task}') ? '<task>' : undefined)
   // Scope every editor patch to the currently open template.
   const upd = (patch: Partial<AgentTemplate>) => updateTemplate(tpl.id, patch)
 
@@ -45,7 +48,7 @@ function TemplateEditor({ tpl, onClose }: { tpl: AgentTemplate; onClose: () => v
           </span>
         }
         title={<EditableName name={tpl.name} onRename={name => upd({ name })} fontSize={15} />}
-        sub={<>{type?.name ?? tpl.typeId}{tpl.model ? ` · ${tpl.model}` : ''} · {APPROVALS.find(a => a.id === tpl.approval)?.label} · changes save as you type</>}
+        sub={<>{type?.name ?? tpl.typeId}{tpl.model && !gui ? ` · ${tpl.model}` : ''} · {gui ? 'GUI session' : APPROVALS.find(a => a.id === tpl.approval)?.label} · changes save as you type</>}
         actions={
           <button className="open-btn" style={{ flex: 'none', padding: '5px 14px', fontSize: 12 }} onClick={() => { runTemplate(tpl.id); onClose() }}>
             ▶ Run now
@@ -55,25 +58,26 @@ function TemplateEditor({ tpl, onClose }: { tpl: AgentTemplate; onClose: () => v
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
         <DialogGrid>
-          <DialogField label="AGENT TYPE" hint="binary + env vars">
-            <select value={tpl.typeId} onChange={e => upd({ typeId: e.target.value })} className="select-field" style={FIELD_STYLE}>
-              {s.agentTypes.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+          <DialogField label="AGENT TYPE" hint={gui ? 'YAAM GUI session' : 'binary + env vars'}>
+            <select value={tpl.typeId} onChange={e => upd({ typeId: e.target.value, ...(s.agentTypes.find(t => t.id === e.target.value)?.acp && { machineId: undefined }) })} className="select-field" style={FIELD_STYLE}>
+              <optgroup label="Terminal">{s.agentTypes.filter(t => !t.acp).map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</optgroup>
+              <optgroup label="YAAM GUI">{s.agentTypes.filter(t => t.acp).map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</optgroup>
             </select>
           </DialogField>
           <DialogField label="MODE">
-            <select value={tpl.mode} onChange={e => upd({ mode: e.target.value as TemplateMode })} className="select-field" style={FIELD_STYLE} title="Ephemeral runs one task and exits by itself (claude -p / codex exec)">
+            <select value={tpl.mode} onChange={e => upd({ mode: e.target.value as TemplateMode })} className="select-field" style={FIELD_STYLE} title={gui ? 'One-shot closes the session when its first turn ends' : 'Ephemeral runs one task and exits by itself (claude -p / codex exec)'}>
               <option value="ephemeral">One-shot — run task & exit</option>
               <option value="interactive">Interactive — stays open</option>
             </select>
           </DialogField>
-          <DialogField label="APPROVALS" hint={APPROVALS.find(a => a.id === tpl.approval)?.hint}>
+          {!gui && <DialogField label="APPROVALS" hint={APPROVALS.find(a => a.id === tpl.approval)?.hint}>
             <select value={tpl.approval} onChange={e => upd({ approval: e.target.value as TemplateApproval })} className="select-field" style={FIELD_STYLE}>
               {APPROVALS.map(a => <option key={a.id} value={a.id} title={a.hint}>{a.label}</option>)}
             </select>
-          </DialogField>
-          <DialogField label="MODEL" hint="passed as --model / -m">
+          </DialogField>}
+          {!gui && <DialogField label="MODEL" hint="passed as --model / -m">
             <input value={tpl.model} onChange={e => upd({ model: e.target.value })} placeholder="CLI default" style={FIELD_STYLE} />
-          </DialogField>
+          </DialogField>}
         </DialogGrid>
 
         <DialogField label="PROMPT" hint="{task} is replaced with the task text">
@@ -86,7 +90,7 @@ function TemplateEditor({ tpl, onClose }: { tpl: AgentTemplate; onClose: () => v
           />
         </DialogField>
 
-        <DialogField label="SYSTEM PROMPT" hint="optional · claude: --append-system-prompt; others: prepended to the prompt">
+        <DialogField label="SYSTEM PROMPT" hint={gui ? 'optional · prepended to the first message' : 'optional · claude: --append-system-prompt; others: prepended to the prompt'}>
           <textarea
             value={tpl.systemPrompt}
             onChange={e => upd({ systemPrompt: e.target.value })}
@@ -96,7 +100,7 @@ function TemplateEditor({ tpl, onClose }: { tpl: AgentTemplate; onClose: () => v
           />
         </DialogField>
 
-        {machines.length > 0 && (
+        {machines.length > 0 && !gui && (
           <DialogField label="RUN ON" hint={tpl.machineId ? 'over SSH + tmux; the working directory is on the remote host' : 'this machine'}>
             <select value={tpl.machineId ?? ''} onChange={e => upd({ machineId: e.target.value || undefined })} className="select-field" style={FIELD_STYLE}>
               <option value="">This machine (local)</option>
@@ -112,9 +116,9 @@ function TemplateEditor({ tpl, onClose }: { tpl: AgentTemplate; onClose: () => v
           <DialogField label={tpl.machineId ? 'WORKING DIRECTORY (remote host)' : 'WORKING DIRECTORY'}>
             <input value={tpl.cwd} onChange={e => upd({ cwd: e.target.value })} placeholder="session default" style={FIELD_STYLE} />
           </DialogField>
-          <DialogField label="EXTRA CLI FLAGS" hint="verbatim">
+          {!gui && <DialogField label="EXTRA CLI FLAGS" hint="verbatim">
             <input value={tpl.extraArgs} onChange={e => upd({ extraArgs: e.target.value })} placeholder="e.g. --verbose" style={FIELD_STYLE} />
-          </DialogField>
+          </DialogField>}
         </DialogGrid>
 
         {tpl.mode === 'ephemeral' && (
@@ -161,7 +165,7 @@ function TemplateEditor({ tpl, onClose }: { tpl: AgentTemplate; onClose: () => v
           )}
         </div>
 
-        <DialogField label="COMMAND PREVIEW" hint="what this template launches">
+        <DialogField label="COMMAND PREVIEW" hint={gui ? 'starts the GUI session, then sends the prompt' : 'what this template launches'}>
           <div className="mono" style={{
             fontSize: 11, color: 'var(--dim)', background: 'var(--bg3)', border: '1px solid var(--line)',
             borderRadius: 9, padding: '10px 12px', whiteSpace: 'nowrap', overflowX: 'auto',
@@ -215,9 +219,9 @@ function TemplateCard({ tpl, onEdit }: { tpl: AgentTemplate; onEdit: () => void 
       </div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 11, color: 'var(--dim)' }}>
         <span className="mono">{type?.name ?? tpl.typeId}</span>
-        {tpl.model && <><span style={{ color: 'var(--faint)' }}>·</span><span className="mono">{tpl.model}</span></>}
+        {tpl.model && !type?.acp && <><span style={{ color: 'var(--faint)' }}>·</span><span className="mono">{tpl.model}</span></>}
         <span style={{ color: 'var(--faint)' }}>·</span>
-        <span>{APPROVALS.find(a => a.id === tpl.approval)?.label}</span>
+        <span>{type?.acp ? 'GUI · approvals in the pane' : APPROVALS.find(a => a.id === tpl.approval)?.label}</span>
         {tpl.sandbox && <><span style={{ color: 'var(--faint)' }}>·</span><span title={`OS write sandbox${tpl.sandbox.denyNetwork ? ' · network denied' : ''}`}>sandboxed{tpl.sandbox.denyNetwork ? ' · no net' : ''}</span></>}
       </div>
       {promptPreview && (

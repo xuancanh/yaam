@@ -29,7 +29,7 @@ export interface MasterSubsystem {
 
 /** Writes a line to a session's PTY as the master actor (routes through the
  *  shared command). Master's own tool-permission gates apply before it. */
-export type MasterSendLine = (sid: string, text: string) => void
+export type MasterSendLine = (sid: string, text: string) => void | Promise<void>
 /** Flags + kills a session as the master actor (routes through stop_session). */
 export type MasterStopLine = (sid: string) => void
 /** Answers a pending escalation as the master actor (routes through

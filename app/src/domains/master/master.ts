@@ -33,7 +33,9 @@ export async function runMasterTurn(
 
   for (let i = 0; i < 10; i++) {
     // re-describe state each iteration so tool effects are visible to the model
+    signal?.throwIfAborted()
     const res = await callApi(cfg, systemPrompt(getState()), messages, [...TOOLS, ...addonToolDefs(getState())], signal)
+    signal?.throwIfAborted()
     const stepTexts: string[] = []
     for (const block of res.content) {
       if (block.type === 'thinking' && block.text) trace.push(block.text)
@@ -62,6 +64,7 @@ export async function runMasterTurn(
     trace.push(...stepTexts)
     const results = []
     for (const b of res.content.filter(x => x.type === 'tool_use')) {
+      signal?.throwIfAborted()
       usedTools.push(b.name || '')
       const result = await runTool(b.name || '', b.input || {}, exec)
       trace.push(`→ ${b.name}(${JSON.stringify(b.input || {})})`)

@@ -24,7 +24,7 @@ export function freshSettingsSlice(): SettingsSlice {
       { id: 'opencode', name: 'OpenCode', color: '#7FD1FF', model: 'opencode', tools: 6, desc: 'Open-source terminal agent — bring your own models.', enabled: true, resumeCmd: 'opencode --session {id}', resumeFallbackCmd: 'opencode --continue', probe: 'opencode' },
       { id: 'kiro', name: 'Kiro', color: '#A78BFA', model: 'kiro-cli chat', tools: 6, desc: 'AWS Kiro CLI — spec-driven agent (subscription).', enabled: false, resumeFallbackCmd: 'kiro-cli chat --resume' },
       // ACP sessions run the agent over stdio (no TUI): structured events,
-      // permission cards, live feed in the terminal pane
+      // permission cards and conversations in the YAAM GUI pane
       { id: 'kiro-acp', name: 'Kiro (ACP)', color: '#A78BFA', model: 'kiro-cli acp', tools: 6, desc: 'Kiro over the Agent Client Protocol — structured events and approvals.', enabled: false, acp: true },
       { id: 'gemini-acp', name: 'Gemini (ACP)', color: '#7FD1FF', model: 'gemini --acp', tools: 6, desc: 'Gemini CLI over the Agent Client Protocol.', enabled: false, acp: true },
       { id: 'claude-acp', name: 'Claude (ACP)', color: '#E8A87C', model: 'npx @agentclientprotocol/claude-agent-acp', tools: 6, desc: 'Claude Code over the Agent Client Protocol.', enabled: false, acp: true },

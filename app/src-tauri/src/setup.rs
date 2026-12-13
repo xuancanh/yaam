@@ -5,6 +5,7 @@ use tauri::{App, Manager};
 /// Set the dock icon in dev, start the hook listener, and enable logging in
 /// debug builds.
 pub fn init(app: &App) -> Result<(), Box<dyn std::error::Error>> {
+    crate::domains::secrets::init(&app.config().identifier);
     // `tauri dev` runs a bare binary (no .app bundle), so macOS falls back to a
     // generic dock icon that doesn't match the bundled app — set it here.
     #[cfg(target_os = "macos")]

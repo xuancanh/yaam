@@ -45,15 +45,16 @@ export interface SessionProcessPort {
   /** stop a session's OpenCode server-bus watcher */
   unwatchOpencode: (agentId: string) => Promise<void>
   /** spawn an ACP agent over stdio and run the handshake */
-  acpStart: (agentId: string, command: string, cwd: string, shell?: string) => Promise<void>
+  acpStart: typeof native.acpStart
+  acpPrompt: typeof native.acpPrompt
   /** cancel an ACP session's in-flight turn */
   acpCancel: (agentId: string) => Promise<void>
   /** kill an ACP agent process */
-  acpStop: (agentId: string) => Promise<void>
+  acpStop: typeof native.acpStop
   /** isolate a working folder in git worktree(s); returns where to run */
   createWorktree: (baseCwd: string, slug: string) => Promise<native.WorktreeInfo>
   /** OS write-sandbox wrapper prefix for a local session (rejects = fail closed) */
-  sandboxWrapper: (id: string, cwd: string, extraPaths: string[], denyNetwork: boolean) => Promise<string>
+  sandboxWrapper: (id: string, cwd: string, extraPaths: string[], denyNetwork: boolean, guiAgent?: string) => Promise<string>
   /** ensure a detached host (reattach live, relaunch dead); returns the attach command to spawn */
   detachedSpawn: (id: string, command: string, cwd?: string, commandShell?: string, rows?: number, cols?: number) => Promise<string>
   /** end a detached session for real */
@@ -98,11 +99,12 @@ export const realSessionProcessPort: SessionProcessPort = {
   freePort: () => native.freePort(),
   watchOpencode: (agentId, port) => native.opencodeWatch(agentId, port),
   unwatchOpencode: agentId => native.opencodeUnwatch(agentId),
-  acpStart: (agentId, command, cwd, shell) => native.acpStart(agentId, command, cwd, shell),
+  acpStart: (...args) => native.acpStart(...args),
+  acpPrompt: (...args) => native.acpPrompt(...args),
   acpCancel: agentId => native.acpCancel(agentId),
-  acpStop: agentId => native.acpStop(agentId),
+  acpStop: (...args) => native.acpStop(...args),
   createWorktree: (baseCwd, slug) => native.worktreeCreate(baseCwd, slug),
-  sandboxWrapper: (id, cwd, extraPaths, denyNetwork) => native.sandboxWrapper(id, cwd, extraPaths, denyNetwork),
+  sandboxWrapper: (...args) => native.sandboxWrapper(...args),
   detachedSpawn: (id, command, cwd, commandShell, rows, cols) => native.detachedSpawn(id, command, cwd, commandShell, rows, cols),
   detachedKill: id => native.detachedKill(id),
   attachTerminal: (id, onPlainLine, onUserInput, onActivity, onUserSubmit) => {

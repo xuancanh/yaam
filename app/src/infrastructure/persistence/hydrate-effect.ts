@@ -24,9 +24,8 @@ export interface HydrationCtx {
   armResponseWatch: (id: string) => void
   /** Output evidence for monitor checkpoints (same as a fresh launch). */
   bufferOutput?: (id: string, line: string) => void
-  /** A line the user submitted in a restored terminal: records it and, for
-   *  ACP sessions (no PTY echo), forwards it as the next prompt turn. */
-  onTerminalSubmit?: (id: string, text: string, writeln: (line: string) => void) => void
+  /** A line submitted in a restored PTY. */
+  onTerminalSubmit?: (id: string, text: string) => void
   /** a session found still running (live PTY or detached host): re-attach
    *  its structured transcript tail */
   onSessionRevived?: (id: string) => void
@@ -64,13 +63,13 @@ export function runHydration(ctx: HydrationCtx): void {
         for (const a of restoredAgents) {
           // chats have no terminal, and archiving disposed the xterm on
           // purpose (unarchive rebuilds it): don't hold dozens of idle ones
-          if (a.kind === 'chat' || a.archived) continue
+          if (a.kind === 'chat' || a.acp || a.archived) continue
           // the same callbacks as a fresh launch: resume reuses this xterm, so
           // anything missing here stayed missing for the session's whole life
           const { term } = getTerminal(a.id,
             line => { appendTail(a.id, line); bufferOutput?.(a.id, line) },
             () => clearNeeds(a.id), () => bumpSettle(a.id),
-            text => { if (onTerminalSubmit) onTerminalSubmit(a.id, text, l => term.writeln(l)); else armResponseWatch(a.id) })
+            text => { if (onTerminalSubmit) onTerminalSubmit(a.id, text); else armResponseWatch(a.id) })
           if (alive.has(a.id)) {
             // live PTY: never inject text (it corrupts TUI screens) —
             // nudge the app to repaint itself once the pane has mounted
@@ -149,17 +148,18 @@ export function runHydration(ctx: HydrationCtx): void {
       // Fill credential fields the file no longer holds from the OS keychain.
       // markReady() seeds those mirrors and migrates any legacy plaintext.
       if (ctx.resolveSecrets !== false) {
-        try {
-          const resolved: Record<string, string> = {}
-          for (const { account, value } of secretEntries(stateRef.current)) {
-            if (value) continue // legacy plaintext still in the loaded file
+        const resolved: Record<string, string> = {}
+        for (const { account, value } of secretEntries(stateRef.current)) {
+          if (value) continue // legacy plaintext still in the loaded file
+          try {
             const v = await native.secretGet(account)
             if (v) { resolved[account] = v; persistence.keychainReady.add(account) }
+          } catch {
+            // A denied item must not discard the other resolved values.
+            console.error('[yaam] keychain item unavailable')
           }
-          if (Object.keys(resolved).length) dispatch(s => applyResolvedSecrets(s, resolved))
-        } catch (e) {
-          console.error('[yaam] keychain resolve failed:', e)
         }
+        if (Object.keys(resolved).length) dispatch(s => applyResolvedSecrets(s, resolved))
       }
       // restored state is fully applied — enable saves, mark the runtime ready
       // (unless restoration hard-failed above), then connect integrations. Gating

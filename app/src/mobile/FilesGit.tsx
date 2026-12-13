@@ -7,10 +7,13 @@ import { Markdown } from '../components/Markdown'
 import { CodeLines, DiffLines, IMG_MIME, MEDIA_MIME, isMarkdown, isWorkbook, viewKind } from '../shared/file-preview'
 import { renderWorkbook } from '../shared/office-render'
 import type { OfficeRender } from '../shared/office-render'
+import { unifiedLineNumbers } from '../domains/session/review-comments'
+import { useMobileSelector } from './store'
 import { rpc } from './api'
 import { useHeadWindow } from './Windowed'
 
 interface FsEntry { name: string; path: string; isDir: boolean }
+interface PhoneStatus { root: string; branch: string; files: GitFile[]; repositories?: string[] }
 interface GitFile { path: string; status: string; index: string; work: string }
 
 function Crumbs({ root, path, onGo }: { root: string; path: string; onGo: (p: string) => void }) {
@@ -51,12 +54,59 @@ function RichText({ name, text }: { name: string; text: string }) {
   )
 }
 
-function WindowedDiff({ diff, name }: { diff: string; name: string }) {
+interface ReviewTarget { workspace: string; id: string; connection?: string; turnId?: number; ready: boolean }
+
+function WindowedDiff({ diff, name, target, root, staged }: {
+  diff: string; name: string; target?: ReviewTarget; root: string; staged: boolean
+}) {
+  const online = useMobileSelector(s => s.online)
+  const [selection, setSelection] = useState<{ row: number; target: ReviewTarget }>()
+  const [comment, setComment] = useState('')
+  const [pending, setPending] = useState(false)
+  const [message, setMessage] = useState('')
+  const numbers = useMemo(() => unifiedLineNumbers(diff), [diff])
+  const stale = selection && (selection.target.connection !== target?.connection || selection.target.turnId !== target?.turnId ||
+    selection.target.workspace !== target?.workspace)
+  async function submit() {
+    if (!target?.ready || !selection || stale || pending || !online || !comment.trim()) return
+    const line = numbers[selection.row]
+    if (!line) return
+    const { id, workspace, connection, turnId } = target
+    setPending(true)
+    try {
+      const reply = await rpc<{ ok: boolean }>('rpc_gui', JSON.stringify({
+        action: 'review', id, workspace, connection, turnId, path: name, root, staged, ...line,
+        code: lines[selection.row].slice(1), text: comment,
+      }), 20_000)
+      if (!reply?.ok) throw new Error('No confirmation.')
+      setComment('')
+      setSelection(undefined)
+      setMessage('Sent to agent. Open Conversation to follow up.')
+    } catch (e) {
+      setMessage((e instanceof Error ? e.message : 'No confirmation.') + ' Check the conversation before retrying.')
+    } finally { setPending(false) }
+  }
   const lines = useMemo(() => diff.split('\n'), [diff])
   const { slice, remaining, showMore, showAll } = useHeadWindow(lines, `${name}:${diff.length}`, 250, 300)
   return (
     <>
-      <DiffLines diff={slice.join('\n')} name={name} />
+      {target && <div className="meta">Tap a line number to comment · {staged ? 'Staged' : 'Working tree'}</div>}
+      {message && <div role="status" className="guinote">{message}</div>}
+      <DiffLines diff={slice.join('\n')} name={name}
+        gutter={i => {
+          const n = numbers[i]
+          return target && n && lines[i].length <= 4001 && <button className="back"
+            aria-label={'Comment on ' + n.side + ' line ' + n.line} disabled={pending || (!!selection && selection.row !== i)}
+            style={{ minWidth: 44, minHeight: 36, fontSize: 12, color: 'var(--accent)' }}
+            onClick={() => { setSelection({ row: i, target }); setMessage('') }}>{n.line}</button>
+        }}
+        below={i => selection?.row === i && <span className="guidraft" style={{ display: 'grid', gap: 6, whiteSpace: 'normal' }}>
+          <textarea aria-label="Review comment" rows={3} maxLength={2000} value={comment} disabled={pending} onChange={e => setComment(e.target.value)} />
+          {stale && <span>Turn changed. Recheck the line and select it again.</span>}
+          <button className="btn primary" disabled={pending || stale || !comment.trim() || !target?.ready || !online}
+            onClick={() => void submit()}>Send comment to agent</button>
+          <button className="btn ghost" disabled={pending} onClick={() => { setSelection(undefined); setComment('') }}>Cancel</button>
+        </span>} />
       {remaining > 0 && (
         <div className="btnrow" style={{ marginTop: 8 }}>
           <button className="btn ghost" onClick={showMore}>Show {Math.min(300, remaining)} more diff lines ({remaining} left)</button>
@@ -231,19 +281,25 @@ export function FilesBrowser({ root, onAttach }: {
 
 const STATUS_COLOR: Record<string, string> = { '??': 'var(--green)', A: 'var(--green)', M: 'var(--amber)', D: 'var(--red-soft)' }
 
-export function GitReview({ root }: { root: string }) {
-  const [status, setStatus] = useState<{ root: string; branch: string; files: GitFile[] } | null>(null)
-  const [diff, setDiff] = useState<{ path: string; text: string } | null>(null)
+export function GitReview({ root, target }: { root: string; target?: ReviewTarget }) {
+  const [status, setStatus] = useState<PhoneStatus | null>(null)
+  const [repositories, setRepositories] = useState<string[]>([])
+  const [diff, setDiff] = useState<{ root: string; path: string; text: string; staged: boolean } | null>(null)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const seqRef = useRef(0)
 
-  const load = useCallback(() => {
+  const load = useCallback((path = root) => {
     const seq = ++seqRef.current
     setBusy(true)
     setErr('')
-    rpc<{ root: string; branch: string; files: GitFile[] }>('rpc_git_status', root)
-      .then(r => { if (seq === seqRef.current) setStatus(r) })
+    rpc<PhoneStatus>('rpc_git_status', path)
+      .then(r => {
+        if (seq !== seqRef.current) return
+        if (path === root) setRepositories(r.repositories ?? [])
+        else if (r.root !== path) throw new Error('Repository changed. Refresh Changes.')
+        setStatus(r)
+      })
       .catch(e => { if (seq === seqRef.current) setErr(e instanceof Error ? e.message : String(e)) })
       .finally(() => { if (seq === seqRef.current) setBusy(false) })
   }, [root])
@@ -256,7 +312,7 @@ export function GitReview({ root }: { root: string }) {
     setBusy(true)
     setErr('')
     rpc<{ diff: string }>('rpc_git_diff', JSON.stringify({ root: status.root, path: f.path, staged }))
-      .then(r => { if (seq === seqRef.current) setDiff({ path: f.path, text: r.diff || '(no diff)' }) })
+      .then(r => { if (seq === seqRef.current) setDiff({ root: status.root, staged, path: f.path, text: r.diff || '(no diff)' }) })
       .catch(e => { if (seq === seqRef.current) setErr(e instanceof Error ? e.message : String(e)) })
       .finally(() => { if (seq === seqRef.current) setBusy(false) })
   }
@@ -268,18 +324,18 @@ export function GitReview({ root }: { root: string }) {
           <button className="back" onClick={() => setDiff(null)}>‹ Changes</button>
           <span className="name mono" style={{ fontSize: 12 }}>{diff.path}</span>
         </div>
-        <WindowedDiff diff={diff.text} name={diff.path} />
+        <WindowedDiff diff={diff.text} name={diff.path} target={target} root={diff.root} staged={diff.staged} />
       </div>
     )
   }
 
-  if (err) return <div className="warn">{err}</div>
+  if (err) return <div className="warn">{err} <button className="back" onClick={() => load()}>Reload Changes</button></div>
   if (!status) return <div className="empty">Loading…</div>
 
   const staged = status.files.filter(f => f.index !== ' ' && f.index !== '?')
   const unstaged = status.files.filter(f => f.work !== ' ')
   const row = (f: GitFile, isStaged: boolean) => (
-    <button key={`${isStaged}:${f.path}`} className="card slim" onClick={() => openDiff(f, isStaged)}>
+    <button key={`${isStaged}:${f.path}`} className="card slim" disabled={busy} onClick={() => openDiff(f, isStaged)}>
       <div className="row">
         <span className="mono" style={{ fontSize: 10, fontWeight: 700, color: STATUS_COLOR[f.status === '??' ? '??' : (isStaged ? f.index : f.work)] ?? 'var(--amber)', flexShrink: 0, width: 20 }}>
           {f.status === '??' ? 'NEW' : isStaged ? f.index : f.work}
@@ -291,9 +347,14 @@ export function GitReview({ root }: { root: string }) {
 
   return (
     <div>
+      {repositories.length > 1 && <select aria-label="Review repository" disabled={busy} value={status.root}
+        className="mono" style={{ width: '100%', minHeight: 44, marginBottom: 8 }}
+        onChange={e => load(e.target.value)}>
+        {repositories.map(repo => <option key={repo} value={repo}>{repo.slice(root.replace(/\/+$/, '').length + 1)}</option>)}
+      </select>}
       <div className="row" style={{ marginBottom: 8 }}>
-        <div className="meta mono" style={{ flex: 1, minWidth: 0 }}>{status.root} · ⎇ {status.branch || 'detached'}</div>
-        <button className="back" style={{ fontSize: 12 }} disabled={busy} onClick={load}>{busy ? '…' : '↻ Refresh'}</button>
+        <div className="meta mono" style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{status.root} · ⎇ {status.branch || 'detached'}</div>
+        <button className="back" style={{ fontSize: 12 }} disabled={busy} onClick={() => load(repositories.length ? status.root : root)}>{busy ? '…' : '↻ Refresh'}</button>
       </div>
       {busy && <div className="meta" style={{ marginBottom: 6 }}>Loading…</div>}
       <div className="section" style={{ marginTop: 4 }}>STAGED · {staged.length}</div>

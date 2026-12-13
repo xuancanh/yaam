@@ -1,3 +1,5 @@
+import { isSatelliteWindow } from './core/window-role'
+import { isTauri } from './infrastructure/native/base'
 import { AddonPopup } from './domains/addons/AddonPopup'
 import { lazy, Suspense } from 'react'
 import { ConductorProvider, useConductorSelector } from './store'
@@ -63,6 +65,10 @@ function MainArea() {
 
 /** Compose the persistent title bar, navigation, Master sidebar, and active view. */
 function Shell() {
+  const ready = useConductorSelector(s => s.satelliteReady)
+  if (isTauri && isSatelliteWindow() && !ready) return <div role="status" style={{ margin: 'auto', padding: 48 }}>
+    Connecting to workspace…<Toast />
+  </div>
   return (
     <div style={{ height: '100vh', width: '100vw', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       <TitleBar />

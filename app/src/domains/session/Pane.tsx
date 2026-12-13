@@ -18,6 +18,7 @@ import { GitPopup, GitWorkbench } from './GitPanel'
 import { onEnsureFilesPanel } from './open-file-bus'
 import { sessionFs } from './remote-native'
 import { SuggestionChips } from './SuggestionChips'
+import { GuiPane } from './GuiPane'
 import { TerminalPane } from './TerminalPane'
 import { QuickShell, disposeQuickShell, onQuickShellToggle } from './QuickShell'
 import { WorktreeMergeBar } from './WorktreeMergeBar'
@@ -329,21 +330,21 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
           <ContextMenu x={moreMenu.x} y={moreMenu.y} width={236} label={`More for ${agent.name}`} onClose={() => setMoreMenu(null)}>
             <MenuSection label="PANELS" first />
             {agent.kind !== 'chat' && <MenuToggle on={promptsOpen} icon={<Icon paths={PROMPTS_ICON} size={13} stroke={1.6} />} label="Quick prompts" onPick={() => { setMoreMenu(null); togglePrompts() }} />}
-            {agent.kind !== 'chat' && <MenuToggle on={flowOpen} icon={<Icon paths={FLOW_ICON} size={13} stroke={1.7} />} label="Flow timeline" onPick={() => { setMoreMenu(null); toggleFlow() }} />}
+            {!agent.acp && agent.kind !== 'chat' && <MenuToggle on={flowOpen} icon={<Icon paths={FLOW_ICON} size={13} stroke={1.7} />} label="Flow timeline" onPick={() => { setMoreMenu(null); toggleFlow() }} />}
             <MenuToggle on={historyOpen} icon={<Icon paths={ACTIVITY_ICON} size={14} stroke={1.7} />} label="Activity" onPick={() => { setMoreMenu(null); toggleHistory() }} />
             {panelIds.map(id => (
               <AddonMenuItem key={id} addonId={id} on={addonPanel?.addonId === id && !!panelAddon}
                 onPick={() => { setMoreMenu(null); if (addonPanel?.addonId === id && panelAddon) setAddonPanel(null); else openAddonPanelHere(id) }} />
             ))}
-            {agent.kind !== 'chat' && <MenuSection label="TERMINAL" />}
-            {agent.kind !== 'chat' && (
+            {!agent.acp && agent.kind !== 'chat' && <MenuSection label="TERMINAL" />}
+            {!agent.acp && agent.kind !== 'chat' && (
               <button role="menuitem" className="context-menu-item" onClick={() => { setMoreMenu(null); openTerminalSearch(agent.id) }}>
                 <Icon paths={['M11 5a6 6 0 100 12 6 6 0 000-12z', 'M15.5 15.5L20 20']} size={13} stroke={1.7} />
                 <span style={{ flex: 1 }}>Find in terminal</span>
                 <span className="mono" style={{ fontSize: 10, color: 'var(--dim)' }}>⌘F</span>
               </button>
             )}
-            {agent.kind !== 'chat' && (
+            {!agent.acp && agent.kind !== 'chat' && (
               <button role="menuitem" className="context-menu-item" title="Full reset of the display and scrollback (fixes a corrupted pane; a live TUI repaints with Ctrl+L)" onClick={() => { setMoreMenu(null); refreshTerminal(agent.id) }}>
                 <Icon paths={['M21 12a9 9 0 11-2.6-6.4', 'M21 4v5h-5']} size={13} stroke={1.8} />
                 Clear terminal
@@ -362,11 +363,11 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
         )}
         <div style={SEP} />
         {agent.kind !== 'chat' && (agent.status === 'idle' || agent.status === 'error') && (
-          <button className="icon-btn" title="Resume session" style={{ width: 27, height: 27, borderRadius: 7, color: 'var(--green)' }} onClick={e => { e.stopPropagation(); resume(agent.id) }}>
+          <button className="icon-btn" title={agent.acp && !agent.acpCanResume ? "Start a fresh GUI session" : "Resume session"} style={{ width: 27, height: 27, borderRadius: 7, color: 'var(--green)' }} onClick={e => { e.stopPropagation(); resume(agent.id) }}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5l11 7-11 7z" /></svg>
           </button>
         )}
-        {agent.kind === 'real' && agent.status === 'running' && (
+        {agent.kind === 'real' && (agent.status === 'running' || (agent.acp && agent.status === 'needs')) && (
           <button className="icon-btn" title="Stop session" style={{ width: 27, height: 27, borderRadius: 7, color: 'var(--red-soft)' }} onClick={e => { e.stopPropagation(); stopSession(agent.id) }}>
             <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
           </button>
@@ -418,7 +419,7 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
         )
         const gitPanel = gitOpen && agent.cwd && (
           <>
-            <DockStrip label="CHANGES" dock={gitDock} onDock={setDock} onPopup={() => setGitPopup(true)} onClose={closeGit} full={panelFull} onToggleFull={toggleFull} />
+            <DockStrip label={agent.worktree ? "WORKTREE CHANGES" : "WORKING TREE"} dock={gitDock} onDock={setDock} onPopup={() => setGitPopup(true)} onClose={closeGit} full={panelFull} onToggleFull={toggleFull} />
             <GitWorkbench
               agentId={agent.kind !== 'chat' && (agent.status === 'running' || agent.status === 'needs') ? agent.id : undefined}
               cwd={agent.cwd}
@@ -541,7 +542,11 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
                   <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
                     {agent.kind === 'chat'
                       ? <ChatPane agent={agent} active={active} />
-                      : <TerminalPane agent={agent} active={active} />}
+                      : agent.acp
+                        ? <GuiPane key={agent.id} agent={agent} active={active} changesOpen={gitOpen}
+                            openShell={shellOpen ? undefined : toggleShell}
+                            toggleChanges={() => setGitOpen(v => { gitOpenCache.set(agent.id, !v); return !v })} />
+                        : <TerminalPane agent={agent} active={active} />}
                   </div>
                 )}
                 {full && leftPanels.length > 0 && rightPanels.length > 0 &&

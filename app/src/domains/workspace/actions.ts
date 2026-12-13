@@ -5,6 +5,7 @@ import { useMemo } from 'react'
 import type { MutableRefObject } from 'react'
 import type { AppState } from '../../core/types'
 import type { Agent, ArchivedWorkspace, WorkspaceData } from '../../core/entities'
+import { pausedSession } from '../../core/session-record'
 import { mkId } from '../../shared/id'
 import { moveSessionIn, scopedFromState, switchWorkspaceIn } from './state'
 import { nextAttention } from '../session/attention-rollup'
@@ -69,8 +70,14 @@ export function createWorkspaceActions(ctx: WorkspaceActionsCtx): WorkspaceActio
 
   // Stop and fully dispose every session in a workspace (used by both archive
   // and permanent delete): kill the child process and drop all runtime state.
-  const killWorkspaceSessions = (agents: Agent[]) => {
+  const killWorkspaceSessions = (agents: Agent[], archiving = false) => {
     for (const a of agents) {
+      if (a.acp) {
+        void port.acpStop(a.id, a.acpLive?.connection).catch(() => {})
+        ctx.disposeSessionRuntime(a.id)
+        if (!archiving) void port.removeSession(a.id).catch(() => {})
+        continue
+      }
       ctx.markUserStopped(a.id)
       // Detached sessions keep a real process alive BEYOND the managed PTY, so a
       // plain killSession would only drop the attach client and orphan it:
@@ -81,7 +88,7 @@ export function createWorkspaceActions(ctx: WorkspaceActionsCtx): WorkspaceActio
       else if (a.detached && a.machine) void execCommand(killRemote(a.machine, a.id))
       port.killSession(a.id).catch(() => {})
       ctx.disposeSessionRuntime(a.id)
-      port.removeSession(a.id).catch(() => {})
+      if (!archiving) void port.removeSession(a.id).catch(() => {})
     }
   }
 
@@ -178,7 +185,11 @@ export function createWorkspaceActions(ctx: WorkspaceActionsCtx): WorkspaceActio
       const s0 = stateRef.current
       const detached0 = s0.detachedWorkspaces ?? []
       const name = s0.workspaces.find(w => w.id === id)?.name ?? 'Workspace'
-      if (detached0.includes(id)) { void openWorkspaceWindow(id, name); return }
+      const open = () => openWorkspaceWindow(id, name).catch(error => {
+        dispatch(s => ({ ...s, detachedWorkspaces: (s.detachedWorkspaces ?? []).filter(w => w !== id) }))
+        flash('Could not open workspace window · ' + String(error))
+      })
+      if (detached0.includes(id)) { void open(); return }
       if (s0.workspaces.length <= 1) { flash('Keep at least one workspace in this window'); return }
       // if it's the active workspace, switch away first so main stashes it into
       // workspaceData and stops rendering it — one window per workspace
@@ -203,7 +214,7 @@ export function createWorkspaceActions(ctx: WorkspaceActionsCtx): WorkspaceActio
       for (const a of s0.agents) {
         if ((a.workspaceId ?? s0.activeWorkspace) === id) port.disposeTerminal(a.id)
       }
-      void openWorkspaceWindow(id, name)
+      void open()
       flash(`Opened “${name}” in a new window`)
     },
 
@@ -254,7 +265,7 @@ export function createWorkspaceActions(ctx: WorkspaceActionsCtx): WorkspaceActio
       // session — running AND detached — before stashing the state
       if ((s0.detachedWorkspaces ?? []).includes(id)) void closeWorkspaceWindow(id)
       if (s0.activeWorkspace === id) ctx.abortMaster()
-      killWorkspaceSessions(s0.agents.filter(a => a.workspaceId === id))
+      killWorkspaceSessions(s0.agents.filter(a => a.workspaceId === id), true)
       withFallbackReplay(() => {
         dispatch(s => {
           const ws = s.workspaces.find(w => w.id === id)
@@ -263,7 +274,7 @@ export function createWorkspaceActions(ctx: WorkspaceActionsCtx): WorkspaceActio
           // already stashed in workspaceData
           const data = s.activeWorkspace === id ? scopedFromState(s) : (s.workspaceData[id] ?? scopedFromState(s))
           // stored sessions are paused snapshots — their processes are now dead
-          const agents = s.agents.filter(a => a.workspaceId === id).map(a => ({ ...a, status: 'idle' as const, responding: false }))
+          const agents = s.agents.filter(a => a.workspaceId === id).map(pausedSession)
           let next = s
           if (s.activeWorkspace === id) {
             const fallback = s.workspaces.find(w => w.id !== id && !(s.detachedWorkspaces ?? []).includes(w.id))
@@ -295,7 +306,7 @@ export function createWorkspaceActions(ctx: WorkspaceActionsCtx): WorkspaceActio
         ...s,
         workspaces: s.workspaces.some(w => w.id === id) ? s.workspaces : [...s.workspaces, entry.workspace],
         workspaceData: { ...s.workspaceData, [id]: entry.data },
-        agents: [...s.agents.filter(a => a.workspaceId !== id), ...entry.agents],
+        agents: [...s.agents.filter(a => a.workspaceId !== id), ...(entry.agents ?? []).map(pausedSession)],
         archivedWorkspaces: (s.archivedWorkspaces ?? []).filter(a => a.workspace.id !== id),
       }))
       flash(`Workspace “${entry.workspace.name.slice(0, 40)}” restored`)
@@ -320,6 +331,11 @@ export function createWorkspaceActions(ctx: WorkspaceActionsCtx): WorkspaceActio
     },
 
     deleteArchivedWorkspace: id => {
+      const s = stateRef.current
+      const entry = (s.archivedWorkspaces ?? []).find(a => a.workspace.id === id)
+      for (const agent of entry?.agents ?? []) {
+        if (!s.agents.some(a => a.id === agent.id)) void port.removeSession(agent.id).catch(() => {})
+      }
       dispatch(s => ({
         ...s,
         archivedWorkspaces: (s.archivedWorkspaces ?? []).filter(a => a.workspace.id !== id),
@@ -334,6 +350,8 @@ export function createWorkspaceActions(ctx: WorkspaceActionsCtx): WorkspaceActio
  *  a plain sync keeps it detached. The workspace's own sessions are replaced with
  *  the satellite's copy; sessions in other workspaces are untouched. */
 function mergeWorkspaceSlice(s: AppState, id: string, data: WorkspaceData | undefined, agents: Agent[] | undefined, keepDetached: boolean): AppState {
+  // A final sync can arrive after archive, delete or a prior reattachment.
+  if (!s.detachedWorkspaces?.includes(id)) return s
   // Master notes for a spun-out workspace queue here in main (the satellite
   // runs no Master); the satellite's slice always carries none, so keep ours
   // or every sync wiped them

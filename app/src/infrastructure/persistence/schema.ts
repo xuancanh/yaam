@@ -1,7 +1,7 @@
 // Persisted-state schema: version stamp and the selectors that project the
 // live AppState into its on-disk partitions (main blob + per-session files).
-import type { AppState, MainPartition, SessionRecord, WorkspaceData } from '../../core/types'
-import { SESSION_RUNTIME_KEYS } from '../../core/types'
+import type { AppState, MainPartition, WorkspaceData } from '../../core/types'
+import { pausedArchive, sessionRecord } from '../../core/session-record'
 
 /** Bumped when the persisted shape changes in a way hydration must know about.
  *  Hydration stays defensive per-field, so most additions don't require a bump. */
@@ -11,9 +11,7 @@ export const SCHEMA_VERSION = 1
  *  (capped). The SessionRuntimeState keys (status, escReason) are dropped —
  *  hydration always restores sessions as idle. Written to `sessions/<id>.json`. */
 export function selectSession(a: AppState['agents'][number]) {
-  const durable = { ...a } as Partial<Record<keyof typeof a, unknown>>
-  for (const k of SESSION_RUNTIME_KEYS) delete durable[k]
-  return { schemaVersion: SCHEMA_VERSION, agent: { ...(durable as SessionRecord), log: a.log.slice(-200) } }
+  return { schemaVersion: SCHEMA_VERSION, agent: sessionRecord(a) }
 }
 
 // Same caps as the active workspace's flat fields. Background workspace slices
@@ -52,14 +50,14 @@ export function selectMainState(s: AppState): MainPartition {
     toolsCatalog: s.toolsCatalog,
     agentTypes: s.agentTypes,
     templates: s.templates,
-    mcpServers: s.mcpServers,
+    mcpServers: (s.mcpServers ?? []).map(server => ({ ...server, toolCount: undefined, lastError: undefined })),
     skills: s.skills,
     skillRegistries: s.skillRegistries,
     chatAgentTypes: s.chatAgentTypes,
     workspaces: s.workspaces,
     activeWorkspace: s.activeWorkspace,
     workspaceData: trimWorkspaceData(s.workspaceData),
-    archivedWorkspaces: s.archivedWorkspaces ?? [],
+    archivedWorkspaces: (s.archivedWorkspaces ?? []).map(pausedArchive),
     groups: s.groups,
     activeGroup: s.activeGroup,
     minimizedIds: s.minimizedIds,

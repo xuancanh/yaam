@@ -26,7 +26,7 @@ function fakePort(over: Partial<SessionProcessPort> = {}): SessionProcessPort {
     removeSession: vi.fn(async () => {}),
     writeSession: vi.fn(async () => {}),
     sendLine: vi.fn(),
-    detectCliSession: vi.fn(async () => null), hooksInfo: vi.fn(async () => null), installKiroHooks: vi.fn(async () => {}), watchTranscript: vi.fn(async () => {}), claudeTranscriptExists: vi.fn(async () => true), unwatchTranscript: vi.fn(async () => {}), freePort: vi.fn(async () => null), watchOpencode: vi.fn(async () => {}), unwatchOpencode: vi.fn(async () => {}), acpStart: vi.fn(async () => {}), acpCancel: vi.fn(async () => {}), acpStop: vi.fn(async () => {}),
+    detectCliSession: vi.fn(async () => null), hooksInfo: vi.fn(async () => null), installKiroHooks: vi.fn(async () => {}), watchTranscript: vi.fn(async () => {}), claudeTranscriptExists: vi.fn(async () => true), unwatchTranscript: vi.fn(async () => {}), freePort: vi.fn(async () => null), watchOpencode: vi.fn(async () => {}), unwatchOpencode: vi.fn(async () => {}), acpPrompt: vi.fn(async () => {}), acpStart: vi.fn(async () => {}), acpCancel: vi.fn(async () => {}), acpStop: vi.fn(async () => {}),
     createWorktree: vi.fn(async () => { throw new Error('no worktrees in tests') }),
     sandboxWrapper: vi.fn(async () => "sandbox-exec -f '/fake.sb'"),
     detachedSpawn: vi.fn(async () => 'attach-cmd'),
@@ -74,6 +74,14 @@ const get = (id: string) => useAppStore.getState().agents.find(a => a.id === id)
 beforeEach(() => seed([agent()]))
 
 describe('createSessionActions', () => {
+  it('protects a live fork inside the parent worktree during merge and discard', async () => {
+    seed([agent({ status: 'idle', cwd: '/wt/repo', worktree: { root: '/wt', base: '/repo', workdir: '/wt/repo' } }),
+      agent({ id: 'child', name: 'Branch', acp: true, cwd: '/wt/repo' })])
+    const actions = createSessionActions(ctx(fakePort()))
+    expect(await actions.mergeSessionWorktree('a1')).toContain('Branch')
+    expect(await actions.discardSessionWorktree('a1')).toContain('Branch')
+  })
+
   it('archiveSession kills a running session, disposes its runtime, and archives it', () => {
     const port = fakePort()
     const c = ctx(port)
@@ -338,4 +346,66 @@ describe('createSessionActions', () => {
     actions.adoptExternalSession('claude', 'ext-uuid-1', '/repo/x')
     expect(useAppStore.getState().agents.filter(a => a.cliSessionId === 'ext-uuid-1')).toHaveLength(1)
   })
+})
+
+describe('GUI session lifecycle', () => {
+  it('rebuilds the sandbox on restart and clears stale requests', async () => {
+    seed([agent({ acp: true, cmd: 'codex-acp', status: 'idle', sandbox: {}, acpLive: { ready: true, busy: true } })])
+    const port = fakePort()
+    createSessionActions(ctx(port)).resume('a1')
+    await flush()
+    expect(port.acpStart).toHaveBeenCalledWith('a1', "sandbox-exec -f '/fake.sb' /bin/sh -c 'codex-acp'", '/repo', 'zsh', { connection: expect.any(String) })
+    expect(get('a1')?.acpLive?.ready).toBeFalsy()
+    expect(port.spawnSession).not.toHaveBeenCalled()
+  })
+
+  it('retains a failed draft and reports the send failure without logging success', async () => {
+    seed([agent({ acp: true, acpLive: { ready: true }, acpDraft: 'keep me' })])
+    const port = fakePort({ acpPrompt: vi.fn(async () => { throw new Error('busy') }) })
+    expect(await createSessionActions(ctx(port)).sendPrompt('a1', 'keep me')).toBe(false)
+    expect(get('a1')).toMatchObject({ acpDraft: 'keep me', acpLive: { error: 'Error: busy' } })
+    expect(get('a1')?.log).toHaveLength(1)
+  })
+})
+
+describe('GUI recovery', () => {
+  it.each([false, true])('preserves the provider id until ready, fresh = %s', async fresh => {
+    seed([agent({ acp: true, status: 'idle', cmd: 'codex app-server', typeId: 'codex-app-server', cliSessionId: 'thread', acpCanResume: true })])
+    const port = fakePort()
+    createSessionActions(ctx(port)).resume('a1', fresh)
+    await flush()
+    expect(port.acpStart).toHaveBeenCalledWith('a1', 'codex app-server', '/repo', 'zsh', { connection: get('a1')?.acpLive?.connection, codex: true, resume: fresh ? undefined : 'thread' })
+    expect(get('a1')?.cliSessionId).toBe('thread')
+    expect(port.attachTerminal).not.toHaveBeenCalled()
+  })
+})
+
+it('replaces a failed GUI command without handing the old thread to a new program', async () => {
+  seed([agent({ acp: true, cmd: 'missing', status: 'error', acpDraft: 'keep this', sandbox: {}, acpCanResume: true,
+    cliSessionId: 'old-thread', acpLive: { connection: 'old', error: 'missing' } })])
+  const port = fakePort()
+  const actions = createSessionActions(ctx(port))
+  actions.resume('a1', false, undefined, 'other')
+  actions.resume('a1', true, undefined, ' ')
+  expect(port.acpStart).not.toHaveBeenCalled()
+  actions.resume('a1', true, undefined, ' corrected acp ')
+  await flush()
+  const current = get('a1')!
+  expect(current).toMatchObject({ cmd: 'corrected acp', acpCanResume: false, acpDraft: 'keep this', status: 'running' })
+  expect(current.cliSessionId).toBeUndefined()
+  expect(current.acpLive?.connection).not.toBe('old')
+  expect(port.acpStart).toHaveBeenCalledWith('a1', "sandbox-exec -f '/fake.sb' /bin/sh -c 'corrected acp'", '/repo', 'zsh',
+    { connection: current.acpLive?.connection })
+  expect(port.acpPrompt).not.toHaveBeenCalled()
+})
+
+it('carries interrupted text through restart without queuing it for the new agent', async () => {
+  const interruptedQueue = [{ text: 'unsent', hadContext: false, uncertain: false }]
+  seed([agent({ acp: true, cmd: 'codex-acp', status: 'idle', acpLive: { interruptedQueue } })])
+  const port = fakePort()
+  createSessionActions(ctx(port)).resume('a1')
+  await flush()
+  expect(get('a1')?.acpLive?.interruptedQueue).toEqual(interruptedQueue)
+  expect(get('a1')?.acpLive?.queue).toBeUndefined()
+  expect(port.acpPrompt).not.toHaveBeenCalled()
 })

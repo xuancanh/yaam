@@ -8,6 +8,7 @@ import { useActions, useConductorSelector, shallowEqual } from '../../store'
 import { ACCENT, hexToRgba } from '../../core/data'
 import type { Message } from '../../core/types'
 import { IC, Icon, MasterMark } from '../../components/ui'
+import { deliverAcpAnswer } from '../session/acp-events'
 import { Markdown } from '../../components/Markdown'
 
 /** Render a Master routing decision with its target session context. */
@@ -49,7 +50,17 @@ function RouteCard({ msg }: { msg: Message }) {
  *  (Mission Control: put it on stage; sidebar: open it in the Work view). */
 function EscalateCard({ msg, onFocusSession, focusLabel }: { msg: Message; onFocusSession?: (id: string) => void; focusLabel?: string }) {
   const { approve, deny, answerPrompt } = useActions()
-  const esc = msg.esc!
+  const original = msg.esc!
+  const currentRequest = useConductorSelector(s => original.guiRequest == null ? undefined :
+    s.agents.find(a => a.id === msg.escFor)?.acpLive?.pending?.[0]?.requestId)
+  const esc = !original.resolved && original.guiRequest != null && currentRequest !== original.guiRequest
+    ? { ...original, resolved: true, choice: 'Request expired' } : original
+  const answer = (choice: number | 'approve' | 'deny') => {
+    if (esc.guiRequest != null) deliverAcpAnswer(msg.escFor!, choice, esc.guiRequest)
+    else if (choice === 'approve') approve(msg.escFor!)
+    else if (choice === 'deny') deny(msg.escFor!)
+    else answerPrompt(msg.escFor!, choice)
+  }
   const decisionColor = esc.decision === 'denied' ? 'var(--red-soft)' : 'var(--green)'
   const hasOptions = Boolean(esc.options?.length)
   return (
@@ -89,20 +100,20 @@ function EscalateCard({ msg, onFocusSession, focusLabel }: { msg: Message; onFoc
               <button
                 key={o.num}
                 className="option-btn"
-                onClick={() => answerPrompt(msg.escFor!, o.num)}
+                onClick={() => answer(o.num)}
               >
                 <span className="mono" style={{ color: 'var(--accent)', flexShrink: 0 }}>{o.num}.</span>
                 <span style={{ flex: 1, textAlign: 'left' }}>{o.label}</span>
               </button>
             ))}
-            <button className="deny-btn" style={{ padding: 7, fontSize: 12 }} onClick={() => deny(msg.escFor!)}>
-              Dismiss (Esc)
+            <button className="deny-btn" style={{ padding: 7, fontSize: 12 }} onClick={() => answer('deny')}>
+              {esc.guiRequest != null ? 'Deny request' : 'Dismiss (Esc)'}
             </button>
           </div>
         ) : (
           <div style={{ display: 'flex', gap: 8 }}>
-            <button className="approve-btn" style={{ flex: 1, padding: 8 }} onClick={() => approve(msg.escFor!)}>Approve &amp; resume</button>
-            <button className="deny-btn" style={{ flex: 1, padding: 8 }} onClick={() => deny(msg.escFor!)}>Deny</button>
+            <button className="approve-btn" style={{ flex: 1, padding: 8 }} onClick={() => answer('approve')}>Approve &amp; resume</button>
+            <button className="deny-btn" style={{ flex: 1, padding: 8 }} onClick={() => answer('deny')}>Deny</button>
           </div>
         )
       ) : (
@@ -224,6 +235,9 @@ function MessageRow({ msg, onFocusSession, focusLabel }: { msg: Message; onFocus
         borderRadius: '12px 12px 3px 12px', padding: '9px 12px', fontSize: 13, lineHeight: 1.5, color: 'var(--text)',
       }}>
         <Markdown text={msg.text ?? ''} />
+        {msg.guiDelegation?.state === 'interrupted' && <div role="status" style={{ fontSize: 12, color: 'var(--amber)' }}>
+          Interrupted · Check the session before retrying in Projects.
+        </div>}
       </div>
     )
   }

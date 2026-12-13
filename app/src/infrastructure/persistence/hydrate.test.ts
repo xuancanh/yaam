@@ -6,6 +6,23 @@ import type { PersistedState } from '../../core/types'
 const seed = () => seedState()
 
 describe('buildHydration', () => {
+  it('marks unfinished Master handoffs interrupted in both active and background workspaces', () => {
+    const message = { id: 'request', role: 'you', kind: 'text', text: 'Review',
+      guiDelegation: { session: 's', task: 'Review', state: 'pending' } }
+    const p = { messages: [message], workspaceData: { other: { messages: [message] } } } as unknown as Partial<PersistedState>
+    const { next } = buildHydration(p, seed())
+    expect(next.messages[0].guiDelegation?.state).toBe('interrupted')
+    expect(next.workspaceData.other?.messages[0].guiDelegation?.state).toBe('interrupted')
+  })
+
+  it('ignores leftover individual files after an interrupted workspace archive', () => {
+    const a = { id: 'gui', kind: 'real', cmd: 'agent', acp: true, acpLive: { ready: true } }
+    const p = { agents: [a], archivedWorkspaces: [{ agents: [a] }] } as unknown as Partial<PersistedState>
+    const { next, restoredAgents } = buildHydration(p, seed())
+    expect(restoredAgents).toEqual([])
+    expect(next.archivedWorkspaces[0].agents[0].acpLive).toBeUndefined()
+  })
+
   it('falls back to a default workspace when none are persisted', () => {
     const { next } = buildHydration({}, seed())
     expect(next.workspaces).toEqual([{ id: 'ws-default', name: 'Default' }])
@@ -116,4 +133,15 @@ describe('buildHydration', () => {
     expect(addons.find(a => a.id === 'addon')?.granted).toEqual(['state:read', 'ui', 'storage'])
     expect(addons.find(a => a.id === 'explicit')?.granted).toEqual(['http'])
   })
+})
+
+it('expires pending GUI decisions on hydration while preserving draft and provider identity', () => {
+  const p = {
+    agents: [{ id: 'gui', kind: 'real', cmd: 'dsh --profile acp', acp: true, cliSessionId: 'sid', acpDraft: 'draft', acpLive: { ready: true } }],
+    messages: [{ escFor: 'gui', esc: { resolved: false, guiRequest: 2 } }],
+  } as unknown as Partial<PersistedState>
+  const { next } = buildHydration(p, seed())
+  expect(next.agents[0]).toMatchObject({ status: 'idle', acpDraft: 'draft', cliSessionId: 'sid' })
+  expect(next.agents[0].acpLive).toBeUndefined()
+  expect(next.messages[0].esc?.resolved).toBe(true)
 })

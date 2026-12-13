@@ -49,7 +49,7 @@ export function shallowEqual<T>(a: T, b: T): boolean {
 // Agent fields that churn with terminal output and chat streaming: `log`,
 // `used`, `cost` every 100ms while a session prints, `chatLog` every frame of a
 // chat stream, `chatComposer` on every chat keystroke.
-const OUTPUT_FIELDS = new Set(['log', 'used', 'cost', 'usageVersion', 'chatLog', 'chatComposer', 'chatTurns'])
+const OUTPUT_FIELDS = new Set(['log', 'used', 'cost', 'usageVersion', 'chatLog', 'chatComposer', 'chatTurns', 'acpLive', 'acpFeed', 'acpDraft'])
 
 /** Equality for an `agents` array that ignores output churn: equal when every
  *  agent is unchanged apart from its output fields. For surfaces that show

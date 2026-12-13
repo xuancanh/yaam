@@ -19,7 +19,7 @@ function mcpStatus(m: McpServer): { color: string; label: string } {
 }
 
 /** Spacious popup for one MCP server: transport fields, status, connect. */
-function McpDialog({ m, onClose }: { m: McpServer; onClose: () => void }) {
+export function McpDialog({ m, onClose }: { m: McpServer; onClose: () => void }) {
   const { updateMcpServer, removeMcpServer, connectMcpServer } = useActions()
   const stdio = m.transport === 'stdio'
   const st = mcpStatus(m)
@@ -31,7 +31,7 @@ function McpDialog({ m, onClose }: { m: McpServer; onClose: () => void }) {
         title={<EditableName name={m.name} onRename={name => updateMcpServer(m.id, { name })} fontSize={15} />}
         sub={<>{stdio ? 'stdio process' : 'streamable HTTP'} · {st.label} · changes save on blur & reconnect</>}
         actions={
-          <button className="open-btn" style={{ flex: 'none', padding: '5px 14px', fontSize: 12 }} onClick={() => { void connectMcpServer(m.id) }}>
+          <button className="open-btn" style={{ flex: 'none', padding: '5px 14px', fontSize: 12 }} disabled={!m.enabled} onClick={() => { void connectMcpServer(m.id) }}>
             {m.toolCount !== undefined ? 'Reconnect' : 'Connect'}
           </button>
         }
@@ -51,6 +51,7 @@ function McpDialog({ m, onClose }: { m: McpServer; onClose: () => void }) {
           <>
             <DialogField label="COMMAND" hint="executable + arguments, spawned as a local process">
               <DraftInput
+                aria-label="MCP command"
                 value={`${m.command ?? ''} ${(m.args ?? []).join(' ')}`.trim()}
                 onCommit={v => {
                   const parts = v.trim().split(/\s+/)
@@ -62,6 +63,7 @@ function McpDialog({ m, onClose }: { m: McpServer; onClose: () => void }) {
             </DialogField>
             <DialogField label="ENVIRONMENT" hint="one KEY=value per line (tokens etc.)">
               <DraftTextarea
+                aria-label="MCP environment"
                 value={m.env ?? ''}
                 onCommit={v => updateMcpServer(m.id, { env: v })}
                 placeholder={'GITHUB_PERSONAL_ACCESS_TOKEN=ghp_…'}
@@ -82,6 +84,7 @@ function McpDialog({ m, onClose }: { m: McpServer; onClose: () => void }) {
           <>
             <DialogField label="URL" hint="endpoint implementing MCP streamable HTTP">
               <DraftInput
+                aria-label="MCP URL"
                 value={m.url}
                 onCommit={v => { if (v.trim()) updateMcpServer(m.id, { url: v.trim() }) }}
                 placeholder="https://…/mcp"
@@ -90,6 +93,7 @@ function McpDialog({ m, onClose }: { m: McpServer; onClose: () => void }) {
             </DialogField>
             <DialogField label="HEADERS" hint='one "KEY: value" per line (auth tokens etc.)'>
               <DraftTextarea
+                aria-label="MCP request headers"
                 value={m.headers ?? ''}
                 onCommit={v => updateMcpServer(m.id, { headers: v })}
                 placeholder={'Authorization: Bearer sk-…'}
@@ -108,7 +112,7 @@ function McpDialog({ m, onClose }: { m: McpServer; onClose: () => void }) {
             <b style={{ color: 'var(--text)' }}>Enabled</b><br />
             <span style={{ color: 'var(--dim)' }}>its tools are offered to chat agents; disabling stops the process</span>
           </div>
-          <Switch on={m.enabled} onToggle={() => updateMcpServer(m.id, { enabled: !m.enabled })} />
+          <Switch label={'Enable ' + m.name} on={m.enabled} onToggle={() => updateMcpServer(m.id, { enabled: !m.enabled })} />
         </div>
       </div>
 
@@ -148,10 +152,10 @@ function McpServerRow({ m, onOpen }: { m: McpServer; onOpen: () => void }) {
           {m.lastError ?? detail}
         </div>
       </div>
-      <button className="open-btn" style={{ flex: 'none', padding: '4px 11px', fontSize: 11.5 }} onClick={() => { void connectMcpServer(m.id) }}>
+      <button className="open-btn" style={{ flex: 'none', padding: '4px 11px', fontSize: 11.5 }} disabled={!m.enabled} onClick={() => { void connectMcpServer(m.id) }}>
         {m.toolCount !== undefined ? 'Reconnect' : 'Connect'}
       </button>
-      <Switch on={m.enabled} onToggle={() => updateMcpServer(m.id, { enabled: !m.enabled })} />
+      <Switch label={'Enable ' + m.name} on={m.enabled} onToggle={() => updateMcpServer(m.id, { enabled: !m.enabled })} />
     </div>
   )
 }

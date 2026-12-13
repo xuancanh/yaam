@@ -6,7 +6,7 @@
 export type ExitOutcome = 'stopped' | 'failed' | 'completed' | 'exited'
 
 export interface SessionExit {
-  /** stopped = user pressed ■; failed = non-zero exit; completed = clean one-shot;
+  /** stopped = user pressed ■; failed = non-zero exit or interrupted GUI; completed = clean one-shot;
    *  exited = clean exit of an interactive session. */
   outcome: ExitOutcome
   /** error status for the card/session (a user stop is never a failure). */
@@ -26,10 +26,11 @@ export function classifyExit(input: {
   ephemeral: boolean
   autoArchive: boolean
   hasTask: boolean
+  interruptedGui?: boolean
 }): SessionExit {
   const { userStopped, code, ephemeral, hasTask } = input
-  // a non-zero, non-null exit code is a failure — unless the user stopped it
-  const failed = !userStopped && code !== 0 && code !== null
+  // A GUI peer may exit cleanly or be killed by the startup watchdog without completing the handshake or turn.
+  const failed = !userStopped && (!!input.interruptedGui || (code !== 0 && code !== null))
   const outcome: ExitOutcome = userStopped ? 'stopped'
     : failed ? 'failed'
     : ephemeral ? 'completed'

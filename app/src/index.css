@@ -979,3 +979,5 @@ button {
 /* review comments: the "+" gutter button appears on hover of a diff line */
 .diff-line .diff-comment-btn { opacity: 0; transition: opacity .1s; }
 .diff-line:hover .diff-comment-btn { opacity: 1; }
+
+.gui-surface { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; }

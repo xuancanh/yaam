@@ -14,6 +14,8 @@ import { humanizeCron } from '../schedules/cron'
 import { KEYMAP, sendLineToSession, wait } from '../session/command'
 import { PERM_ORDER, SHELLS } from '../../core/data'
 import { isAbortError } from '../../core/abort-registry'
+import { guiAgents } from '../session/gui-agents'
+import { guiTranscript } from '../session/acp-events'
 import * as native from '../../core/native'
 import { MEMORY_FILE_NAMES, formatHits, searchMemory, withMemoryAppend, wsMemory } from './assistant-memory'
 import { untrustedBlock } from '../../llm/untrusted'
@@ -47,7 +49,7 @@ export interface MasterCtx {
   makeAddonApi: (addonId: string) => AddonApi
   /** write a line to a session's PTY (routes through the shared command as the
    *  master actor); defaults to the direct PTY line when unwired */
-  sendLine?: (sid: string, text: string) => void
+  sendLine?: (sid: string, text: string) => void | Promise<void>
   /** flag + kill a session (routes through the shared stop_session command);
    *  defaults to the direct stop-flag + kill when unwired */
   stopLine?: (sid: string) => void
@@ -111,9 +113,18 @@ export async function runMasterLoop(ctx: MasterCtx, eventNote?: string) {
   }
 
   const exec: MasterExec = {
-    launchSession: (command, cwd, name, terminal) => {
+    launchSession: (command, cwd, name, terminal, guiAgent) => {
       const gated = catalogGate('launch_session')
       if (gated) return gated
+      if (guiAgent) {
+        if (terminal || !cwd.startsWith('/')) return 'GUI launch requires a local absolute folder and terminal=false'
+        const preset = guiAgents([]).find(t => t.id === guiAgent && t.model)
+        if (!preset) return 'Unknown GUI preset'
+        const id = ctx.launchSession(preset.model, cwd, name, preset.id)
+        if (!id) return 'GUI launch failed'
+        ctx.logEvent('route', id, 'Master launched GUI · ' + preset.name)
+        return 'Starting GUI session id=' + id + '. Use read_session to check readiness before sending.'
+      }
       const terminalShell = terminal ? stateRef.current.settings.shell || 'zsh' : undefined
       const effectiveCommand = terminalShell ? `${terminalShell} -l -i` : command
       const id = ctx.launchSession(effectiveCommand, cwd || '', name || (terminal ? terminalShell : undefined), undefined, undefined, { terminalShell })
@@ -127,8 +138,12 @@ export async function runMasterLoop(ctx: MasterCtx, eventNote?: string) {
       if (gated) return gated
       const agent = stateRef.current.agents.find(a => a.id === sid)
       if (!agent) return `no session with id ${sid}`
-      ctx.armResponseWatch(sid)
-      ;(ctx.sendLine ?? sendLineToSession)(sid, text)
+      if (!agent.acp) ctx.armResponseWatch(sid)
+      try {
+        if (ctx.sendLine) await ctx.sendLine(sid, text)
+        else if (agent.acp) return 'GUI delivery is unavailable in this window'
+        else sendLineToSession(sid, text)
+      } catch (err) { return 'Prompt was not delivered · ' + String(err) }
       dispatch(s => ({
         ...s,
         agents: s.agents.map(a => a.id === sid ? { ...a, log: a.log.concat([{ t: 'you', x: `[master] ${text}` }]) } : a),
@@ -146,6 +161,13 @@ export async function runMasterLoop(ctx: MasterCtx, eventNote?: string) {
       const parsed = choice === 'approve' || choice === 'deny' ? choice : Number.parseInt(choice, 10)
       if (typeof parsed === 'number' && (!Number.isInteger(parsed) || parsed < 1)) {
         return 'choice must be "approve", "deny", or an option number'
+      }
+      if (agent.acp) {
+        const request = agent.acpLive?.pending?.[0]
+        if (!request || request.sending) return 'No actionable request'
+        const kind = typeof parsed === 'number' ? request.options.find(o => o.num === parsed)?.kind : parsed
+        if (!kind || !['approve','deny','allow_once','reject_once'].includes(kind)) return 'This decision requires an explicit user selection'
+        if (kind === 'approve' && !request.options.some(o => o.kind === 'allow_once')) return 'No one-time approval available'
       }
       if (!ctx.answerLine) return 'answer_prompt is unavailable in this window'
       ctx.answerLine(sid, parsed)
@@ -169,6 +191,7 @@ export async function runMasterLoop(ctx: MasterCtx, eventNote?: string) {
       if (gated) return gated
       const agent = stateRef.current.agents.find(a => a.id === sid)
       if (!agent) return `no session with id ${sid}`
+      if (agent.acp) return 'GUI sessions accept send_to_session, answer_prompt or interrupt_session. There is no terminal.'
       if (!keys.length) return 'no keys given'
       for (const key of keys.slice(0, 12)) {
         const seq = KEYMAP[key.toLowerCase()] ?? (key.length === 1 ? key : null)
@@ -342,13 +365,17 @@ export async function runMasterLoop(ctx: MasterCtx, eventNote?: string) {
       const agent = stateRef.current.agents.find(a => a.id === sid)
       if (!agent) return `no session with id ${sid}`
       const n = Math.min(Math.max(lines ?? 40, 1), 120)
-      const tail = agent.log.slice(-n).map(l => l.x).join('\n')
+      const tail = agent.acp ? [agent.acpLive?.pending?.length ? 'Decision needed' : agent.acpLive?.busy ? 'Working'
+        : agent.acpLive?.ready ? 'Ready' : agent.status === 'running' ? 'Connecting' : 'Stopped', guiTranscript(agent, n)].join('\n') : agent.log.slice(-n).map(l => l.x).join('\n')
       return tail ? untrustedBlock(tail, agent.name) : '(no output yet)'
     },
     stopSession: sid => {
       const gated = catalogGate('stop_session') || sessionGate(sid, 'stop')
       if (gated) return gated
+      const agent = stateRef.current.agents.find(a => a.id === sid)
+      if (!agent) return 'Session unavailable'
       if (ctx.stopLine) ctx.stopLine(sid)
+      else if (agent.acp) void native.acpStop(sid, agent.acpLive?.connection).catch(() => {})
       else { ctx.userStoppedRef.current.add(sid); native.killSession(sid).catch(() => {}) }
       dispatch(s => ({
         ...s,
@@ -411,9 +438,15 @@ export async function runMasterLoop(ctx: MasterCtx, eventNote?: string) {
   while (pendingTurn) {
     const note = pendingTurn.note
     pendingTurn = null
+    const signal = ctx.signal?.()
+    const workspace = stateRef.current.activeWorkspace
+    const request = stateRef.current.messages.findLast(m => m.guiDelegation?.state === 'pending')
+    let answered = false
     try {
-      const { text, thinking } = await runMasterTurn(() => stateRef.current, exec, note, ctx.signal?.())
+      const { text, thinking } = await runMasterTurn(() => stateRef.current, exec, note, signal)
+      if (signal?.aborted || workspace !== stateRef.current.activeWorkspace) break
       if (text || thinking) {
+        answered = true
         dispatch(s => ({
           ...s,
           messages: s.messages.concat([{
@@ -425,7 +458,7 @@ export async function runMasterLoop(ctx: MasterCtx, eventNote?: string) {
       }
     } catch (e) {
       // the workspace was deleted mid-turn — stop quietly, don't post an error
-      if (isAbortError(e) || ctx.signal?.()?.aborted) { pendingTurn = null; break }
+      if (isAbortError(e) || signal?.aborted || workspace !== stateRef.current.activeWorkspace) { pendingTurn = null; break }
       dispatch(s => ({
         ...s,
         messages: s.messages.concat([{
@@ -433,6 +466,17 @@ export async function runMasterLoop(ctx: MasterCtx, eventNote?: string) {
           text: `Master error: ${e instanceof Error ? e.message : String(e)}`,
         }]),
       }))
+    } finally {
+      if (request) dispatch(s => {
+        const settle = (messages: AppState['messages']) => messages.map(m =>
+          m.id === request.id && m.guiDelegation?.state === 'pending'
+            ? { ...m, guiDelegation: { ...m.guiDelegation, state: answered ? 'answered' as const : 'interrupted' as const } }
+            : m)
+        if (s.activeWorkspace === workspace) return { ...s, messages: settle(s.messages) }
+        const background = s.workspaceData[workspace]
+        return background ? { ...s, workspaceData: { ...s.workspaceData,
+          [workspace]: { ...background, messages: settle(background.messages) } } } : s
+      })
     }
     const queued = ctx.masterQueued.current
     ctx.masterQueued.current = null

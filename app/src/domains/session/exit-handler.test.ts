@@ -45,6 +45,17 @@ function harness(seed: Partial<AppState>, opts: { locatedTask?: LocatedTask; use
 }
 
 describe('coordinateSessionExit', () => {
+  it('identifies an unsuccessful sandbox check during startup and retains the draft', () => {
+    const h = harness({ agents: [agent({ acp: true, sandbox: {}, acpDraft: 'keep me' })] })
+    h.run(94)
+    expect(h.state().agents[0]).toMatchObject({
+      status: 'error', acpDraft: 'keep me', acpLive: { error: expect.stringContaining('verify the write sandbox') },
+    })
+    const plain = harness({ agents: [agent({ acp: true })] })
+    plain.run(94)
+    expect(plain.state().agents[0].acpLive?.error).toContain('sign-in')
+  })
+
   it('every exit restores the terminal modes the dead process left behind', () => {
     // Ctrl+C exit — the TUI never restored the alt screen/mouse modes itself
     const h = harness({ agents: [agent()] })
@@ -73,6 +84,15 @@ describe('coordinateSessionExit', () => {
     expect(h.ports.notify).toHaveBeenCalledWith('done', expect.stringContaining('completed'), expect.any(String), 'a1')
     expect(h.ports.monitorEvent).toHaveBeenCalledOnce()
     expect(h.ports.fireAddonHook).toHaveBeenCalledWith('onSessionExit', expect.objectContaining({ sessionId: 'a1', code: 0 }))
+  })
+
+  it('a one-shot GUI session closed after its turn completes instead of reading as a user stop', () => {
+    const live = (finished: 'ok' | 'failed') => ({ ready: true, connection: 'c1', finished })
+    const ok = harness({ agents: [agent({ acp: true, ephemeral: true, acpLive: live('ok') })] }, { userStopped: true })
+    expect(ok.run(null).outcome).toBe('completed')
+    const failed = harness({ agents: [agent({ acp: true, ephemeral: true, acpLive: live('failed') })] }, { userStopped: true })
+    expect(failed.run(null).outcome).toBe('failed')
+    expect(failed.ports.takeUserStopped).toHaveBeenCalled()
   })
 
   it('a failed one-shot exit errors and never auto-archives', () => {
@@ -162,4 +182,46 @@ describe('coordinateSessionExit', () => {
     await Promise.resolve() // let the detect promise settle
     expect(h.state().agents[0].cliSessionId).toBe('resume-xyz')
   })
+})
+
+describe('GUI process interruption', () => {
+  it('ties GUI stop intent to the process even after a restart or window transfer', () => {
+    const agents = [agent({ acp: true, acpLive: { ready: true, busy: true } })]
+    const fresh = harness({ agents }, { userStopped: true })
+    const event = { id: 'a1', code: null, connection: 'fresh', userStopped: false }
+    expect(coordinateSessionExit(event, fresh.ports).outcome).toBe('failed')
+    const transferred = harness({ agents })
+    expect(coordinateSessionExit({ ...event, userStopped: true }, transferred.ports).outcome).toBe('stopped')
+  })
+
+  it('reports the watchdog timeout as a failed launch with an unsent draft', () => {
+    const h = harness({ agents: [agent({ acp: true, acpDraft: 'unchanged', acpLive: { error: 'No GUI session after 60s.' } })] })
+    expect(h.run(null).outcome).toBe('failed')
+    expect(h.state().agents[0]).toMatchObject({ status: 'error', acpDraft: 'unchanged', acpLive: { error: 'No GUI session after 60s.' } })
+    expect(h.ports.notify).toHaveBeenCalledWith('escalate', expect.anything(), expect.stringContaining('exited before connecting'), expect.anything())
+  })
+
+  it('treats a peer that exits successfully during a turn as interrupted unless stopped by the user', () => {
+    const running = agent({ acp: true, acpLive: { ready: true, busy: true } })
+    const h = harness({ agents: [running] })
+    expect(h.run(0).failed).toBe(true)
+    expect(h.state().agents[0].acpLive?.error).toContain('disconnected')
+    const stopped = harness({ agents: [running] }, { userStopped: true })
+    expect(stopped.run(null).outcome).toBe('stopped')
+    expect(stopped.state().agents[0].acpLive?.error).toBeUndefined()
+  })
+})
+
+it('retains interrupted queue text without live context, approval or sharing state', () => {
+  const h = harness({ agents: [agent({ acp: true, acpDraft: 'other draft', acpLive: {
+    ready: true, busy: true, sendingQueued: true,
+    queue: ['delivery unknown', { text: 'review changes', attachments: [{ kind: 'image', id: 'photo', label: 'private', data: 'private image', mime: 'image/png' }] }],
+  } })] }, { userStopped: true })
+  h.run(null)
+  const stopped = h.state().agents[0]
+  expect(stopped.acpLive).toEqual({ interruptedQueue: [
+    { text: 'delivery unknown', uncertain: true, hadContext: false },
+    { text: 'review changes', uncertain: false, hadContext: true },
+  ] })
+  expect(stopped.acpDraft).toBe('other draft')
 })

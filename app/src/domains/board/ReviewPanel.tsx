@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useState } from 'react'
 import { useActions, useConductorSelector } from '../../store'
+import { WorktreeCheck } from '../session/WorktreeCheck'
 import { worktreeDiff } from '../../core/native'
 import { multiRepoDiff } from '../../shared/git-repos'
 import type { BoardTask } from '../../core/types'
@@ -140,6 +141,7 @@ export function ReviewPanel({ task, onClose }: { task: BoardTask; onClose: () =>
         </div>
 
         <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', background: 'var(--bg3)' }}>
+          {worktreeRoot && <WorktreeCheck key={worktreeRoot} root={worktreeRoot} />}
           {loadErr ? (
             <div style={{ padding: 18, fontSize: 12.5, color: 'var(--red-soft)' }}>{loadErr}</div>
           ) : diffs === null ? (

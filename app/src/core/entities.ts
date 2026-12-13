@@ -105,8 +105,7 @@ export interface ChatComposerState {
 /** Transient per-session runtime state — NOT persisted. Hydration re-derives it
  *  (restored sessions always start idle). Split out from the durable SessionRecord
  *  so the persistence boundary is explicit and type-enforced rather than an ad-hoc
- *  field list. Other runtime concerns (active request, terminal attachment,
- *  pending approval) live outside the store in their own registries. */
+ *  field list. Live process handles and callbacks stay outside the store. */
 export interface SessionRuntimeState {
   status: AgentStatus
   /** transient escalation reason shown while a session waits on the user */
@@ -120,6 +119,95 @@ export interface SessionRuntimeState {
   /** transient: what the chat agent's current tool call is doing right now
    *  (live activity line under the transcript while a tool runs) */
   chatActivity?: string
+  /** UI snapshot only. The Rust peer owns pending RPCs and validates reply tokens. */
+  acpLive?: {
+    connection?: string
+    ready?: boolean
+    busy?: boolean
+    pending?: AcpDecision[]
+    error?: string
+    turnId?: number
+    protocol?: string
+    delivery?: 'queued' | 'written' | 'responding'
+    cancelling?: boolean
+    changingModel?: boolean
+    model?: GuiOption
+    controls?: GuiOption[]
+    commands?: GuiCommandInfo[]
+    usage?: { used: number; size: number; lastRequest: boolean }
+    images?: boolean
+    mcp?: string[]
+    context?: GuiAttachment[]
+    queue?: (string | GuiDraft)[]
+    interruptedQueue?: { text: string; hadContext: boolean; uncertain: boolean }[]
+    sendingQueued?: boolean
+    queuePaused?: boolean
+    scroll?: number
+    /** first prompt, sent once the agent is ready (templates and board tasks) */
+    boot?: string
+    /** a one-shot session ended its turn and is closing; the exit is its outcome */
+    finished?: 'ok' | 'failed'
+  }
+}
+
+export interface GuiCommandInfo {
+  name: string
+  description: string
+  hint?: string
+}
+
+export interface GuiOption {
+  boolean?: boolean
+  reasoning?: boolean
+  id: string
+  label?: string
+  current: string
+  options: { value: string; name: string }[]
+}
+
+export type GuiAttachment = { id: string; label: string } & (
+  | { kind: 'file'; path: string; start: number; end: number; total: number; text: string; whole: boolean }
+  | { kind: 'skill'; skillId: string; text: string }
+  | { kind: 'image'; mime: string; data: string }
+  | { kind: 'output' | 'thread'; text: string; source: string; item: string }
+)
+
+export interface GuiDraft {
+  text: string
+  attachments: GuiAttachment[]
+}
+
+export interface GuiPromptContext {
+  /** UTF-16 length of the editable text before appending attachment names. */
+  draftLength?: number
+  excerpts: string[]
+  images: { mime: string; data: string }[]
+}
+
+export interface AcpDecision {
+  requestId: unknown
+  /** Only while this decision is pending. null denotes an incomplete or oversized proposal. */
+  proposal?: { path: string; before?: string; after?: string; patch?: string }[] | null
+  detail?: string
+  question: string
+  sending?: boolean
+  options: { num: number; optionId: string; label: string; kind: string }[]
+}
+
+export interface AcpItem {
+  draftLength?: number
+  hadContext?: boolean
+  authRequired?: boolean
+  /** Local user entry eligible to copy into an empty draft, never automatically sent. */
+  retryOf?: string
+  id: string
+  kind: 'user' | 'correction' | 'assistant' | 'thought' | 'tool' | 'plan' | 'decision' | 'notice' | 'error'
+  text: string
+  callId?: string
+  children?: { id: string; name: string; status: string; tools?: { name: string; status: string }[] }[]
+  exitCode?: number
+  status?: string
+  detail?: string
 }
 
 /** One concrete next action an assistant proposes for a session: clicking it
@@ -143,7 +231,7 @@ export interface SessionRecord {
   repo: string
   branch: string
   model: string
-  /** 'real' = PTY process · 'chat' = in-app LLM chat agent (Claude-Desktop-style) */
+  /** 'real' = PTY or ACP process · 'chat' = in-app LLM chat agent (Claude-Desktop-style) */
   kind?: 'sim' | 'real' | 'chat'
   cmd?: string
   cwd?: string
@@ -164,9 +252,12 @@ export interface SessionRecord {
   history?: HistoryEntry[]
   /** the CLI's own session/conversation id, captured after launch for resume */
   cliSessionId?: string
-  /** ACP session: the agent runs over stdio (no PTY); the terminal is a
-   *  rendered feed and input flows through session/prompt */
+  /** ACP sessions have a native conversation pane and no PTY. */
   acp?: boolean
+  acpFeed?: AcpItem[]
+  acpHistoryClipped?: boolean
+  acpCanResume?: boolean
+  acpDraft?: string
   /** token usage extracted from the structured transcript at exit */
   runUsage?: { inputTokens: number; outputTokens: number; assistantTurns?: number }
   launchedAt?: number
@@ -268,7 +359,7 @@ export type Agent = SessionRecord & SessionRuntimeState
 /** The runtime-only keys, as a value — the single source of truth persistence
  *  uses to strip transient fields. Typed as keyof SessionRuntimeState so it stays
  *  in sync if the runtime shape changes. */
-export const SESSION_RUNTIME_KEYS: ReadonlyArray<keyof SessionRuntimeState> = ['status', 'escReason', 'responding', 'suggestions', 'chatActivity']
+export const SESSION_RUNTIME_KEYS: ReadonlyArray<keyof SessionRuntimeState> = ['status', 'escReason', 'responding', 'suggestions', 'chatActivity', 'acpLive']
 
 /** one message in a chat-mode session */
 export interface ChatMsg {
@@ -301,6 +392,7 @@ export interface EscOption {
 }
 
 export interface Escalation {
+  guiRequest?: number
   name: string
   color: string
   repo: string
@@ -339,6 +431,8 @@ export interface Message {
   escFor?: string
   build?: BuildResult
   buildUI?: BuildUI
+  /** Only GUI handoffs need explicit recovery if Master never replies. */
+  guiDelegation?: { session: string; task: string; state: 'pending' | 'interrupted' | 'answered' }
   /** Master's collapsed tool-use / reasoning trace */
   thinking?: string
 }
@@ -442,6 +536,7 @@ export interface AgentType {
   enabled: boolean
   /** environment variables, one KEY=value per line, applied when launching */
   env?: string
+  managedRelease?: { registryId: string; spec: string; command: string }
   /** user-created type (deletable) */
   custom?: boolean
   /** command used to resume a previous CLI session; {id} is replaced with the captured session id */
@@ -463,6 +558,9 @@ export interface McpServer {
   name: string
   /** http(s) endpoint implementing MCP streamable HTTP (http transport) */
   url: string
+  /** A redacted value must be resolved before reconnecting or sharing with ACP. */
+  storedHeaders?: boolean
+  storedEnv?: boolean
   /** extra request headers, one "KEY: value" per line (auth tokens etc.) */
   headers?: string
   /** transport; absent = 'http' (pre-stdio servers) */

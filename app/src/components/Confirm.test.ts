@@ -69,3 +69,15 @@ describe('confirmAction', () => {
     expect(document.activeElement).toBe(trigger)
   })
 })
+
+it('keeps multiline confirmation text literal in a bounded scroll area', async () => {
+  const detail = '<literal>\n' + 'a'.repeat(6000)
+  const result = confirmAction({ title: 'Publish?', detail })
+  const body = document.getElementById('yaam-confirm-detail')!
+  expect(body.textContent).toBe(detail)
+  expect(body.style.whiteSpace).toBe('pre-wrap')
+  expect(body.style.overflow).toBe('auto')
+  expect(body.parentElement?.style.maxHeight).toBe('90vh')
+  byLabel('Cancel').click()
+  await expect(result).resolves.toBe(false)
+})

@@ -84,6 +84,15 @@ describe('archive / restore / delete', () => {
 })
 
 describe('review queue actions', () => {
+  it('does not remove a checkout if a new terminal appeared during merge', async () => {
+    vi.mocked(worktreeMerge).mockImplementationOnce(async () => {
+      seed([task()], [agent(), agent({ id: 'child', status: 'running', cwd: '/wt/repo/src', worktree: undefined })])
+      return [{ name: 'repo', status: 'merged', detail: '' }]
+    })
+    expect(await createBoardActions(ctx()).approveTaskReview('t1')).toContain('stop session')
+    expect(worktreeRemove).not.toHaveBeenCalled()
+  })
+
   it('approveTaskReview merges the worktree back, cleans up, and moves the task to done', async () => {
     const c = ctx()
     const err = await createBoardActions(c).approveTaskReview('t1')

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { guiLink, readGuiLink } from './gui-link'
 import { newAlerts, pushCandidates } from './push-events'
 import type { RemoteSnapshot } from './snapshot'
 
@@ -27,6 +28,27 @@ describe('push alerts', () => {
   it('tells "finished" apart from "needs you"', () => {
     const c = pushCandidates(snap({ sessions: [session({ status: 'idle', attention: true, summary: 'Tests pass' })] }))
     expect([...c.values()]).toEqual([expect.objectContaining({ kind: 'done', title: 'api finished', body: 'Tests pass' })])
+  })
+
+  it('keeps failed GUI turns private on the lock screen', () => {
+    const gui = { failed: true, error: 'secret' } as S['gui']
+    const alerts = pushCandidates(snap({ sessions: [session({ attention: true, gui, summary: 'private' })] }))
+    expect([...alerts.values()]).toEqual([expect.objectContaining({
+      title: 'YAAM · Session needs attention', body: 'Open YAAM to review the result.', open: 'gui:["w","s1"]',
+    })])
+  })
+
+  it('routes decisions to the original workspace and rejects incomplete pairs', () => {
+    const gui = { connection: 'c', requestId: 1 } as S['gui']
+    const cur = pushCandidates(snap({ workspaceId: 'w:1', sessions: [session({ gui, status: 'needs' })] }))
+    expect(cur.size).toBe(1)
+    for (const { open } of cur.values()) {
+      expect(readGuiLink(open)).toEqual({ kind: 'session', workspace: 'w:1', id: 's1' })
+      expect(readGuiLink(open.slice(0, -1))).toBeUndefined()
+    }
+    expect(guiLink('長'.repeat(100), 'a')).toBe('agents')
+    expect(readGuiLink('gui:["ws",null]')).toBeUndefined()
+    expect(readGuiLink('gui:["ws","s1","extra"]')).toBeUndefined()
   })
 
   it('covers tasks waiting on the user and tool approvals', () => {

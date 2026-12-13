@@ -4,6 +4,7 @@
 // answerable from the desktop. Sizes are capped so the LAN payload stays
 // small even for long-running fleets.
 import type { AppState, BuildResult, BuildUI, Escalation, Message, RouteEntry } from '../../core/types'
+import { guiSnapshot, type RemoteGui } from './gui-snapshot'
 import { hasCreds } from '../../llm/client'
 import type { FlowStep } from '../session/session-flow'
 
@@ -30,6 +31,7 @@ export interface RemoteMsg {
   /** the user's 👍/👎 on this assistant reply (chat_rate) */
   feedback?: string
   /** Master message shape, when this is from the orchestrator conversation. */
+  delegationInterrupted?: boolean
   kind?: Message['kind']
   thinking?: string
   routes?: RouteEntry[]
@@ -76,6 +78,7 @@ export interface RemoteSnapshot {
     /** structured timeline (prompts, tool calls, replies) from the CLI
      *  transcript: only for sessions a phone is viewing, absent otherwise */
     flow?: RemoteFlowStep[]
+    gui?: RemoteGui
   }[]
   tasks: {
     id: string
@@ -171,6 +174,7 @@ export function buildRemoteSnapshot(
   s: AppState,
   readTerm: (id: string) => { data: string; cols: number; rows?: number; appScroll?: 'mouse' | 'keys' } = () => ({ data: '', cols: 80 }),
   readFlow: (id: string) => readonly FlowStep[] | null = () => null,
+  watchingGui: (id: string) => boolean = () => false,
 ): RemoteSnapshot {
   // scope to the ACTIVE workspace — tasks already are (workspaceData holds the
   // rest), and showing a different world than the desktop reads as "not synced"
@@ -224,17 +228,19 @@ export function buildRemoteSnapshot(
         task: a.task ?? '',
         summary: a.summary ?? '',
         nextAction: a.nextAction ?? '',
-        actionNeeded: a.actionNeeded ?? '',
+        actionNeeded: a.acp ? a.acpLive?.pending?.[0]?.question.slice(0, 240) ?? '' : a.actionNeeded ?? '',
         attention: Boolean(a.attention),
         cost: a.cost,
         kind: a.kind ?? 'real',
         repo: a.repo,
         cwd: a.worktree?.workdir ?? a.cwd ?? '',
         ...(() => {
+          if (a.acp) return { term: '', cols: 80, gui: guiSnapshot(a, watchingGui(a.id)) }
           const t = readTerm(a.id)
           return { term: t.data, cols: t.cols, ...(t.rows ? { rows: t.rows } : {}), ...(t.appScroll ? { appScroll: t.appScroll } : {}) }
         })(),
         ...(() => {
+          if (a.acp) return {}
           const f = readFlow(a.id)
           if (!f) return {}
           return {
@@ -289,6 +295,7 @@ export function buildRemoteSnapshot(
           text: clip(m.text ?? ''),
           at: 0,
           kind: m.kind,
+          delegationInterrupted: m.guiDelegation?.state === 'interrupted' || undefined,
           thinking: m.thinking ? clip(m.thinking) : undefined,
           routes: m.routes,
           esc: m.esc,

@@ -13,6 +13,8 @@ export interface SessionData {
 }
 
 export interface SessionExit {
+  connection?: string
+  userStopped?: boolean
   id: string
   code: number | null
 }

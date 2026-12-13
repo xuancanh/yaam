@@ -7,15 +7,19 @@
 //!
 //! Flow: `acp_start` spawns the agent and runs the handshake; every inbound
 //! message the frontend cares about is forwarded as an `acp-event`
-//! ({agent, kind: ready|update|permission|response|error, ...}). Client
+//! ({agent, kind: ready|prompt|update|permission|answered|response|error, ...}). Client
 //! methods we did not advertise (fs/*, terminal/*) are auto-declined with
 //! method-not-found. Child exit emits the same `session-exit` event PTY
 //! sessions use, so the whole exit pipeline (watchers, status) applies as-is.
 
+mod approval;
+mod codex;
+mod v2;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -24,17 +28,62 @@ pub struct AcpManager {
     sessions: Mutex<HashMap<String, AcpHandle>>,
 }
 
+type Receipt = tokio::sync::oneshot::Sender<Result<(), String>>;
+#[derive(Clone)]
+struct Writer(std::sync::mpsc::Sender<(String, Option<Receipt>)>);
+
+impl Writer {
+    fn send(&self, line: String) -> Result<(), String> {
+        self.0
+            .send((line, None))
+            .map_err(|_| "agent writer closed".to_string())
+    }
+
+    fn tracked(
+        &self,
+        line: String,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<(), String>>, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0
+            .send((line, Some(tx)))
+            .map_err(|_| "agent writer closed".to_string())?;
+        Ok(rx)
+    }
+}
+
 struct AcpHandle {
+    stopped: Arc<AtomicBool>,
+    connection: String,
+    closing: Option<(i64, tokio::sync::oneshot::Sender<()>)>,
     child: Arc<Mutex<Child>>,
-    writer: std::sync::mpsc::Sender<String>,
-    session_id: Arc<Mutex<Option<String>>>,
-    next_id: Arc<AtomicI64>,
+    writer: Writer,
+    generation: i64,
+    session_id: Option<String>,
+    turn: Option<i64>,
+    cancelling: bool,
+    initialized: bool,
+    permissions: HashMap<i64, (Value, Vec<String>)>,
+    resume: Option<String>,
+    can_resume: bool,
+    codex: Option<codex::Codex>,
+    config: Option<(i64, String, String)>,
+    images: bool,
+    steer: Option<Steer>,
+    v2: Option<v2::Peer>,
+    legacy_model: bool,
 }
 
 /// ids reserved for the handshake; user requests start above them
 const ID_INITIALIZE: i64 = 0;
 const ID_NEW_SESSION: i64 = 1;
-const ID_FIRST_FREE: i64 = 2;
+/// Codex model/list, and the ACP v1 retry after a rejected v2 initialize
+const ID_MODELS: i64 = -1;
+const ID_V1_INITIALIZE: i64 = -2;
+// Opaque tokens never alias a previous child's JSON-RPC ids, even across windows.
+static NEXT_TOKEN: AtomicI64 = AtomicI64::new(2);
+fn token() -> i64 {
+    NEXT_TOKEN.fetch_add(1, Ordering::Relaxed)
+}
 
 fn rpc(method: &str, id: Option<i64>, params: serde_json::Value) -> String {
     let mut v = serde_json::json!({ "jsonrpc": "2.0", "method": method, "params": params });
@@ -45,11 +94,21 @@ fn rpc(method: &str, id: Option<i64>, params: serde_json::Value) -> String {
 }
 
 fn initialize_line() -> String {
+    let info = json!({"name":"yaam","version":env!("CARGO_PKG_VERSION")});
+    rpc(
+        "initialize",
+        Some(ID_INITIALIZE),
+        json!({"protocolVersion":2,
+        "capabilities":{}, "info":info, "clientCapabilities":{}, "clientInfo":info}),
+    )
+}
+
+fn v1_initialize() -> String {
     // no fs/terminal capabilities: the agent must fall back to its own file
     // and process access, so nothing needs implementing client-side yet
     rpc(
         "initialize",
-        Some(ID_INITIALIZE),
+        Some(ID_V1_INITIALIZE),
         serde_json::json!({
             "protocolVersion": 1,
             "clientCapabilities": {},
@@ -58,22 +117,47 @@ fn initialize_line() -> String {
     )
 }
 
-fn new_session_line(cwd: &str) -> String {
+fn new_session_line(cwd: &str, servers: &[Value]) -> String {
     rpc(
         "session/new",
         Some(ID_NEW_SESSION),
-        serde_json::json!({ "cwd": cwd, "mcpServers": [] }),
+        serde_json::json!({ "cwd": cwd, "mcpServers": servers }),
     )
+}
+
+fn reconnect_method(caps: &Value) -> Option<&'static str> {
+    if caps["sessionCapabilities"]["resume"].is_object() {
+        Some("session/resume")
+    } else if caps["loadSession"] == true {
+        Some("session/load")
+    } else {
+        None
+    }
+}
+
+fn settings(result: &Value) -> Value {
+    json!({"configOptions":result["configOptions"],"models":result["models"],"modes":result["modes"]})
 }
 
 /// What one inbound line means to the peer.
 enum Inbound {
     /// agent → client request (has method + id)
-    Request { id: serde_json::Value, method: String, params: serde_json::Value },
+    Request {
+        id: serde_json::Value,
+        method: String,
+        params: serde_json::Value,
+    },
     /// agent notification (method, no id)
-    Notification { method: String, params: serde_json::Value },
+    Notification {
+        method: String,
+        params: serde_json::Value,
+    },
     /// response to one of our requests
-    Response { id: i64, result: Option<serde_json::Value>, error: Option<serde_json::Value> },
+    Response {
+        id: i64,
+        result: Option<serde_json::Value>,
+        error: Option<serde_json::Value>,
+    },
     Ignored,
 }
 
@@ -102,8 +186,90 @@ fn classify(v: &serde_json::Value) -> Inbound {
     }
 }
 
-fn emit_event(app: &AppHandle, agent: &str, mut payload: serde_json::Value) {
+// A workspace changes GUI event owners at an ordered marker. Both windows
+// must see the same last delta before the outgoing window takes its snapshot.
+static EVENT_ORDER: Mutex<()> = Mutex::new(());
+
+#[tauri::command]
+pub fn acp_window_boundary(
+    window: tauri::WebviewWindow,
+    workspace: String,
+    closing: bool,
+) -> Result<(), String> {
+    if workspace.is_empty() || workspace.len() > 128 || window.label() != format!("ws-{workspace}")
+    {
+        return Err("Invalid workspace window".into());
+    }
+    let _order = EVENT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    window
+        .emit(
+            "acp-event",
+            json!({"kind":"window","agent":"","workspace":workspace,"closing":closing}),
+        )
+        .map_err(|e| e.to_string())
+}
+
+// A rejected request can include an API key, a signed URL and a raw response.
+// Normalize it before broadcasting to any webview, including detached windows.
+fn filter_agent_error(payload: &mut Value) {
+    let Some(error) = payload.get("error").filter(|e| !e.is_null()) else {
+        return;
+    };
+    let info = &error["codexErrorInfo"];
+    let auth = error["code"] == -32000
+        || error["code"] == 401
+        || error["code"] == "invalid_api_key"
+        || error["status"] == 401
+        || info == "unauthorized"
+        || info["httpConnectionFailed"]["httpStatusCode"] == 401
+        || info["responseStreamConnectionFailed"]["httpStatusCode"] == 401;
+    let message = error["message"]
+        .as_str()
+        .or_else(|| error.as_str())
+        .unwrap_or("");
+    let lower = message.to_ascii_lowercase();
+    let auth = auth
+        || [
+            "401 unauthorized",
+            "http 401",
+            "invalid api key",
+            "incorrect api key",
+            "authentication required",
+            "token has expired",
+            "token expired",
+            "invalid_api_key",
+        ]
+        .iter()
+        .any(|term| lower.contains(term));
+    let sensitive = [
+        "authorization:",
+        "bearer ",
+        "api_key=",
+        "access_token=",
+        "x-api-key:",
+        "refresh_token=",
+    ]
+    .iter()
+    .any(|term| lower.contains(term));
+    payload["error"] = if auth {
+        json!({"code": -32000, "message": "Sign-in required. Check the agent account or credentials on desktop."})
+    } else if sensitive {
+        json!({"message":"Request failed. Potentially sensitive provider details were hidden."})
+    } else {
+        // Arbitrary error data can contain the entire HTTP exchange.
+        json!({"code":error["code"].as_i64(),"message":message.chars().take(2048).collect::<String>()})
+    };
+    // ACP v2 can include the same error twice in an idle notification.
+    if let Some(result) = payload.get_mut("result").and_then(Value::as_object_mut) {
+        result.remove("error");
+    }
+}
+
+fn emit_event(app: &AppHandle, agent: &str, connection: &str, mut payload: serde_json::Value) {
+    filter_agent_error(&mut payload);
+    payload["connection"] = json!(connection);
     payload["agent"] = serde_json::json!(agent);
+    let _order = EVENT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
     let _ = app.emit("acp-event", payload);
 }
 
@@ -112,89 +278,585 @@ fn reader_loop(
     app: AppHandle,
     agent: String,
     stdout: std::process::ChildStdout,
-    writer: std::sync::mpsc::Sender<String>,
-    session_id: Arc<Mutex<Option<String>>>,
+    generation: i64,
     cwd: String,
+    mut servers: Vec<Value>,
 ) {
-    let reader = BufReader::new(stdout);
-    for line in reader.lines() {
+    let emit = |connection: &str, payload: Value| emit_event(&app, &agent, connection, payload);
+    let mgr = app.state::<AcpManager>();
+    let mut fallback = false;
+    // Permission requests re-sent while a v2 session resumes. They become
+    // actionable only after the provider confirms the root session.
+    let mut deferred = Vec::new();
+    let mut approval_inputs = approval::Inputs::default();
+    // Some peers advertise commands during session/load, before the session
+    // ID is confirmed. Retain only the latest command list, never replay chat.
+    let mut early_commands: Option<Value> = None;
+    for line in BufReader::new(stdout).lines() {
         let Ok(line) = line else { break };
-        if line.trim().is_empty() {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Ok(mut sessions) = mgr.sessions.lock() else {
+            break;
+        };
+        let Some(handle) = sessions
+            .get_mut(&agent)
+            .filter(|h| h.generation == generation)
+        else {
+            break;
+        };
+        let writer = &handle.writer;
+        let mut incoming = classify(&v);
+        if let Some((request, _)) = &handle.closing {
+            if matches!(&incoming, Inbound::Response { id, .. } if id == request) {
+                if let Some((_, tx)) = handle.closing.take() {
+                    let _ = tx.send(());
+                }
+                break;
+            }
             continue;
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-        match classify(&v) {
-            Inbound::Response { id: ID_INITIALIZE, error, .. } => {
-                if let Some(err) = error {
-                    emit_event(&app, &agent, serde_json::json!({ "kind": "error", "stage": "initialize", "error": err }));
-                } else {
-                    let _ = writer.send(new_session_line(&cwd));
+        if let Inbound::Response { id, result, error } = &incoming {
+            if handle.steer.as_ref().is_some_and(|s| s.id == *id) {
+                let pending = handle.steer.take().unwrap();
+                let accepted = pending.validate(result.as_ref(), error.as_ref());
+                if accepted.is_ok() {
+                    emit(
+                        &handle.connection,
+                        json!({"kind":"steered","id":handle.turn,"text":pending.text}),
+                    );
+                }
+                let _ = pending.receipt.send(accepted);
+                continue;
+            }
+        }
+        // Retry only a rejected initialization, never a session or a prompt.
+        if handle.codex.is_none() && !handle.initialized {
+            match &mut incoming {
+                Inbound::Response {
+                    id: ID_INITIALIZE,
+                    error: Some(e),
+                    ..
+                } if !fallback && e["code"] == -32602 => {
+                    fallback = true;
+                    let _ = writer.send(v1_initialize());
+                    continue;
+                }
+                Inbound::Response {
+                    id: ID_INITIALIZE, ..
+                } if fallback => continue,
+                Inbound::Response { id, .. } if *id == ID_V1_INITIALIZE && fallback => {
+                    *id = ID_INITIALIZE
+                }
+                _ => {}
+            }
+        }
+        // Duplicated handshake replies must never create or replace a live thread.
+        match &incoming {
+            Inbound::Response {
+                id: ID_INITIALIZE, ..
+            } if handle.initialized => continue,
+            Inbound::Response {
+                id: ID_INITIALIZE, ..
+            } => handle.initialized = true,
+            Inbound::Response {
+                id: ID_NEW_SESSION, ..
+            } if !handle.initialized || handle.session_id.is_some() => continue,
+            _ => {}
+        }
+        if let Some(peer) = handle.codex.as_mut() {
+            let sid = handle.session_id.as_deref().unwrap_or_default();
+            incoming = match incoming {
+                Inbound::Response {
+                    id: ID_INITIALIZE,
+                    error: None,
+                    ..
+                } => {
+                    let _ = writer.send(rpc("initialized", None, json!({})));
+                    let _ = writer.send(rpc("model/list", Some(ID_MODELS), json!({})));
+                    let _ = writer.send(codex::thread(&cwd, handle.resume.as_deref()));
+                    handle.can_resume = handle.resume.is_some();
+                    continue;
+                }
+                Inbound::Response {
+                    id: ID_MODELS,
+                    result,
+                    ..
+                } => {
+                    peer.set_models(&result.unwrap_or_default());
+                    if !sid.is_empty() {
+                        emit(
+                            &handle.connection,
+                            json!({"kind":"config","params":peer.config()}),
+                        );
+                    }
+                    continue;
+                }
+                Inbound::Response {
+                    id: ID_NEW_SESSION,
+                    result: Some(r),
+                    error: None,
+                } => {
+                    peer.model = r["model"].as_str().map(str::to_owned);
+                    peer.effort = r["reasoningEffort"].as_str().map(str::to_owned);
+                    let mut result = peer.config();
+                    result["sessionId"] = r["thread"]["id"].clone();
+                    Inbound::Response {
+                        id: ID_NEW_SESSION,
+                        result: Some(result),
+                        error: None,
+                    }
+                }
+                // turn/start only acknowledges receipt; turn/completed ends it
+                Inbound::Response {
+                    id,
+                    result: Some(r),
+                    error: None,
+                } if handle.turn == Some(id) => {
+                    peer.turn = r["turn"]["id"].as_str().map(str::to_owned);
+                    continue;
+                }
+                Inbound::Notification { method, params } => {
+                    peer.notification(&method, &params, sid, handle.turn)
+                }
+                Inbound::Request { id, method, params } => {
+                    match codex::approval(&method, &params, sid).filter(|_| {
+                        handle.turn.is_some() && peer.turn.as_deref() == params["turnId"].as_str()
+                    }) {
+                        Some(approval) => Inbound::Request {
+                            id,
+                            method: "session/request_permission".into(),
+                            params: approval,
+                        },
+                        None => {
+                            let _ = writer.send(json!({"id":id,"error":{"code":-32601,"message":"Unsupported Codex request"}}).to_string());
+                            emit(
+                                &handle.connection,
+                                json!({"kind":"warning","error":{"message":format!("Unsupported request: {method}")}}),
+                            );
+                            continue;
+                        }
+                    }
+                }
+                other => other,
+            };
+        }
+        if let Some(peer) = handle.v2.as_mut() {
+            if let Inbound::Notification { method, params } = &incoming {
+                let sid = handle.session_id.as_deref().or(handle.resume.as_deref());
+                if let Some(sid) = sid.filter(|_| method == "session/update") {
+                    if let Some(update) = peer.child(sid, params) {
+                        if handle.session_id.is_some() {
+                            emit(&handle.connection, json!({"kind":"update","params":update}));
+                        } else if peer.buffered.len() < 128 {
+                            peer.buffered.push(update);
+                        }
+                        continue;
+                    }
+                    if params["sessionId"].as_str() != Some(sid) {
+                        continue;
+                    }
+                    // Live output can precede the resume response. Keep only
+                    // bounded display updates until the session is confirmed.
+                    if handle.session_id.is_none()
+                        && peer.buffered.len() < 128
+                        && line.len() <= 32768
+                        && matches!(
+                            params["update"]["sessionUpdate"].as_str(),
+                            Some(
+                                "tool_call_update"
+                                    | "agent_message"
+                                    | "agent_message_chunk"
+                                    | "usage_update"
+                            )
+                        )
+                    {
+                        peer.buffered.push(params.clone());
+                        continue;
+                    }
                 }
             }
-            Inbound::Response { id: ID_NEW_SESSION, result, error } => {
-                if let Some(err) = error {
-                    emit_event(&app, &agent, serde_json::json!({ "kind": "error", "stage": "session/new", "error": err }));
-                } else {
-                    let sid = result
-                        .as_ref()
-                        .and_then(|r| r.get("sessionId"))
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if let Ok(mut slot) = session_id.lock() {
-                        *slot = Some(sid.clone());
+            incoming = match incoming {
+                Inbound::Response { id, result, error } if handle.turn == Some(id) => {
+                    peer.accepted(id, result, error)
+                }
+                Inbound::Notification { method, params }
+                    if method == "session/update"
+                        && params["update"]["sessionUpdate"] == "state_update" =>
+                {
+                    if handle.session_id.is_none() {
+                        peer.initial = Some(params);
+                        continue;
                     }
-                    emit_event(&app, &agent, serde_json::json!({ "kind": "ready", "sessionId": sid }));
+                    if params["sessionId"].as_str() != handle.session_id.as_deref() {
+                        continue;
+                    }
+                    let state = &params["update"];
+                    // ACP v2 can resume an active turn without a local prompt.
+                    if handle.turn.is_none() && v2::active(state) {
+                        let id = token();
+                        handle.turn = Some(id);
+                        emit(&handle.connection, json!({"kind":"activity","id":id}));
+                    }
+                    let Some(id) = handle.turn else { continue };
+                    peer.activity(id, state)
+                }
+                Inbound::Request {
+                    id,
+                    method,
+                    mut params,
+                } if method == "session/request_permission" => {
+                    if !handle
+                        .session_id
+                        .as_deref()
+                        .or(handle.resume.as_deref())
+                        .is_some_and(|sid| peer.address_permission(sid, &mut params))
+                        || (handle.session_id.is_none()
+                            && (deferred.len() >= 16 || line.len() > 65536))
+                        || !v2::permission(&mut params)
+                    {
+                        let _ = writer.send(cancel_decision(&id, false));
+                        continue;
+                    }
+                    Inbound::Request { id, method, params }
+                }
+                Inbound::Notification { method, params } if method == "$/cancel_request" => {
+                    let expired = handle
+                        .permissions
+                        .iter()
+                        .find(|(_, (native, _))| *native == params["id"])
+                        .map(|(n, _)| *n);
+                    if let Some(request) = expired {
+                        handle.permissions.remove(&request);
+                        deferred.retain(|(key, _)| *key != request);
+                        let _ = writer.send(cancel_decision(&params["id"], false));
+                        emit(
+                            &handle.connection,
+                            json!({"kind":"answered","requestId":request}),
+                        );
+                    }
+                    continue;
+                }
+                other => other,
+            };
+        }
+        match incoming {
+            Inbound::Response {
+                id: ID_INITIALIZE,
+                result,
+                error,
+            } => {
+                let fail = |message: Value| {
+                    emit(
+                        &handle.connection,
+                        json!({"kind":"error","stage":"initialize","error":message}),
+                    )
+                };
+                if let Some(err) = error {
+                    fail(err);
+                    break;
+                }
+                let result = result.unwrap_or_default();
+                let caps = match result["protocolVersion"].as_i64() {
+                    Some(1) => result["agentCapabilities"].clone(),
+                    Some(2) => match v2::capabilities(&result, &mut servers) {
+                        Ok(caps) => caps,
+                        Err(message) => {
+                            fail(json!({"message":message}));
+                            break;
+                        }
+                    },
+                    _ => {
+                        fail(json!({"message":"This agent did not negotiate ACP v1 or v2."}));
+                        break;
+                    }
+                };
+                if servers.iter().any(|s| s["type"] == "http")
+                    && caps["mcpCapabilities"]["http"] != true
+                {
+                    emit(
+                        &handle.connection,
+                        json!({"kind":"error","stage":"MCP","error":{"message":"This agent does not support HTTP MCP servers. Deselect them and restart."}}),
+                    );
+                    break;
+                }
+                if result["protocolVersion"] == 2 {
+                    handle.v2 = Some(v2::Peer::default());
+                }
+                handle.images = caps["promptCapabilities"]["image"] == true;
+                let method = reconnect_method(&caps);
+                handle.can_resume = method.is_some();
+                let line = match (&handle.resume, method) {
+                    (None, _) => new_session_line(&cwd, &servers),
+                    (Some(id), Some(method)) => rpc(
+                        method,
+                        Some(ID_NEW_SESSION),
+                        json!({"sessionId":id,"cwd":cwd,"mcpServers":servers}),
+                    ),
+                    (Some(_), None) => {
+                        emit(
+                            &handle.connection,
+                            json!({"kind":"error","stage":"resume","error":{"message":"This agent no longer supports resume. Start fresh to continue."}}),
+                        );
+                        break;
+                    }
+                };
+                let _ = writer.send(line);
+            }
+            Inbound::Response {
+                id: ID_NEW_SESSION,
+                result,
+                error,
+            } => {
+                let stage = if handle.resume.is_some() {
+                    "resume"
+                } else {
+                    "start"
+                };
+                if let Some(err) = error {
+                    emit(
+                        &handle.connection,
+                        json!({"kind":"error","stage":stage,"error":err}),
+                    );
+                    break;
+                }
+                let result = result.unwrap_or_default();
+                let sid = result["sessionId"]
+                    .as_str()
+                    .or(handle.resume.as_deref())
+                    .unwrap_or("")
+                    .to_string();
+                if sid.trim().is_empty() || handle.resume.as_ref().is_some_and(|old| old != &sid) {
+                    emit(
+                        &handle.connection,
+                        json!({"kind":"error","stage":stage,"error":{"message":"Missing or mismatched session ID."}}),
+                    );
+                    break;
+                }
+                handle.session_id = Some(sid.clone());
+                handle.legacy_model = result["models"].is_object()
+                    && !result["configOptions"]
+                        .as_array()
+                        .is_some_and(|opts| opts.iter().any(|o| o["category"] == "model"));
+                let protocol = if handle.codex.is_some() {
+                    "Codex"
+                } else if handle.v2.is_some() {
+                    "ACP v2"
+                } else {
+                    "ACP v1"
+                };
+                let images = handle.images || handle.codex.as_ref().is_some_and(|p| p.images());
+                let mcp: Vec<_> = servers.iter().filter_map(|s| s["name"].as_str()).collect();
+                emit(
+                    &handle.connection,
+                    json!({"kind":"ready","protocol":protocol,"sessionId":sid,
+                        "resumed":handle.resume.is_some(),"canResume":handle.can_resume,
+                        "params":settings(&result),"mcp":mcp,"images":images}),
+                );
+                if let Some(peer) = handle.v2.as_mut() {
+                    if result["availableCommands"].is_array() {
+                        emit(
+                            &handle.connection,
+                            json!({"kind":"update","params":{"sessionId":sid,"update":{"sessionUpdate":"available_commands_update","availableCommands":result["availableCommands"]}}}),
+                        );
+                    }
+                    if let Some(initial) = peer
+                        .initial
+                        .take()
+                        .filter(|p| p["sessionId"] == sid && v2::active(&p["update"]))
+                    {
+                        let id = token();
+                        handle.turn = Some(id);
+                        peer.activity(id, &initial["update"]);
+                        emit(&handle.connection, json!({"kind":"activity","id":id}));
+                    }
+                    for update in peer.buffered.drain(..) {
+                        emit(&handle.connection, json!({"kind":"update","params":update}));
+                    }
+                    for (request, params) in deferred.drain(..) {
+                        emit(
+                            &handle.connection,
+                            json!({"kind":"permission","requestId":request,"params":params}),
+                        );
+                    }
+                } else if let Some(params) = early_commands.take().filter(|p| p["sessionId"] == sid)
+                {
+                    emit(&handle.connection, json!({"kind":"update","params":params}));
                 }
             }
             Inbound::Response { id, result, error } => {
-                emit_event(
-                    &app,
-                    &agent,
-                    serde_json::json!({ "kind": "response", "id": id, "result": result, "error": error }),
-                );
-            }
-            Inbound::Request { id, method, params } => {
-                if method == "session/request_permission" {
-                    emit_event(
-                        &app,
-                        &agent,
-                        serde_json::json!({ "kind": "permission", "requestId": id, "params": params }),
+                if handle.config.as_ref().is_some_and(|(key, _, _)| *key == id) {
+                    let (_, option, model) = handle.config.take().unwrap();
+                    emit(
+                        &handle.connection,
+                        json!({"kind":"config","params":settings(&result.unwrap_or_default()),"option":option,"text":model,"error":error}),
                     );
-                } else {
-                    // capabilities we did not advertise — decline politely
+                } else if handle.turn == Some(id) {
+                    if let Some(pending) = handle.steer.take() {
+                        let _ = pending
+                            .receipt
+                            .send(Err("Turn ended before steering was confirmed.".into()));
+                    }
+                    approval_inputs = approval::Inputs::default();
+                    handle.turn = None;
+                    handle.cancelling = false;
+                    let retain = handle.v2.is_some() && !handle.permissions.is_empty();
+                    if !retain {
+                        handle.permissions.clear();
+                    }
+                    emit(
+                        &handle.connection,
+                        json!({"kind":"response","id":id,"result":result,"error":error,"retainPermissions":retain}),
+                    );
+                }
+            }
+            Inbound::Request {
+                id,
+                method,
+                mut params,
+            } => {
+                let sid = handle.session_id.as_deref().or(handle.resume.as_deref());
+                let addressed = method == "session/request_permission"
+                    && (handle.session_id.is_some() || handle.v2.is_some())
+                    && sid.is_some()
+                    && params["sessionId"].as_str() == sid;
+                if !addressed {
+                    // capabilities we did not advertise: decline politely
                     let _ = writer.send(
-                        serde_json::json!({
+                        json!({
                             "jsonrpc": "2.0", "id": id,
                             "error": { "code": -32601, "message": format!("client method not supported: {method}") }
                         })
                         .to_string(),
                     );
+                    continue;
+                }
+                if handle
+                    .permissions
+                    .values()
+                    .any(|(existing, _)| existing == &id)
+                {
+                    continue;
+                }
+                if handle.cancelling {
+                    let _ = handle
+                        .writer
+                        .send(cancel_decision(&id, handle.codex.is_some()));
+                    continue;
+                }
+                if let Some(tool) = params.get_mut("toolCall") {
+                    approval_inputs.enrich(tool);
+                }
+                let request = token();
+                let options = params["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|o| o["optionId"].as_str().map(str::to_owned))
+                    .collect();
+                handle.permissions.insert(request, (id, options));
+                if handle.session_id.is_none() {
+                    deferred.push((request, params));
+                } else {
+                    emit(
+                        &handle.connection,
+                        json!({"kind":"permission","requestId":request,"params":params}),
+                    );
                 }
             }
             Inbound::Notification { method, params } => {
-                if method == "session/update" {
-                    emit_event(&app, &agent, serde_json::json!({ "kind": "update", "params": params }));
+                if method != "session/update" {
+                    // agent extensions like _kiro.dev/* are ignored
+                } else if handle.session_id.is_none() {
+                    if params["update"]["sessionUpdate"] == "available_commands_update" {
+                        early_commands = Some(params);
+                    }
+                } else if params["sessionId"].as_str() == handle.session_id.as_deref() {
+                    if handle.turn.is_some() && handle.v2.is_none() && handle.codex.is_none() {
+                        approval_inputs.update(&params["update"]);
+                    }
+                    emit(&handle.connection, json!({"kind":"update","params":params}));
                 }
-                // other notifications (agent extensions like _kiro.dev/*) are ignored
             }
             Inbound::Ignored => {}
         }
     }
+    // A failed negotiation or closed stdout leaves no usable protocol. Stop
+    // only this child, never the replacement of a rapidly restarted pane.
+    if let Ok(sessions) = mgr.sessions.lock() {
+        if let Some(handle) = sessions.get(&agent).filter(|h| h.generation == generation) {
+            stop_process(&handle.child);
+        }
+    };
+}
+
+// A shell tool can keep running and writing after a stuck peer is stopped.
+// Only signal the group created at launch while its leader is still ours.
+// The reaper uses the same mutex, so the PID cannot be reused in between.
+fn stop_process(process: &Mutex<Child>) {
+    let Ok(mut child) = process.lock() else {
+        return;
+    };
+    #[cfg(unix)]
+    if matches!(child.try_wait(), Ok(None)) {
+        let pid = child.id() as libc::pid_t;
+        if pid > 1 && unsafe { libc::kill(-pid, libc::SIGKILL) } == 0 {
+            return;
+        }
+    }
+    let _ = child.kill();
+}
+
+/// Probe through the same login shell as the launch. Keep the executable a
+/// positional argument, never a fragment of a command line.
+#[tauri::command]
+pub async fn gui_installed(executable: String, shell: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if executable.is_empty()
+            || executable.starts_with('-')
+            || !executable
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-./".contains(&b))
+        {
+            return Err("Expected an executable name".to_string());
+        }
+        let out = crate::util::run_bounded(
+            Command::new(shell).args(["-lc", r#"command -v "$1""#, "yaam", &executable]),
+            std::time::Duration::from_secs(5),
+            4096,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(out.code == Some(0))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Spawn an ACP agent for one YAAM session and run the handshake. `command`
 /// runs through the user's shell (login + -c) so PATH matches their terminal.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn acp_start(
     app: AppHandle,
     state: State<AcpManager>,
     agent: String,
+    connection: String,
     command: String,
     cwd: String,
     shell: Option<String>,
+    resume: Option<String>,
+    codex: Option<bool>,
+    mcp_servers: Option<Vec<Value>>,
 ) -> Result<(), String> {
-    let sh = shell.filter(|s| !s.is_empty()).unwrap_or_else(|| "zsh".to_string());
+    let codex = codex.unwrap_or(false);
+    let servers = mcp_servers.unwrap_or_default();
+    if codex && !servers.is_empty() {
+        return Err("Direct Codex uses its own MCP configuration.".into());
+    }
+    let sh = shell
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "zsh".to_string());
     let mut cmd = Command::new(&sh);
     cmd.args(["-lc", &format!("exec {command}")])
         .stdin(Stdio::piped())
@@ -203,54 +865,125 @@ pub fn acp_start(
     if !cwd.is_empty() {
         cmd.current_dir(&cwd);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn().map_err(|e| format!("acp spawn failed: {e}"))?;
     let stdin = child.stdin.take().ok_or("acp stdin unavailable")?;
     let stdout = child.stdout.take().ok_or("acp stdout unavailable")?;
-    if let Some(stderr) = child.stderr.take() {
-        // drain stderr so the agent can't block on a full pipe; log at debug
+    if let Some(mut stderr) = child.stderr.take() {
+        // Provider diagnostics can contain credentials. Drain even an
+        // unterminated stream without retaining it in memory or writing logs.
         std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                log::debug!("acp stderr: {line}");
-            }
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
         });
     }
 
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = Writer(tx);
+    let generation = token();
+    let writer_app = app.clone();
+    let writer_agent = agent.clone();
     std::thread::spawn(move || {
         let mut stdin = stdin;
-        while let Ok(line) = rx.recv() {
-            if stdin.write_all(line.as_bytes()).is_err() || stdin.write_all(b"\n").is_err() {
+        while let Ok((line, ack)) = rx.recv() {
+            if let Err(err) = writeln!(stdin, "{line}").and_then(|_| stdin.flush()) {
+                if let Some(tx) = ack {
+                    let _ = tx.send(Err(err.to_string()));
+                }
+                let mgr = writer_app.state::<AcpManager>();
+                if let Ok(sessions) = mgr.sessions.lock() {
+                    if let Some(handle) = sessions
+                        .get(&writer_agent)
+                        .filter(|h| h.generation == generation)
+                    {
+                        emit_event(
+                            &writer_app,
+                            &writer_agent,
+                            &handle.connection,
+                            serde_json::json!({
+                                "kind": "error", "stage": "write", "error": { "message": err.to_string() }
+                            }),
+                        );
+                        stop_process(&handle.child);
+                    }
+                }
                 break;
             }
-            let _ = stdin.flush();
+            if let Some(tx) = ack {
+                let _ = tx.send(Ok(()));
+            }
         }
     });
 
-    let session_id = Arc::new(Mutex::new(None));
     let child = Arc::new(Mutex::new(child));
+    let stopped = Arc::new(AtomicBool::new(false));
     let handle = AcpHandle {
+        stopped: stopped.clone(),
+        connection: connection.clone(),
+        closing: None,
         child: child.clone(),
         writer: tx.clone(),
-        session_id: session_id.clone(),
-        next_id: Arc::new(AtomicI64::new(ID_FIRST_FREE)),
+        generation,
+        session_id: None,
+        turn: None,
+        cancelling: false,
+        initialized: false,
+        permissions: HashMap::new(),
+        resume,
+        can_resume: false,
+        config: None,
+        images: false,
+        steer: None,
+        v2: None,
+        legacy_model: false,
+        codex: codex.then(codex::Codex::default),
     };
     {
-        let mut sessions = state.sessions.lock().map_err(|_| "acp lock poisoned".to_string())?;
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "acp lock poisoned".to_string())?;
         if let Some(old) = sessions.insert(agent.clone(), handle) {
-            let _ = old.child.lock().map(|mut c| c.kill());
+            stop_process(&old.child);
         }
     }
 
-    let _ = tx.send(initialize_line());
+    let _ = tx.send(if codex {
+        codex::initialize()
+    } else {
+        initialize_line()
+    });
     {
         let app = app.clone();
         let agent = agent.clone();
-        let cwd = cwd.clone();
-        std::thread::spawn(move || reader_loop(app, agent, stdout, tx, session_id, cwd));
+        std::thread::spawn(move || reader_loop(app, agent, stdout, generation, cwd, servers));
     }
     // reaper: the frontend's whole exit pipeline listens for session-exit
     std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let mut checked_startup = false;
         let code = loop {
+            if !checked_startup && started.elapsed().as_secs() >= 60 {
+                checked_startup = true;
+                let mgr = app.state::<AcpManager>();
+                if let Ok(sessions) = mgr.sessions.lock() {
+                    if sessions
+                        .get(&agent)
+                        .is_some_and(|h| h.generation == generation && h.session_id.is_none())
+                    {
+                        emit_event(
+                            &app,
+                            &agent,
+                            &connection,
+                            serde_json::json!({ "kind": "error", "stage": "startup", "error": {"message": "No GUI session after 60s. Check the command and sign in using the agent CLI."} }),
+                        );
+                        stop_process(&child);
+                    }
+                };
+            }
             {
                 let mut guard = match child.lock() {
                     Ok(g) => g,
@@ -269,91 +1002,560 @@ pub fn acp_start(
         // the new live session as exited. The current handle is forgotten.
         let current = {
             let mgr = app.state::<AcpManager>();
-            let mut sessions = match mgr.sessions.lock() { Ok(g) => g, Err(_) => return };
+            let mut sessions = match mgr.sessions.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
             match sessions.get(&agent) {
-                Some(h) if Arc::ptr_eq(&h.child, &child) => { sessions.remove(&agent); true }
+                Some(h) if Arc::ptr_eq(&h.child, &child) => {
+                    sessions.remove(&agent);
+                    true
+                }
                 Some(_) => false,
                 // already removed by acp_stop: that stop is the exit
                 None => true,
             }
         };
         if current {
-            let _ = app.emit("session-exit", serde_json::json!({ "id": agent, "code": code }));
+            let _order = EVENT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = app.emit(
+                "session-exit",
+                json!({ "id": agent, "connection": connection, "code": code,
+                    "userStopped": stopped.load(Ordering::Acquire) }),
+            );
         }
     });
     Ok(())
 }
 
+// Context is sent separately so tool output, file contents and image data do
+// not get copied into the persistent transcript, activity log or phone feed.
+#[derive(serde::Deserialize)]
+pub struct PromptContext {
+    #[serde(rename = "draftLength")]
+    draft_length: Option<usize>,
+    excerpts: Vec<String>,
+    images: Vec<PromptImage>,
+}
+
+#[derive(serde::Deserialize)]
+struct PromptImage {
+    mime: String,
+    data: String,
+}
+
+fn prompt_input(
+    text: &str,
+    context: Option<PromptContext>,
+    codex: bool,
+    images: bool,
+) -> Result<Value, String> {
+    let mut input = vec![json!({"type":"text","text":text})];
+    if let Some(ctx) = context {
+        if ctx.images.len() + ctx.excerpts.len() > 8
+            || ctx.excerpts.iter().map(String::len).sum::<usize>() > 128_000
+            || ctx.images.iter().map(|i| i.data.len()).sum::<usize>() > 5_600_000
+        {
+            return Err("Attachments exceed the prompt limit.".into());
+        }
+        for excerpt in ctx.excerpts {
+            input.push(json!({"type":"text","text":excerpt}));
+        }
+        for image in ctx.images {
+            if !images
+                || !matches!(
+                    image.mime.as_str(),
+                    "image/png" | "image/jpeg" | "image/webp"
+                )
+            {
+                return Err("The selected agent or model cannot accept this image.".into());
+            }
+            input.push(if codex {
+                json!({"type":"image","url":format!("data:{};base64,{}",image.mime,image.data)})
+            } else {
+                json!({"type":"image","mimeType":image.mime,"data":image.data})
+            });
+        }
+    }
+    Ok(Value::Array(input))
+}
+
+struct Steer {
+    id: i64,
+    turn: String,
+    text: String,
+    receipt: Receipt,
+}
+
+impl Steer {
+    fn validate(&self, result: Option<&Value>, error: Option<&Value>) -> Result<(), String> {
+        if let Some(err) = error {
+            let mut payload = json!({"error":err});
+            filter_agent_error(&mut payload);
+            return Err(payload["error"]["message"]
+                .as_str()
+                .unwrap_or("Codex rejected the correction.")
+                .to_owned());
+        }
+        if result.and_then(|r| r["turnId"].as_str()) != Some(self.turn.as_str()) {
+            return Err("The correction was not confirmed for this turn.".into());
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn acp_steer(
+    state: State<'_, AcpManager>,
+    agent: String,
+    expected_turn: i64,
+    text: String,
+    context: Option<PromptContext>,
+) -> Result<(), String> {
+    let id = token();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "Session lock unavailable")?;
+        let h = sessions.get_mut(&agent).ok_or("Agent stopped")?;
+        if h.turn != Some(expected_turn)
+            || h.cancelling
+            || !h.permissions.is_empty()
+            || h.steer.is_some()
+        {
+            return Err("The turn changed or is waiting for a decision.".into());
+        }
+        let peer = h
+            .codex
+            .as_ref()
+            .ok_or("This agent cannot steer a running turn.")?;
+        let sid = h.session_id.as_deref().ok_or("Agent starting")?;
+        let input = prompt_input(&text, context, true, peer.images())?;
+        h.writer.send(peer.steer(id, sid, input)?)?;
+        h.steer = Some(Steer {
+            id,
+            turn: peer.turn.clone().unwrap(),
+            text,
+            receipt: tx,
+        });
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(15), rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("Agent disconnected during steering.".into()),
+        Err(_) => {
+            if let Ok(mut sessions) = state.sessions.lock() {
+                if let Some(h) = sessions
+                    .get_mut(&agent)
+                    .filter(|h| h.steer.as_ref().is_some_and(|s| s.id == id))
+                {
+                    h.steer = None;
+                }
+            }
+            Err("No confirmation from Codex. Check the turn before retrying.".into())
+        }
+    }
+}
+
 /// Send one prompt turn. The response streams back as update events, then a
 /// `response` event carrying stopReason.
 #[tauri::command]
-pub fn acp_prompt(state: State<AcpManager>, agent: String, text: String) -> Result<(), String> {
-    let sessions = state.sessions.lock().map_err(|_| "acp lock poisoned".to_string())?;
-    let handle = sessions.get(&agent).ok_or("no acp session")?;
-    let sid = handle
-        .session_id
+pub async fn acp_prompt(
+    app: AppHandle,
+    state: State<'_, AcpManager>,
+    agent: String,
+    text: String,
+    context: Option<PromptContext>,
+) -> Result<(), String> {
+    let (ack, generation, id) = {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "acp lock poisoned".to_string())?;
+        let handle = sessions.get_mut(&agent).ok_or("no acp session")?;
+        let sid = handle
+            .session_id
+            .as_deref()
+            .ok_or("ACP session is still starting")?;
+        if handle.turn.is_some() || handle.config.is_some() || !handle.permissions.is_empty() {
+            return Err("Wait for the current turn to finish.".into());
+        }
+        let id = token();
+        let had_context = context.is_some();
+        let draft_length = context.as_ref().and_then(|c| c.draft_length);
+        let input = prompt_input(
+            &text,
+            context,
+            handle.codex.is_some(),
+            handle.images || handle.codex.as_ref().is_some_and(|p| p.images()),
+        )?;
+        let line = match &handle.codex {
+            Some(peer) => peer.prompt(id, sid, input),
+            None => rpc(
+                "session/prompt",
+                Some(id),
+                json!({"sessionId":sid,"prompt":input}),
+            ),
+        };
+        let ack = handle.writer.tracked(line)?;
+        handle.turn = Some(id);
+        if let Some(peer) = handle.v2.as_mut() {
+            peer.start();
+        }
+        emit_event(
+            &app,
+            &agent,
+            &handle.connection,
+            json!({"kind":"prompt","id":id,"text":text,"hadContext":had_context,"draftLength":draft_length}),
+        );
+        (ack, handle.generation, id)
+    };
+    finish_write(
+        &app,
+        &state,
+        &agent,
+        generation,
+        ack,
+        json!({"kind":"written","id":id}),
+    )
+    .await
+}
+
+async fn finish_write(
+    app: &AppHandle,
+    state: &AcpManager,
+    agent: &str,
+    generation: i64,
+    ack: tokio::sync::oneshot::Receiver<Result<(), String>>,
+    event: Value,
+) -> Result<(), String> {
+    // Do not hold the global sessions lock across a potentially blocked pipe.
+    match tokio::time::timeout(std::time::Duration::from_secs(15), ack).await {
+        Ok(Ok(result)) => {
+            if result.is_ok() {
+                let sessions = state
+                    .sessions
+                    .lock()
+                    .map_err(|_| "acp lock poisoned".to_string())?;
+                if !sessions
+                    .get(agent)
+                    .is_some_and(|h| h.generation == generation)
+                {
+                    return Err("Session changed during delivery".into());
+                }
+                emit_event(app, agent, &sessions[agent].connection, event);
+            }
+            result
+        }
+        Ok(Err(_)) => Err("Agent disconnected during delivery".into()),
+        Err(_) => {
+            if let Ok(sessions) = state.sessions.lock() {
+                if let Some(h) = sessions.get(agent).filter(|h| h.generation == generation) {
+                    stop_process(&h.child);
+                }
+            }
+            Err("Agent stopped after a write timeout. Check history before retrying.".into())
+        }
+    }
+}
+
+fn config_params(
+    sid: &str,
+    option: &str,
+    value: &str,
+    v2: bool,
+    boolean: bool,
+) -> Result<Value, String> {
+    let mut params = json!({"sessionId":sid, "configId":option, "value":value});
+    if boolean {
+        if !v2 {
+            return Err("Boolean settings require an ACP v2 connection.".into());
+        }
+        params["type"] = json!("boolean");
+        params["value"] = json!(value
+            .parse::<bool>()
+            .map_err(|_| "Invalid boolean setting")?);
+    } else if v2 {
+        params["type"] = json!("id");
+    }
+    Ok(params)
+}
+
+#[tauri::command]
+pub fn acp_model(
+    app: AppHandle,
+    state: State<AcpManager>,
+    agent: String,
+    option: String,
+    model: String,
+    boolean: Option<bool>,
+) -> Result<(), String> {
+    let mut sessions = state
+        .sessions
         .lock()
-        .ok()
-        .and_then(|s| s.clone())
-        .ok_or("acp session not ready yet")?;
-    let id = handle.next_id.fetch_add(1, Ordering::Relaxed);
-    handle
-        .writer
-        .send(rpc(
-            "session/prompt",
+        .map_err(|_| "Session lock unavailable")?;
+    let h = sessions.get_mut(&agent).ok_or("Agent stopped")?;
+    let sid = h.session_id.as_deref().ok_or("Agent starting")?;
+    if h.turn.is_some() || h.config.is_some() || !h.permissions.is_empty() {
+        return Err("Agent busy".into());
+    }
+    if let Some(peer) = h.codex.as_mut() {
+        peer.configure(&option, &model)?;
+        emit_event(
+            &app,
+            &agent,
+            &h.connection,
+            json!({"kind":"config","params":peer.config(),"option":option,"text":model}),
+        );
+        return Ok(());
+    }
+    let id = token();
+    let line = if h.v2.is_none() && option == "__legacy_mode" {
+        rpc(
+            "session/set_mode",
             Some(id),
-            serde_json::json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": text }] }),
-        ))
-        .map_err(|_| "acp writer closed".to_string())
+            json!({"sessionId":sid,"modeId":model}),
+        )
+    } else if h.v2.is_none() && h.legacy_model && option == "model" {
+        rpc(
+            "session/set_model",
+            Some(id),
+            json!({"sessionId":sid,"modelId":model}),
+        )
+    } else {
+        rpc(
+            "session/set_config_option",
+            Some(id),
+            config_params(
+                sid,
+                &option,
+                &model,
+                h.v2.is_some(),
+                boolean.unwrap_or(false),
+            )?,
+        )
+    };
+    h.writer.send(line).map_err(|_| "Agent writer closed")?;
+    h.config = Some((id, option, model));
+    let generation = h.generation;
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        let mgr = app.state::<AcpManager>();
+        if let Ok(sessions) = mgr.sessions.lock() {
+            if let Some(h) = sessions.get(&agent).filter(|h| {
+                h.generation == generation && h.config.as_ref().is_some_and(|q| q.0 == id)
+            }) {
+                // The peer may have applied the value without replying. Do not
+                // run the next prompt with an unconfirmed configuration.
+                emit_event(
+                    &app,
+                    &agent,
+                    &h.connection,
+                    json!({"kind":"error","stage":"settings","error":{"message":"No confirmation after 30 seconds. Resume and check settings."}}),
+                );
+                stop_process(&h.child);
+            }
+        };
+    });
+    Ok(())
+}
+
+fn cancel_decision(id: &Value, codex: bool) -> String {
+    let result = if codex {
+        json!({"decision":"cancel"})
+    } else {
+        json!({"outcome":{"outcome":"cancelled"}})
+    };
+    json!({"jsonrpc":"2.0","id":id,"result":result}).to_string()
 }
 
 /// Cancel the in-flight turn (the agent still answers the prompt with
 /// stopReason: cancelled).
 #[tauri::command]
-pub fn acp_cancel(state: State<AcpManager>, agent: String) -> Result<(), String> {
-    let sessions = state.sessions.lock().map_err(|_| "acp lock poisoned".to_string())?;
-    let handle = sessions.get(&agent).ok_or("no acp session")?;
+pub fn acp_cancel(
+    app: AppHandle,
+    state: State<AcpManager>,
+    agent: String,
+    expected_turn: Option<i64>,
+) -> Result<(), String> {
+    let mut sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "acp lock poisoned".to_string())?;
+    let handle = sessions.get_mut(&agent).ok_or("no acp session")?;
     let sid = handle
         .session_id
-        .lock()
-        .ok()
-        .and_then(|s| s.clone())
-        .ok_or("acp session not ready yet")?;
+        .as_deref()
+        .ok_or("ACP session is still starting")?;
+    if expected_turn.is_some() && expected_turn != handle.turn {
+        return Err("This turn has already ended".into());
+    }
+    if handle.cancelling {
+        return Ok(());
+    }
+    if handle.turn.is_none() {
+        return Err("No active turn".into());
+    }
+    let line = if let Some(peer) = &handle.codex {
+        let turn = peer
+            .turn
+            .as_deref()
+            .ok_or("Turn starting. Try Stop again.")?;
+        rpc(
+            "turn/interrupt",
+            Some(token()),
+            json!({"threadId":sid,"turnId":turn}),
+        )
+    } else {
+        rpc("session/cancel", None, json!({"sessionId":sid}))
+    };
     handle
         .writer
-        .send(rpc("session/cancel", None, serde_json::json!({ "sessionId": sid })))
-        .map_err(|_| "acp writer closed".to_string())
+        .send(line)
+        .map_err(|_| "acp writer closed".to_string())?;
+    handle.cancelling = true;
+    for (_, (id, _)) in handle.permissions.drain() {
+        let _ = handle
+            .writer
+            .send(cancel_decision(&id, handle.codex.is_some()));
+    }
+    emit_event(
+        &app,
+        &agent,
+        &handle.connection,
+        json!({"kind":"cancelling","id":handle.turn}),
+    );
+    Ok(())
 }
 
 /// Answer a pending session/request_permission. `option_id` selects an
 /// option; None responds cancelled.
 #[tauri::command]
-pub fn acp_respond_permission(
-    state: State<AcpManager>,
+pub async fn acp_respond_permission(
+    app: AppHandle,
+    state: State<'_, AcpManager>,
     agent: String,
-    request_id: serde_json::Value,
+    request_id: i64,
     option_id: Option<String>,
 ) -> Result<(), String> {
-    let sessions = state.sessions.lock().map_err(|_| "acp lock poisoned".to_string())?;
-    let handle = sessions.get(&agent).ok_or("no acp session")?;
-    let outcome = match option_id {
-        Some(oid) => serde_json::json!({ "outcome": { "outcome": "selected", "optionId": oid } }),
-        None => serde_json::json!({ "outcome": { "outcome": "cancelled" } }),
+    let (ack, generation) = {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "acp lock poisoned".to_string())?;
+        let h = sessions.get_mut(&agent).ok_or("no acp session")?;
+        if h.session_id.is_none() {
+            return Err("Conversation is not ready.".into());
+        }
+        let ack = queue_decision(
+            &h.writer,
+            &mut h.permissions,
+            h.codex.is_some(),
+            request_id,
+            option_id.as_deref(),
+        )?;
+        (ack, h.generation)
     };
-    handle
-        .writer
-        .send(serde_json::json!({ "jsonrpc": "2.0", "id": request_id, "result": outcome }).to_string())
-        .map_err(|_| "acp writer closed".to_string())
+    finish_write(
+        &app,
+        &state,
+        &agent,
+        generation,
+        ack,
+        json!({"kind":"answered", "requestId":request_id, "optionId":option_id}),
+    )
+    .await
+}
+
+// Consume the request while holding the session lock. A second window
+// cannot race the first, even while the agent's stdin is backpressured.
+fn queue_decision(
+    writer: &Writer,
+    permissions: &mut HashMap<i64, (Value, Vec<String>)>,
+    codex: bool,
+    request_id: i64,
+    option_id: Option<&str>,
+) -> Result<tokio::sync::oneshot::Receiver<Result<(), String>>, String> {
+    let (native_id, options) = permissions
+        .get(&request_id)
+        .ok_or("Permission request expired")?;
+    if option_id.is_some_and(|o| !options.iter().any(|v| v == o)) {
+        return Err("Unknown decision".into());
+    }
+    let outcome = if codex {
+        json!({"decision":option_id.unwrap_or("cancel")})
+    } else {
+        match option_id {
+            Some(oid) => json!({ "outcome": { "outcome": "selected", "optionId": oid } }),
+            None => json!({ "outcome": { "outcome": "cancelled" } }),
+        }
+    };
+    let ack = writer
+        .tracked(json!({ "jsonrpc": "2.0", "id": native_id, "result": outcome }).to_string())?;
+    permissions.remove(&request_id);
+    Ok(ack)
 }
 
 /// Kill the agent process and forget the session.
 #[tauri::command]
-pub fn acp_stop(state: State<AcpManager>, agent: String) {
+pub async fn acp_stop(
+    state: State<'_, AcpManager>,
+    agent: String,
+    connection: Option<String>,
+    cancelling_turn: Option<i64>,
+) -> Result<(), String> {
+    // A pipe flush alone can kill the peer before its transcript is durable.
+    // Keep the reader alive until the peer acknowledges close, bounded for
+    // unresponsive agents. A new process with the same ID is independent.
+    let (generation, child, receipt) = {
+        let mut sessions = state.sessions.lock().map_err(|_| "acp lock poisoned")?;
+        let Some(h) = sessions.get_mut(&agent) else {
+            return Ok(());
+        };
+        if let Some(turn) = cancelling_turn {
+            if connection.as_ref() != Some(&h.connection) || h.turn != Some(turn) || !h.cancelling {
+                return Err("This turn is no longer waiting to stop.".into());
+            }
+        }
+        if h.closing.is_some() || connection.as_ref().is_some_and(|id| id != &h.connection) {
+            return Ok(());
+        }
+        // Bind intent to this child. Its exit may arrive after a replacement
+        // has started, or in a different window after a workspace handoff.
+        h.stopped.store(true, Ordering::Release);
+        let mut receipt = None;
+        if let (Some(_), Some(sid)) = (&h.v2, h.session_id.take()) {
+            let request = token();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if h.writer
+                .send(rpc(
+                    "session/close",
+                    Some(request),
+                    json!({"sessionId":sid}),
+                ))
+                .is_ok()
+            {
+                h.closing = Some((request, tx));
+                h.permissions.clear();
+                receipt = Some(rx);
+            }
+        }
+        (h.generation, h.child.clone(), receipt)
+    };
+    if let Some(rx) = receipt {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rx).await;
+    }
     if let Ok(mut sessions) = state.sessions.lock() {
-        if let Some(handle) = sessions.remove(&agent) {
-            let _ = handle.child.lock().map(|mut c| c.kill());
+        if sessions
+            .get(&agent)
+            .is_some_and(|h| h.generation == generation)
+        {
+            sessions.remove(&agent);
         }
     }
+    stop_process(&child);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -361,12 +1563,133 @@ mod tests {
     use super::*;
 
     #[test]
-    fn handshake_lines_follow_the_v1_shapes() {
+    #[cfg(unix)]
+    fn ending_a_peer_also_closes_its_running_tool() {
+        use std::os::unix::process::CommandExt;
+        use std::time::{Duration, Instant};
+
+        let mut peer = Command::new("/bin/sh")
+            .args(["-c", "sleep 8 & echo running; wait"])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Both processes hold stdout. Killing only the shell would leave
+        // the reader blocked until sleep exits.
+        let mut lines = BufReader::new(peer.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "running");
+        let peer = Mutex::new(peer);
+        let now = Instant::now();
+        stop_process(&peer);
+        assert!(lines.next().is_none());
+        assert!(!peer.lock().unwrap().wait().unwrap().success());
+        assert!(now.elapsed() < Duration::from_secs(4));
+        stop_process(&peer);
+    }
+
+    #[test]
+    fn provider_auth_errors_do_not_broadcast_credentials_or_duplicate_details() {
+        for error in [
+            json!({"code": -32000, "message":"secret"}),
+            json!({"message":"secret", "codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":401}}}),
+            json!({"message":"401 Unauthorized: secret"}),
+        ] {
+            let mut payload = json!({"error":error,"result":{"error":error,"stopReason":"failed"}});
+            filter_agent_error(&mut payload);
+            assert_eq!(payload["error"]["code"], -32000);
+            assert_eq!(payload["result"]["stopReason"], "failed");
+            assert!(!payload.to_string().contains("secret"));
+        }
+        let mut event = json!({"error":{"message":"Proxy rejected Authorization: Bearer secret"}});
+        filter_agent_error(&mut event);
+        assert!(!event.to_string().contains("secret"));
+        assert!(event["error"]["code"].is_null());
+        let mut normal = json!({"error":{"message":"Failed to load model 4010", "data":{"cookie":"secret"}},"result":{"error":"secret"}});
+        filter_agent_error(&mut normal);
+        assert!(!normal.to_string().contains("secret"));
+        assert_eq!(normal["error"]["message"], "Failed to load model 4010");
+    }
+
+    #[test]
+    fn config_values_follow_the_negotiated_protocol() {
+        assert_eq!(
+            config_params("s", "model", "x", false, false).unwrap(),
+            json!({"sessionId":"s","configId":"model","value":"x"})
+        );
+        assert_eq!(
+            config_params("s", "model", "x", true, false).unwrap(),
+            json!({"sessionId":"s","configId":"model","type":"id","value":"x"})
+        );
+        assert_eq!(
+            config_params("s", "fast", "false", true, true).unwrap(),
+            json!({"sessionId":"s","configId":"fast","type":"boolean","value":false})
+        );
+        assert!(config_params("s", "fast", "yes", true, true).is_err());
+        assert!(config_params("s", "fast", "true", false, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn decision_is_exclusive_and_waits_for_flush() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = Writer(tx);
+        let mut pending = HashMap::from([(1, (json!("remote"), vec!["once".to_string()]))]);
+        assert!(queue_decision(&writer, &mut pending, false, 1, Some("always")).is_err());
+        let mut ack = queue_decision(&writer, &mut pending, false, 1, Some("once")).unwrap();
+        assert!(queue_decision(&writer, &mut pending, false, 1, None).is_err());
+        let (line, receipt) = rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err());
+        let msg: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(msg["id"], "remote");
+        assert_eq!(msg["result"]["outcome"]["optionId"], "once");
+        assert!(matches!(
+            ack.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        receipt
+            .unwrap()
+            .send(Err("broken pipe".to_string()))
+            .unwrap();
+        assert_eq!(ack.await.unwrap().unwrap_err(), "broken pipe");
+    }
+
+    #[test]
+    fn cancel_replies_preserve_the_request_id_and_protocol() {
+        let id = json!("r1");
+        for codex in [true, false] {
+            let reply: Value = serde_json::from_str(&cancel_decision(&id, codex)).unwrap();
+            assert_eq!(reply["id"], id);
+            if codex {
+                assert_eq!(reply["result"]["decision"], "cancel");
+            } else {
+                assert_eq!(reply["result"]["outcome"]["outcome"], "cancelled");
+            }
+        }
+    }
+
+    #[test]
+    fn resume_requires_capability_and_prefers_no_replay() {
+        assert_eq!(reconnect_method(&json!({})), None);
+        assert_eq!(
+            reconnect_method(&json!({"loadSession":true})),
+            Some("session/load")
+        );
+        assert_eq!(
+            reconnect_method(&json!({"loadSession":true,"sessionCapabilities":{"resume":{}}})),
+            Some("session/resume")
+        );
+    }
+
+    #[test]
+    fn handshake_prefers_v2_and_retains_a_strict_v1_fallback() {
         let init: serde_json::Value = serde_json::from_str(&initialize_line()).unwrap();
         assert_eq!(init["method"], "initialize");
-        assert_eq!(init["params"]["protocolVersion"], 1);
+        assert_eq!(init["params"]["protocolVersion"], 2);
+        assert_eq!(init["params"]["info"]["name"], "yaam");
+        let old: Value = serde_json::from_str(&v1_initialize()).unwrap();
+        assert_eq!(old["params"]["protocolVersion"], 1);
+        assert_eq!(old["id"], -2);
         assert_eq!(init["id"], 0);
-        let new: serde_json::Value = serde_json::from_str(&new_session_line("/repo")).unwrap();
+        let new: serde_json::Value = serde_json::from_str(&new_session_line("/repo", &[])).unwrap();
         assert_eq!(new["method"], "session/new");
         assert_eq!(new["params"]["cwd"], "/repo");
         assert_eq!(new["params"]["mcpServers"], serde_json::json!([]));
@@ -375,11 +1698,100 @@ mod tests {
     #[test]
     fn classify_separates_requests_notifications_and_responses() {
         let req = serde_json::json!({"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{}});
-        assert!(matches!(classify(&req), Inbound::Request { method, .. } if method == "session/request_permission"));
+        assert!(
+            matches!(classify(&req), Inbound::Request { method, .. } if method == "session/request_permission")
+        );
         let note = serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{}});
-        assert!(matches!(classify(&note), Inbound::Notification { method, .. } if method == "session/update"));
+        assert!(
+            matches!(classify(&note), Inbound::Notification { method, .. } if method == "session/update")
+        );
         let resp = serde_json::json!({"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}});
         assert!(matches!(classify(&resp), Inbound::Response { id: 2, .. }));
-        assert!(matches!(classify(&serde_json::json!({"jsonrpc":"2.0"})), Inbound::Ignored));
+        assert!(matches!(
+            classify(&serde_json::json!({"jsonrpc":"2.0"})),
+            Inbound::Ignored
+        ));
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    fn image() -> PromptContext {
+        PromptContext {
+            draft_length: None,
+            excerpts: vec!["excerpt".into()],
+            images: vec![PromptImage {
+                mime: "image/png".into(),
+                data: "YQ==".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn context_uses_negotiated_wire_format_and_requires_image_support() {
+        assert!(prompt_input("check", Some(image()), false, false).is_err());
+        let acp = prompt_input("check", Some(image()), false, true).unwrap();
+        assert_eq!(acp[1]["text"], "excerpt");
+        assert_eq!(
+            acp[2],
+            json!({"type":"image","mimeType":"image/png","data":"YQ=="})
+        );
+        let codex = prompt_input("check", Some(image()), true, true).unwrap();
+        assert_eq!(codex[2]["url"], "data:image/png;base64,YQ==");
+        let server = json!({"name":"local","command":"tool","args":[],"env":[]});
+        let line: Value =
+            serde_json::from_str(&new_session_line("/repo", std::slice::from_ref(&server)))
+                .unwrap();
+        assert_eq!(line["params"]["mcpServers"][0], server);
+    }
+
+    #[test]
+    fn steer_is_bound_to_the_active_turn_and_requires_a_matching_confirmation() {
+        let mut peer = codex::Codex::default();
+        let input = json!([{"type":"text","text":"change direction"}]);
+        assert!(peer.steer(3, "s", input.clone()).is_err());
+        peer.turn = Some("turnA".into());
+        let line: Value =
+            serde_json::from_str(&peer.steer(3, "s", input.clone()).unwrap()).unwrap();
+        assert_eq!(line["method"], "turn/steer");
+        assert_eq!(
+            line["params"],
+            json!({"expectedTurnId":"turnA","threadId":"s","input":input})
+        );
+        let pending = Steer {
+            id: 3,
+            text: "change direction".into(),
+            turn: "turnA".into(),
+            receipt: tokio::sync::oneshot::channel().0,
+        };
+        assert!(pending
+            .validate(Some(&json!({"turnId":"turnB"})), None)
+            .is_err());
+        assert!(pending
+            .validate(None, Some(&json!({"message":"expired"})))
+            .is_err());
+        assert!(pending
+            .validate(Some(&json!({"turnId":"turnA"})), None)
+            .is_ok());
+    }
+
+    #[test]
+    fn a_model_change_replaces_effort_and_image_capabilities() {
+        let mut peer = codex::Codex::default();
+        peer.set_models(&json!({"data":[
+            {"model":"a","inputModalities":["text","image"],"supportedReasoningEfforts":[{"reasoningEffort":"high"}]},
+            {"model":"b","inputModalities":["text"],"defaultReasoningEffort":"low","supportedReasoningEfforts":[{"reasoningEffort":"low"}]}
+        ]}));
+        peer.configure("model", "a").unwrap();
+        assert!(peer.images());
+        peer.configure("effort", "high").unwrap();
+        let request: Value = serde_json::from_str(&peer.prompt(9, "s", json!([]))).unwrap();
+        assert_eq!(request["params"]["effort"], "high");
+        peer.configure("model", "b").unwrap();
+        assert!(!peer.images());
+        assert!(peer.configure("effort", "high").is_err());
+        assert_eq!(peer.config()["configOptions"][1]["currentValue"], "low");
     }
 }

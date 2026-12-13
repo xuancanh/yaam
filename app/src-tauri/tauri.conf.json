@@ -21,6 +21,7 @@
         "resizable": true,
         "fullscreen": false,
         "backgroundColor": "#08090C",
+        "backgroundThrottling": "throttle",
         "titleBarStyle": "Overlay",
         "hiddenTitle": true
       }

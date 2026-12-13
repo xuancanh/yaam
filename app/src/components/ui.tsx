@@ -130,10 +130,11 @@ export function EditableName({ name, onRename, fontSize = 13.5 }: {
   )
 }
 
-/** Render the shared accessible-looking binary toggle control. */
-export function Switch({ on, onToggle }: { on: boolean; onToggle: () => void }) {
+/** A controlled binary switch. */
+export function Switch({ on, onToggle, label }: { on: boolean; onToggle: () => void; label?: string }) {
   return (
     <button
+      type="button" role="switch" aria-checked={on} aria-label={label}
       onClick={onToggle}
       style={{
         width: 38, height: 22, borderRadius: 999, border: '1px solid var(--line2)',

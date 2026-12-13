@@ -13,6 +13,7 @@ import { readScreen } from '../../core/terminals'
 import { EVENT_COLORS, uiTint } from '../../core/data'
 import type { Agent } from '../../core/types'
 import { Icon, MasterMark } from '../../components/ui'
+import { deliverAcpAnswer } from '../session/acp-events'
 import { Pane } from '../session/Pane'
 import { requestQuickShellToggle } from '../session/QuickShell'
 import { onMissionStage } from './mission-bus'
@@ -90,7 +91,15 @@ function SessionTile({ agent, staged, ix, esc, onStage }: {
 
   const ring = staged ? 'var(--accent)' : agent.status === 'needs' ? 'var(--amber)' : glow ? 'var(--green)' : 'var(--line2)'
   const needsHere = agent.status === 'needs'
-  const opts = esc?.options?.slice(0, 4)
+  const decision = agent.acpLive?.pending?.[0]
+  const opts = (agent.acp ? decision?.options : esc?.options)?.slice(0, 4)
+  const answer = (choice: number | 'approve' | 'deny') => {
+    if (agent.acp) {
+      if (decision) deliverAcpAnswer(agent.id, choice, decision.requestId)
+    } else if (choice === 'approve') approve(agent.id)
+    else if (choice === 'deny') deny(agent.id)
+    else answerPrompt(agent.id, choice)
+  }
   return (
     <div
       role="button"
@@ -150,7 +159,7 @@ function SessionTile({ agent, staged, ix, esc, onStage }: {
                 key={o.num}
                 className="mono"
                 title={o.label}
-                onClick={e => { e.stopPropagation(); answerPrompt(agent.id, o.num) }}
+                onClick={e => { e.stopPropagation(); answer(o.num) }}
                 style={{
                   display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer', maxWidth: '100%',
                   fontSize: 9.5, borderRadius: 6, padding: '3px 8px', background: 'var(--bg2)',
@@ -166,14 +175,14 @@ function SessionTile({ agent, staged, ix, esc, onStage }: {
           <div style={{ display: 'flex', gap: 6, padding: '6px 8px', borderTop: '1px solid var(--line-soft)' }}>
             <button
               className="approve-btn"
-              onClick={e => { e.stopPropagation(); approve(agent.id) }}
+              onClick={e => { e.stopPropagation(); answer('approve') }}
               style={{ flex: 1, padding: '4px 0', fontSize: 10.5 }}
             >
               ✓ Approve
             </button>
             <button
               className="deny-btn"
-              onClick={e => { e.stopPropagation(); deny(agent.id) }}
+              onClick={e => { e.stopPropagation(); answer('deny') }}
               style={{ flex: 1, padding: '4px 0', fontSize: 10.5 }}
             >
               ✕ Deny

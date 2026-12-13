@@ -14,8 +14,9 @@ vi.mock('../../master', () => ({
     return { text: '', thinking: '' }
   }),
 }))
-vi.mock('../../core/native', () => ({ isTauri: false, writeSession: vi.fn(), killSession: vi.fn() }))
+vi.mock('../../core/native', () => ({ isTauri: false, writeSession: vi.fn(), killSession: vi.fn(), acpStop: vi.fn(async () => {}) }))
 
+import { acpStop, killSession } from '../../core/native'
 import { runMasterLoop, type MasterCtx } from './runner'
 import { runMasterTurn } from '../../master'
 import { seedState } from '../../core/data'
@@ -51,6 +52,21 @@ async function execOf(ctx: MasterCtx) {
   if (!captured.exec) throw new Error('runMasterTurn was not called')
   return captured.exec
 }
+
+it('binds a one-time Master stop to the current GUI process even without a command bridge', async () => {
+  const state = seedState()
+  state.agents = [{ id: 'gui', acp: true, status: 'running', tools: [], acpLive: { connection: 'child' } } as unknown as AppState['agents'][number]]
+  const ctx = makeCtx(state)
+  const exec = await execOf(ctx)
+  expect(exec.stopSession('gui')).toContain('blocked')
+  expect(acpStop).not.toHaveBeenCalled()
+  ctx.toolApprovalsRef.current.add('stop_session')
+  exec.stopSession('gui')
+  expect(acpStop).toHaveBeenCalledWith('gui', 'child')
+  expect(killSession).not.toHaveBeenCalled()
+  expect(ctx.userStoppedRef.current.has('gui')).toBe(false)
+  expect(exec.stopSession('gui')).toContain('blocked')
+})
 
 describe('Master create_addon permission grants (SEC-2)', () => {
   beforeEach(() => { captured.exec = null })
@@ -384,4 +400,32 @@ describe('Master answer_prompt / interrupt_session (phase 2.4)', () => {
     expect(exec.interruptSession('a1')).toContain('interrupted W')
     expect(interruptLine).toHaveBeenCalledWith('a1')
   })
+})
+
+it('ignores a late Master reply after switching and marks only the original delegation interrupted', async () => {
+  const state = seedState()
+  const home = state.activeWorkspace
+  state.messages = [{
+    id: 'handed-off', role: 'you', kind: 'text', text: 'Check',
+    guiDelegation: { session: 'a', task: 'Check', state: 'pending' },
+  }]
+  const ctx = makeCtx(state)
+  const abort = new AbortController()
+  ctx.signal = () => abort.signal
+  let finish!: () => void
+  vi.mocked(runMasterTurn).mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve({ text: 'late answer', thinking: '' })
+  }))
+  const running = runMasterLoop(ctx)
+  abort.abort()
+  ctx.signal = () => new AbortController().signal
+  ctx.stateRef.current = {
+    ...state, activeWorkspace: 'new', messages: [],
+    workspaceData: { [home]: { messages: state.messages } } as AppState['workspaceData'],
+  }
+  finish()
+  await running
+  expect(ctx.stateRef.current.messages).toEqual([])
+  expect(ctx.stateRef.current.workspaceData[home]?.messages[0].guiDelegation?.state).toBe('interrupted')
+  expect(ctx.stateRef.current.masterBusy).toBe(false)
 })

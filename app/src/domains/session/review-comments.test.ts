@@ -22,3 +22,15 @@ describe('reviewPrompt', () => {
     expect(p.indexOf('line 3 (removed line)')).toBeLessThan(p.indexOf('line 30'))
   })
 })
+
+it('can return to the same unsent line in a shared checkout and rejects changed content', async () => {
+  const { commentRow, reviewDraft, updateReviewDraft } = await import('./review-comments')
+  const draft = { path: 'file', line: 5, code: 'answer()', side: 'new' as const, text: 'Is this still needed?' }
+  updateReviewDraft('session-a:/repo', draft)
+  expect(reviewDraft('session-b:/repo')).toBeUndefined()
+  expect(reviewDraft('session-a:/repo')).toEqual(draft)
+  expect(commentRow('@@ -4 +5 @@\n+answer()', draft)).toBe(1)
+  expect(commentRow('@@ -4 +5 @@\n+other()', draft)).toBe(-1)
+  expect(commentRow('@@ -4 +6 @@\n+answer()', draft)).toBe(-1)
+  updateReviewDraft('session-a:/repo')
+})

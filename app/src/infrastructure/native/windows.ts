@@ -5,6 +5,7 @@
 import { isTauri } from './base'
 import { onCloseRequested, currentWindowLabel } from './session'
 import { workspaceWindowLabel } from '../../core/window-role'
+import type { BackgroundThrottlingPolicy } from '@tauri-apps/api/window'
 import type { Disposable } from '../../core/ports'
 
 export const MAIN_WINDOW_LABEL = 'main'
@@ -17,10 +18,16 @@ export async function openWorkspaceWindow(workspaceId: string, title: string): P
   const label = workspaceWindowLabel(workspaceId)
   const existing = await WebviewWindow.getByLabel(label)
   if (existing) { await existing.setFocus().catch(() => {}); return }
-  new WebviewWindow(label, {
+  const created = new WebviewWindow(label, {
     url, title: title || 'Workspace',
     width: 1200, height: 800, minWidth: 900, minHeight: 600,
+    // Keep the workspace event receiver alive when WebKit hides this window.
+    backgroundThrottling: 'throttle' as BackgroundThrottlingPolicy,
     backgroundColor: '#08090C', titleBarStyle: 'overlay', hiddenTitle: true,
+  })
+  await new Promise<void>((resolve, reject) => {
+    void created.once('tauri://created', () => resolve()).catch(reject)
+    void created.once('tauri://error', e => reject(new Error(String(e.payload)))).catch(reject)
   })
 }
 
@@ -57,6 +64,8 @@ export interface WsSyncPayload {
   data: unknown
   /** the session records owned by this workspace (workspaceId === id) */
   agents: unknown[]
+  /** Only the final handoff needs in-flight structured terminal streams. */
+  terminals?: import('../../domains/session/acp-terminal').TerminalHandoff
 }
 
 /** Satellite → main: forward the workspace slice so main (sole writer) persists it. */
@@ -67,7 +76,7 @@ export async function emitWsSync(payload: WsSyncPayload): Promise<void> {
 }
 
 /** Satellite → main: the satellite is closing; hand its workspace back. */
-export async function emitWsReattach(payload: WsSyncPayload): Promise<void> {
+export async function emitWsReattach(payload: WsSyncPayload | Pick<WsSyncPayload, 'workspaceId'>): Promise<void> {
   if (!isTauri) return
   const { emitTo } = await import('@tauri-apps/api/event')
   await emitTo(MAIN_WINDOW_LABEL, 'ws:reattach', payload).catch(() => {})
@@ -169,6 +178,16 @@ export async function destroyThisWindow(): Promise<void> {
   await getCurrentWindow().destroy().catch(() => {})
 }
 
+let appliedZoom = 1
+
+// Wry 0.55 forwards AppKit points and GTK widget coordinates unchanged,
+// despite the Tauri event naming them PhysicalPosition. WebView2 instead
+// reports client pixels. Applying monitor scale twice targets another pane.
+export function dropClientPoint({ x, y }: { x: number; y: number }) {
+  const scale = /^(Mac|Linux)/i.test(navigator.platform) ? appliedZoom : window.devicePixelRatio
+  return { x: x / scale, y: y / scale }
+}
+
 /** Zoom this webview like a browser's ⌘+/⌘− (WebKit setPageZoom / WebView2
  *  ZoomFactor / WebKitGTK zoom-level). Unlike CSS `zoom` on the root, native
  *  zoom recomputes viewport units, so the 100vh/100vw layout keeps fitting on
@@ -178,6 +197,27 @@ export async function destroyThisWindow(): Promise<void> {
 export async function setWebviewZoom(factor: number): Promise<boolean> {
   if (!isTauri) return false
   const { getCurrentWebview } = await import('@tauri-apps/api/webview')
-  await getCurrentWebview().setZoom(factor).catch(() => {})
-  return true
+  try {
+    await getCurrentWebview().setZoom(factor)
+    appliedZoom = factor
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Use the same native stream as agent updates to cut over between owners. */
+export async function workspaceBoundary(workspace: string, closing: boolean): Promise<void> {
+  const { invoke } = await import('@tauri-apps/api/core')
+  await invoke('acp_window_boundary', { workspace, closing })
+}
+
+export async function sendWorkspaceHandoff<T>(workspace: string, snapshot: T): Promise<void> {
+  const { emitTo } = await import('@tauri-apps/api/event')
+  await emitTo(workspaceWindowLabel(workspace), 'ws:handoff', snapshot)
+}
+
+export async function listenWorkspaceHandoff<T>(receive: (data: T) => void) {
+  const { listen } = await import('@tauri-apps/api/event')
+  return listen<T>('ws:handoff', e => receive(e.payload))
 }

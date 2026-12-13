@@ -167,8 +167,16 @@ export function bracketedPasteOn(id: string): boolean {
 }
 
 /** The text currently selected in a session's terminal ('' when none). */
+// GUI sessions have no xterm. Their panes record the transcript selection here
+// so {selection} prompts work the same for both.
+const guiSelections = new Map<string, string>()
+export function setGuiSelection(id: string, text: string) {
+  if (text) guiSelections.set(id, text)
+  else guiSelections.delete(id)
+}
+
 export function terminalSelection(id: string): string {
-  try { return entries.get(id)?.term.getSelection() ?? '' } catch { return '' }
+  try { return entries.get(id)?.term.getSelection() || guiSelections.get(id) || '' } catch { return '' }
 }
 
 export function getTerminal(
