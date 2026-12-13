@@ -38,7 +38,7 @@ export function BackgroundCard({ agent, Card }: { agent: Agent; Card: (p: { titl
         {e.live && e.task.canStop !== false && <button className="link-btn" style={{ fontSize: 11.5, color: 'var(--red-soft)' }}
           onClick={() => void acpTaskStop(agent.id, e.task!.id).catch(err => guiError(agent.id, err))}>Stop</button>}
       </div>}
-      {open === e.task?.id && <pre className="mono" style={{ margin: 0, fontSize: 10.5, maxHeight: 180, overflow: 'auto', whiteSpace: 'pre-wrap',
+      {e.task && open === e.task.id && <pre className="mono" style={{ margin: 0, fontSize: 10.5, maxHeight: 180, overflow: 'auto', whiteSpace: 'pre-wrap',
         background: 'var(--bg)', border: '1px solid var(--line)', borderRadius: 6, padding: 6, color: 'var(--text2)' }}>{output}</pre>}
     </div>)}
   </Card>
