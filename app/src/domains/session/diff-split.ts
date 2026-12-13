@@ -64,3 +64,20 @@ export function splitDiffRows(diff: string): SplitRow[] {
   flushRun(rows, dels, adds)
   return rows
 }
+
+/** split one unified diff into per-file chunks (for the all-files sections) */
+export function splitUnifiedDiff(diff: string): { path: string; diff: string }[] {
+  const out: { path: string; diff: string }[] = []
+  let current: { path: string; lines: string[] } | null = null
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('diff --git')) {
+      if (current) out.push({ path: current.path, diff: current.lines.join('\n') })
+      const m = line.match(/ b\/(.+)$/)
+      current = { path: m ? m[1] : line.slice(11), lines: [line] }
+      continue
+    }
+    current?.lines.push(line)
+  }
+  if (current) out.push({ path: current.path, diff: current.lines.join('\n') })
+  return out
+}

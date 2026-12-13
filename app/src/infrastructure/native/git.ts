@@ -62,3 +62,15 @@ export async function gitCommit(cwd: string, message: string): Promise<string> {
   if (!isTauri) throw new Error('git requires the desktop app')
   return await invoke<string>('git_commit', { cwd, message })
 }
+
+/** Record the working tree (tracked and untracked) as a git tree id, without touching the index. */
+export async function gitSnapshot(cwd: string): Promise<string> {
+  if (!isTauri) throw new Error('git requires the desktop app')
+  return await invoke<string>('git_snapshot', { cwd })
+}
+
+/** The diff from a snapshot to the working tree now. */
+export async function gitSnapshotDiff(cwd: string, from: string): Promise<string> {
+  if (!isTauri) throw new Error('git requires the desktop app')
+  return await invoke<string>('git_snapshot_diff', { cwd, from })
+}

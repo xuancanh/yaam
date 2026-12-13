@@ -146,6 +146,62 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| e.to_string())?
 }
 
+/// Record the whole working tree (tracked and untracked, honoring
+/// .gitignore) as a tree object. A scratch copy of the index keeps git's stat
+/// cache fast and leaves the user's staging untouched.
+pub fn snapshot(cwd: &str) -> Result<String, String> {
+    let index = run_git(cwd, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    let scratch = std::env::temp_dir().join(format!(
+        "yaam-snapshot-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+    ));
+    if std::path::Path::new(&index).exists() {
+        std::fs::copy(&index, &scratch).map_err(|e| e.to_string())?;
+    }
+    let with_index = |args: &[&str]| -> Result<String, String> {
+        let out = run_bounded(
+            Command::new("git").args(args).current_dir(expand_tilde(cwd)).env("GIT_INDEX_FILE", &scratch),
+            GIT_TIMEOUT,
+            GIT_OUTPUT_CAP,
+        )?;
+        if out.code != Some(0) {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let tree = with_index(&["add", "-A", "."]).and_then(|_| with_index(&["write-tree"]));
+    let _ = std::fs::remove_file(&scratch);
+    let tree = tree?;
+    if tree.len() < 40 || !tree.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("git returned an invalid tree".into());
+    }
+    Ok(tree)
+}
+
+/// What changed between a snapshot and the working tree now.
+pub fn snapshot_diff(cwd: &str, from: &str) -> Result<String, String> {
+    if from.len() < 40 || !from.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Expected a snapshot id".into());
+    }
+    let to = snapshot(cwd)?;
+    let out = git_bounded(cwd, &["diff", "--no-color", "--no-ext-diff", from, &to])?;
+    if out.code != Some(0) {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(diff_text(&out))
+}
+
+#[tauri::command]
+pub async fn git_snapshot(cwd: String) -> Result<String, String> {
+    blocking(move || snapshot(&cwd)).await
+}
+
+#[tauri::command]
+pub async fn git_snapshot_diff(cwd: String, from: String) -> Result<String, String> {
+    blocking(move || snapshot_diff(&cwd, &from)).await
+}
+
 #[tauri::command]
 pub async fn git_diff(cwd: String) -> Result<String, String> {
     blocking(move || diff(&cwd)).await
@@ -212,6 +268,31 @@ pub async fn git_commit(cwd: String, message: String) -> Result<String, String> 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn snapshot_diff_sees_one_turn_without_touching_the_index() {
+        let dir = std::env::temp_dir().join(format!("yaam-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sh = |cmd: &str| {
+            let out = std::process::Command::new("/bin/sh").args(["-c", cmd]).current_dir(&dir).output().unwrap();
+            assert!(out.status.success(), "{cmd}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        sh("git init -q && git config user.email t@t && git config user.name t && echo one > a.txt && git add a.txt && git commit -qm init");
+        sh("echo before >> a.txt && echo staged > s.txt && git add s.txt");
+        let d = dir.to_str().unwrap();
+        let start = super::snapshot(d).unwrap();
+        sh("echo turn >> a.txt && echo fresh > new.txt && echo ignored > skip.log && echo '*.log' > .gitignore");
+        let diff = super::snapshot_diff(d, &start).unwrap();
+        assert!(diff.contains("+turn"), "{diff}");
+        assert!(diff.contains("new.txt"), "{diff}");
+        assert!(!diff.contains("+before"), "{diff}");
+        assert!(!diff.contains("skip.log"), "{diff}");
+        assert_eq!(sh("git diff --cached --name-only").trim(), "s.txt");
+        assert!(super::snapshot_diff(d, "nope").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::parse_porcelain_status;
 
     /// End-to-end cover over the bounded exec path: status and diff still work

@@ -9,7 +9,8 @@ import { buildCfg, callApi, hasCreds } from '../../llm/client'
 import type { Agent } from '../../core/types'
 import { Icon } from '../../components/ui'
 import { CodeEditor } from './lazy-editor'
-import { splitDiffRows } from './diff-split'
+import { splitDiffRows, splitUnifiedDiff } from './diff-split'
+import { onTurnReview, takeTurnReview } from './turn-diff'
 import type { SplitCell } from './diff-split'
 import { repoLabel } from '../../shared/git-repos'
 import { highlight, langForFile } from '../../core/highlight'
@@ -69,22 +70,7 @@ export function buildTree(files: FileRow[]): TreeRow[] {
   return rows
 }
 
-/** split one unified diff into per-file chunks (for the all-files sections) */
-export function splitUnifiedDiff(diff: string): { path: string; diff: string }[] {
-  const out: { path: string; diff: string }[] = []
-  let current: { path: string; lines: string[] } | null = null
-  for (const line of diff.split('\n')) {
-    if (line.startsWith('diff --git')) {
-      if (current) out.push({ path: current.path, diff: current.lines.join('\n') })
-      const m = line.match(/ b\/(.+)$/)
-      current = { path: m ? m[1] : line.slice(11), lines: [line] }
-      continue
-    }
-    current?.lines.push(line)
-  }
-  if (current) out.push({ path: current.path, diff: current.lines.join('\n') })
-  return out
-}
+export { splitUnifiedDiff }
 
 const STATUS_COLORS: Record<string, string> = {
   A: 'var(--green)', '?': 'var(--green)', M: 'var(--amber)', R: 'var(--amber)', D: 'var(--red-soft)', U: 'var(--red-soft)',
@@ -344,8 +330,12 @@ interface DiffSection {
 /** The shared git body: toolbar (repo picker, view toggle, refresh), the
  *  staged/unstaged tree + commit box on the left, diffs on the right, and an
  *  optional host-supplied footer (the review drawer's merge/approve row). */
-export function GitWorkbench({ cwd, worktree, footer, fs = sessionFs(undefined, ''), compact, agentId }: {
+export function GitWorkbench({ cwd, worktree, footer, fs = sessionFs(undefined, ''), compact, agentId, turnDiff, turnOwner }: {
   cwd?: string
+  /** what the session's last GUI turn changed, for the Last turn scope */
+  turnDiff?: Agent['acpTurnDiff']
+  /** the session whose turn reviews this panel should answer */
+  turnOwner?: string
   /** the session that made the changes: review comments are sent to it */
   agentId?: string
   /** worktree info when the work happens in an isolated mirror */
@@ -374,6 +364,11 @@ export function GitWorkbench({ cwd, worktree, footer, fs = sessionFs(undefined, 
     agentId && cwd && reviewDraft(JSON.stringify([agentId, cwd, worktree?.root]))?.baseline === 'fork' ? 'all' : 'single')
   /** side-by-side (old | new) instead of the unified diff */
   const [sideBySide, setSideBySide] = useState(false)
+  /** every uncommitted change, or only what the last turn did */
+  const [scope, setScope] = useState<'all' | 'turn'>(() => turnOwner && turnDiff && takeTurnReview(turnOwner) ? 'turn' : 'all')
+  useEffect(() => turnOwner ? onTurnReview(turnOwner, () => setScope('turn')) : undefined, [turnOwner])
+  const turnSections = useMemo(() => turnDiff ? splitUnifiedDiff(turnDiff.diff) : [], [turnDiff])
+  const showTurn = scope === 'turn' && !!turnDiff
   // review comments (unified view): keyed by the reviewed folder; only when
   // a session owns the changes, since the comments are sent to it
   const reviewKey = agentId && cwd ? JSON.stringify([agentId, cwd, worktree?.root]) : undefined
@@ -621,6 +616,12 @@ export function GitWorkbench({ cwd, worktree, footer, fs = sessionFs(undefined, 
             : statuses.length > 1 ? `${cwd} · ${statuses.length} repos` : cwd}
           {worktree ? ' · isolated worktree' : ''}
         </span>
+        {turnDiff && <div role="radiogroup" aria-label="Changes to show" style={{ display: 'flex', gap: 2, background: 'var(--bg)', border: '1px solid var(--line)', borderRadius: 8, padding: 2, flex: 'none' }}>
+          {([['all', 'All changes'], ['turn', 'Last turn · ' + turnDiff.files]] as const).map(([v, label]) => <button key={v} role="radio" aria-checked={scope === v}
+            title={v === 'turn' ? 'Only what the agent changed in its last turn, from snapshots at its start and end' : 'Every uncommitted change in this folder'}
+            onClick={() => setScope(v)} style={{ border: 'none', borderRadius: 6, padding: '2px 9px', fontSize: 11.5, cursor: 'pointer',
+              background: scope === v ? 'var(--panel3)' : 'transparent', color: scope === v ? 'var(--text)' : 'var(--mut)' }}>{label}</button>)}
+        </div>}
         <button
           className="icon-btn"
           title={sideBySide ? 'Side-by-side diff — click for unified' : 'Unified diff — click for side-by-side (old | new)'}
@@ -680,6 +681,7 @@ export function GitWorkbench({ cwd, worktree, footer, fs = sessionFs(undefined, 
           <textarea readOnly value={draft.text} />
           <button className="open-btn" onClick={() => updateReviewDraft(reviewKey)}>Discard draft</button>
         </div>}
+      {showTurn ? <TurnChanges sections={turnSections} split={sideBySide} at={turnDiff!.at} /> :
       <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
         <div style={{
           ...(fileColShare != null
@@ -816,11 +818,27 @@ export function GitWorkbench({ cwd, worktree, footer, fs = sessionFs(undefined, 
             <div style={{ padding: 16, fontSize: 12, color: 'var(--dim)' }}>no changes</div>
           )}
         </div>
-      </div>
+      </div>}
 
       {footer}
     </div>
   )
+}
+
+/** The last turn's diff, every file in one scroll. Read-only: stage and
+ *  comment from All changes, where lines stay current. */
+function TurnChanges({ sections, split, at }: { sections: { path: string; diff: string }[]; split: boolean; at: number }) {
+  return <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', background: 'var(--bg3)' }}>
+    <div style={{ padding: '8px 14px', fontSize: 11.5, color: 'var(--dim)', borderBottom: '1px solid var(--line)' }}>
+      {sections.length ? `${sections.length} file${sections.length > 1 ? 's' : ''} changed in the turn that ended ${new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+        : 'The last turn changed no files.'}
+    </div>
+    {sections.map(sec => <div key={sec.path}>
+      <div className="mono" style={{ position: 'sticky', top: 0, zIndex: 1, padding: '6px 14px', fontSize: 11, fontWeight: 600, color: 'var(--text2)',
+        background: 'var(--panel2)', borderBottom: '1px solid var(--line)', borderTop: '1px solid var(--line)' }}>{sec.path}</div>
+      <DiffView baseline="working" diff={sec.diff} split={split} path={sec.path} />
+    </div>)}
+  </div>
 }
 
 /** Inline changes panel for one session (docked right or bottom of the pane):
@@ -836,6 +854,8 @@ export function GitSidePanel({ agent, compact }: { agent: Agent; compact?: boole
       worktree={agent.worktree}
       fs={fs}
       compact={compact}
+      turnDiff={agent.acpTurnDiff}
+      turnOwner={agent.id}
       footer={agent.worktree ? <WorktreeMergeBar agent={agent} /> : undefined}
     />
   )
