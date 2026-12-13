@@ -1,7 +1,8 @@
+import { sessionState } from '../core/session-state'
 import { useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import type { Agent } from '../core/types'
-import { STATUS_META, hexToRgba } from '../core/data'
+import { STATUS_META, hexToRgba, uiTint } from '../core/data'
 
 /** Render one or more SVG paths with the shared icon defaults. */
 export function Icon({ paths, size = 17, stroke = 1.6, style }: {
@@ -46,17 +47,17 @@ export function StatusPill({ agent, small }: { agent: Agent; small?: boolean }) 
     ? agent.status === 'running'
       ? { label: 'Thinking', color: STATUS_META.running.color }
       : { label: 'Ready', color: '#8B93A1' }
-    : STATUS_META[agent.status] || STATUS_META.idle
-  // running = calm static light; flashing means "look at me" (needs/attention)
-  const anim = agent.status === 'needs' || agent.attention
+    : sessionState(agent)
+  // calm static light at rest; pulsing while working or when it wants you
+  const anim = agent.kind !== 'chat' && sessionState(agent).pulse
     ? 'cpulse 1.1s ease-in-out infinite' : 'none'
   return (
     <div style={{
       display: 'flex', alignItems: 'center', gap: 6, background: 'var(--panel2)',
       border: '1px solid var(--line)', borderRadius: 20, padding: '3px 9px', flexShrink: 0,
     }}>
-      <span style={{ width: 6, height: 6, borderRadius: '50%', background: sm.color, animation: anim }} />
-      <span style={{ fontSize: small ? 10 : 10.5, fontWeight: 600, color: sm.color }}>{sm.label}</span>
+      <span style={{ width: 6, height: 6, borderRadius: '50%', background: uiTint(sm.color), animation: anim }} />
+      <span style={{ fontSize: small ? 10 : 10.5, fontWeight: 600, color: uiTint(sm.color) }}>{sm.label}</span>
     </div>
   )
 }

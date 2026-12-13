@@ -3,6 +3,7 @@
 // what they need from the user — decisions first, live work second, everything
 // else after. The board columns stay the planning view; this is the working
 // view over the same records.
+import { sessionState } from '../../core/session-state'
 import type { Agent, BoardTask } from '../../core/types'
 
 export type RunRef =
@@ -75,7 +76,8 @@ export function runStatusLabel(run: RunRef): { label: string; tone: 'amber' | 'g
   if (task?.col === 'review') return { label: 'review', tone: 'amber' }
   if (agent?.actionNeeded) return { label: 'action needed', tone: 'amber' }
   if (task?.awaitingUser || agent?.status === 'needs' || agent?.attention) return { label: 'waiting on you', tone: 'amber' }
-  if (agent?.status === 'running') return { label: 'running', tone: 'green' }
+  if (agent?.guiDraft) return { label: 'draft', tone: 'mut' }
+  if (agent?.status === 'running') return { label: sessionState(agent).label.toLowerCase(), tone: 'green' }
   if (task?.col === 'done') return { label: 'done', tone: 'mut' }
   if (task && !agent) return { label: task.scheduleAt ? 'scheduled' : 'not started', tone: 'mut' }
   return { label: 'idle', tone: 'mut' }
