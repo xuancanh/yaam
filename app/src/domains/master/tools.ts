@@ -37,7 +37,7 @@ export const TOOLS = [
         command: { type: 'string', description: 'full command line, e.g. "claude -p"; ignored when terminal=true' },
         cwd: { type: 'string', description: 'working directory (optional)' },
         name: { type: 'string', description: 'display name (optional)' },
-        gui_agent: { type: 'string', enum: ['codex-app-server','opencode-acp','claude-acp','gemini-acp','kiro-acp','dsh-acp'],
+        gui_agent: { type: 'string', enum: ['codex-app-server','opencode-acp','claude-acp','gemini-acp','agy-acp','kiro-acp','dsh-acp'],
           description: 'Only when the user wants a YAAM GUI session. Requires an absolute local cwd. Ignores command. Wait for ready before sending.' },
         terminal: { type: 'boolean', description: 'launch the configured Terminal shell directly instead of parsing command' },
       },

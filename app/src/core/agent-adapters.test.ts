@@ -34,6 +34,14 @@ describe('session-id strategy', () => {
     expect(ADAPTERS.codex.sessionId).toBe('detect')
     expect(ADAPTERS.opencode.sessionId).toBe('detect')
   })
+  it('agy maps templates to its documented flags', () => {
+    const spec = { mode: 'ephemeral' as const, model: 'gemini-3-pro', systemPrompt: 'Be brief', approval: 'edits' as const, extraArgs: '', prompt: 'fix it' }
+    expect(ADAPTERS.agy.buildArgs(spec)).toEqual(['--model', "'gemini-3-pro'", '--mode', 'accept-edits', '-p', "'Be brief\n\nfix it'"])
+    expect(ADAPTERS.agy.buildArgs({ ...spec, mode: 'interactive', approval: 'full', model: '', systemPrompt: '' }))
+      .toEqual(['--dangerously-skip-permissions', '-i', "'fix it'"])
+    expect(adapterFor(undefined, '/usr/local/bin/agy')?.id).toBe('agy')
+  })
+
   it('gemini mints and resumes by uuid; omp detects', () => {
     expect(ADAPTERS.gemini.sessionId).toBe('mint')
     expect(ADAPTERS.gemini.mintFlag!('u-1')).toBe('--session-id u-1')

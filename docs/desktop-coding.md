@@ -14,6 +14,7 @@
 | Codex via ACP | `codex-acp` | ACP via the [Codex adapter](https://github.com/agentclientprotocol/codex-acp) |
 | OpenCode | `opencode acp` | ACP |
 | Gemini CLI | `gemini --acp` | ACP |
+| Antigravity | `agy acp` | ACP, built into the [Antigravity CLI](https://antigravity.google/docs/cli/acp/) |
 | Kiro | `kiro-cli acp` | ACP |
 | DeepSeek Harness | `dsh --profile acp` | ACP |
 | Custom ACP | your command | ACP over stdio |

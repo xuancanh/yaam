@@ -277,7 +277,7 @@ fn prepare_gui_root(home: &Path, kind: &str) -> Result<(), String> {
     let root = match kind {
         "claude-acp" => ".claude",
         "codex-acp" | "codex-app-server" => ".codex",
-        "gemini-acp" => ".gemini",
+        "gemini-acp" | "agy-acp" => ".gemini",
         _ => return Ok(()),
     };
     let path = home.join(root);

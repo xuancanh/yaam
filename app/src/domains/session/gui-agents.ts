@@ -7,6 +7,7 @@ const presets = [
   ['codex', 'Codex via ACP', 'codex-acp', '@agentclientprotocol/codex-acp'],
   ['opencode', 'OpenCode', 'opencode acp'],
   ['gemini', 'Gemini CLI', 'gemini --acp'],
+  ['agy', 'Antigravity', 'agy acp'],
   ['kiro', 'Kiro', 'kiro-cli acp'],
   ['dsh', 'DeepSeek Harness', 'dsh --profile acp'],
 ] as const

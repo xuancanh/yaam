@@ -4,7 +4,7 @@
 // adapterFor() instead of sniffing binary names or switching on probe ids.
 import type { AgentType } from './entities'
 
-export type AdapterId = 'claude' | 'codex' | 'opencode' | 'kiro' | 'gemini' | 'omp'
+export type AdapterId = 'claude' | 'codex' | 'opencode' | 'kiro' | 'gemini' | 'omp' | 'agy'
 
 /** Quote an arbitrary string for safe use as one POSIX shell argument. */
 export function shQuote(s: string): string {
@@ -52,7 +52,7 @@ export interface AgentAdapter {
   mcpConfigFlag?: (url: string) => string
   /** where the CLI persists session state, for structured readers (Phase 1.2+).
    *  Descriptive today; not yet consumed at runtime. */
-  store: { kind: 'claude-projects' | 'codex-rollouts' | 'opencode-server' | 'kiro-cli' | 'gemini-chats' | 'omp-sessions'; note: string }
+  store: { kind: 'claude-projects' | 'codex-rollouts' | 'opencode-server' | 'kiro-cli' | 'gemini-chats' | 'omp-sessions' | 'agy-conversations'; note: string }
   /** env assignment identifying the session to file-installed hooks (the hook
    *  command forwards it back, so events map to the exact session) */
   sessionEnv?: (id: string) => string
@@ -205,6 +205,27 @@ export const ADAPTERS: Record<AdapterId, AgentAdapter> = {
       return parts
     },
     store: { kind: 'omp-sessions', note: '~/.omp/agent/sessions/<encoded-cwd>/<ts>_<id>.jsonl (PI_CODING_AGENT_DIR overrides the root)' },
+  },
+  agy: {
+    id: 'agy',
+    bins: ['agy'],
+    // Google Antigravity CLI. Conversation ids are allocated by agy and its
+    // SQLite store is undocumented, so resume uses `--continue`, which is
+    // scoped to the working folder.
+    sessionId: 'detect',
+    buildArgs: spec => {
+      const parts: string[] = []
+      if (spec.model.trim()) parts.push('--model', shQuote(spec.model.trim()))
+      if (spec.approval === 'safe') parts.push('--mode', 'plan')
+      if (spec.approval === 'edits') parts.push('--mode', 'accept-edits')
+      if (spec.approval === 'full') parts.push('--dangerously-skip-permissions')
+      if (spec.extraArgs.trim()) parts.push(spec.extraArgs.trim())
+      // no system-prompt flag; fold it into the prompt
+      const full = [spec.systemPrompt.trim(), spec.prompt].filter(Boolean).join('\n\n')
+      if (full) parts.push(spec.mode === 'ephemeral' ? '-p' : '-i', shQuote(full))
+      return parts
+    },
+    store: { kind: 'agy-conversations', note: 'SQLite conversations in the agy app data directory; settings and logs under ~/.gemini/antigravity-cli' },
   },
 }
 
