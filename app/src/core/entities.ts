@@ -694,7 +694,17 @@ export interface AppearanceSettings {
   /** markdown table font size, px */
   tableFontSize?: number
   tableFont?: 'sans' | 'mono'
+  /** GUI thread palette, independent of the app theme; 'auto' follows the app */
+  guiTheme?: GuiThemeName
+  /** GUI thread reading font */
+  guiFont?: 'sans' | 'serif' | 'system' | 'mono'
+  /** GUI thread text size, px */
+  guiTextSize?: number
+  /** GUI thread line width */
+  guiWidth?: 'narrow' | 'normal' | 'wide'
 }
+
+export type GuiThemeName = 'auto' | 'dark' | 'midnight' | 'forest' | 'light' | 'paper' | 'sakura'
 
 /** A saved remote machine agents can run on over SSH (inside tmux for
  *  durability). Auth is keys/ssh-agent only — `identityFile` is a path, never
@@ -817,6 +827,8 @@ export interface OrchestrationSettings {
   workMode?: 'tabs' | 'runs'
   /** How much of a GUI turn's tool work to show: folded recaps (default), every step, or none. */
   guiSteps?: 'summary' | 'all' | 'hidden'
+  /** Show the session details rail beside GUI threads (hidden in narrow panes) */
+  guiRail?: boolean
   /** Developer mode: in-app debug log (HTTP failures, console errors) and the
    *  Web Inspector button in Settings → General */
   devMode?: boolean

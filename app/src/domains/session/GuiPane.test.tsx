@@ -11,7 +11,7 @@ import { buildLaunch } from './launch'
 import { applyAcpEvent } from './acp-events'
 import { acpCancel } from '../../core/native'
 
-vi.mock('../../core/native', () => ({ isTauri: true, guiInstalled: async () => true, gitStatus: async () => ({ files: [] }), listDir: async () => [], pickFolder: async () => null, acpCancel: vi.fn(async () => {}), acpRespondPermission: vi.fn(async () => {}) }))
+vi.mock('../../core/native', () => ({ isTauri: true, guiInstalled: async () => true, gitStatus: async () => ({ files: [] }), gitDiff: async () => '', listDir: async () => [], pickFolder: async () => null, acpCancel: vi.fn(async () => {}), acpRespondPermission: vi.fn(async () => {}) }))
 afterEach(() => { cleanup(); useAppStore.setState({ agents: [] }) })
 
 describe('Work session interface', () => {
@@ -202,4 +202,27 @@ it('starts a draft thread from its composer and switches agents in place', () =>
   fireEvent.keyDown(field, { key: 'Enter' })
   expect(startThread).toHaveBeenCalledWith(draft.id, 'Fix checkout')
   expect((field as HTMLTextAreaElement).value).toBe('')
+})
+
+it('offers YAAM actions in the slash menu and runs them at once', () => {
+  const newThread = vi.fn()
+  const { agent } = buildLaunch({ command: 'opencode acp', typeId: 'opencode-acp', cwd: '/repo' }, [], 'ws')!
+  agent.acpLive = { connection: 'live', ready: true, commands: [{ name: 'review', description: 'Review' }] }
+  useAppStore.setState({ agents: [agent], skills: [] } as never)
+  const view = render(<ActionsCtx.Provider value={{ newThread } as unknown as ConductorActions}>
+    <GuiPane agent={agent} active changesOpen={false} toggleChanges={() => {}} />
+  </ActionsCtx.Provider>)
+  const field = view.getByLabelText('Message OpenCode') as HTMLTextAreaElement
+  fireEvent.change(field, { target: { value: '/', selectionStart: 1 } })
+  field.setSelectionRange(1, 1)
+  fireEvent.click(field)
+  const options = view.getAllByRole('option').map(o => o.textContent)
+  expect(options[0]).toContain('/review')
+  expect(options.some(o => o?.includes('/new'))).toBe(true)
+  fireEvent.change(field, { target: { value: '/ne' } })
+  field.setSelectionRange(3, 3)
+  fireEvent.click(field)
+  fireEvent.keyDown(field, { key: 'Enter' })
+  expect(newThread).toHaveBeenCalledWith('/repo', 'opencode-acp')
+  expect(field.value).toBe('')
 })

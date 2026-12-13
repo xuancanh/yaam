@@ -6,7 +6,10 @@ import { failedPrompt } from './gui-retry'
 import { InterruptedQueue, WaitingForStop } from './GuiInterruption'
 import { GuiRecovery } from './GuiRecovery'
 import { useAppStore } from '../../core/store'
-import { GuiInput } from './GuiInput'
+import { GuiInput, type GuiAction } from './GuiInput'
+import { GuiLookButton } from './GuiLookMenu'
+import { ThreadRail } from './ThreadRail'
+import { guiSurfaceProps, useGuiLook } from './gui-look'
 import { GuiContext } from './GuiContext'
 import { draftLabel, prepareGuiPrompt } from './gui-context'
 import { acpCancel, acpModel, acpSteer } from '../../core/native'
@@ -20,7 +23,7 @@ import { failedItem, turnEndLabel, workSummary } from './gui-work'
 const row = { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } as const
 const card = { background: 'var(--panel)', border: '1px solid var(--line2)', borderRadius: 12, padding: '10px 12px' }
 const secondary = { color: 'var(--mut)', fontSize: 12 }
-const column = { width: '100%', maxWidth: 800, margin: '0 auto', minWidth: 0 }
+const column = { width: '100%', maxWidth: 'var(--gui-width)', margin: '0 auto', minWidth: 0 }
 const button = { flex: 'none', padding: '5px 11px', fontSize: 12 }
 const select = { ...button, maxWidth: 180, padding: '4px 8px', color: 'var(--text2)', background: 'transparent', border: '1px solid transparent', borderRadius: 8 }
 const round = { flex: 'none', width: 30, height: 30, borderRadius: 15, display: 'grid', placeItems: 'center', padding: 0 } as const
@@ -39,7 +42,7 @@ function UserBubble({ text }: { text: string }) {
     background: 'var(--panel2)', border: '1px solid var(--line2)', borderRadius: 18, borderBottomRightRadius: 6, color: 'var(--text)' }}>{text}</div>
 }
 
-const Item = memo(function Item({ item, name }: { item: AcpItem; name: string }) {
+const Item = memo(function Item({ item, name, compact }: { item: AcpItem; name: string; compact?: boolean }) {
   switch (item.kind) {
     case 'correction':
     case 'user':
@@ -64,6 +67,14 @@ const Item = memo(function Item({ item, name }: { item: AcpItem; name: string })
         : <div style={secondary}><ToolTitle item={item} /></div>
     }
     case 'plan':
+      if (compact) {
+        const steps = item.text.split('\n').filter(Boolean)
+        const done = steps.filter(l => l.startsWith('✓ ')).length
+        return <details className="gui-work" style={secondary}>
+          <summary style={{ cursor: 'pointer' }}>Plan · {done} of {steps.length} done</summary>
+          <div style={{ whiteSpace: 'pre-wrap', marginTop: 6, paddingLeft: 12, borderLeft: '2px solid var(--line2)' }}>{item.text}</div>
+        </details>
+      }
       return <div style={{ ...card, ...secondary, whiteSpace: 'pre-wrap' }}><div style={{ color: 'var(--text2)', fontWeight: 600, marginBottom: 4 }}>Plan</div>{item.text}</div>
     case 'error':
       return <div role="alert" style={{ color: 'var(--red-soft)', fontSize: 13 }}>{item.text}</div>
@@ -143,7 +154,7 @@ function TurnEnd({ item, started, edited, onReview }: { item: AcpItem; started?:
   </div>
 }
 
-const Transcript = memo(function Transcript({ feed, name, busy, onReview, steps }: { feed: AcpItem[]; name: string; busy: boolean; onReview?: () => void; steps: Steps }) {
+const Transcript = memo(function Transcript({ feed, name, busy, onReview, steps, railPlan }: { feed: AcpItem[]; name: string; busy: boolean; onReview?: () => void; steps: Steps; railPlan: boolean }) {
   const groups: AcpItem[][] = []
   for (const item of feed) {
     const last = groups.at(-1)
@@ -164,7 +175,7 @@ const Transcript = memo(function Transcript({ feed, name, busy, onReview, steps 
     if (workItem(first) && steps === 'hidden') return null
     if (workItem(first) && steps === 'all') return group.map(item => <Item key={item.id} item={item} name={name} />)
     return group.length < 2 || !workItem(first)
-      ? <Item key={first.id} item={first} name={name} />
+      ? <Item key={first.id} item={first} name={name} compact={railPlan && first.kind === 'plan'} />
       : <Work key={first.id} items={group} live={busy && index === groups.length - 1} name={name} open={false} />
   })
 })
@@ -174,8 +185,10 @@ const Transcript = memo(function Transcript({ feed, name, busy, onReview, steps 
 export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, openShell }: {
   agent: Agent; active: boolean; toggleChanges: () => void; changesOpen: boolean; openShell?: () => void
 }) {
-  const { sendPrompt, updateSettings } = useActions()
+  const { sendPrompt, updateSettings, newThread } = useActions()
   const steps = useConductorSelector(s => s.settings.guiSteps) ?? 'summary'
+  const look = useGuiLook()
+  const rail = useConductorSelector(s => s.settings.guiRail) ?? true
   const cycleSteps = () => updateSettings({ guiSteps: STEPS[(STEPS.findIndex(([v]) => v === steps) + 1) % STEPS.length][0] })
   const agent = useConductorSelector(s => s.agents.find(a => a.id === initial.id)) ?? initial
   const { id, acpLive: live, status } = agent
@@ -287,9 +300,14 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
   // The opening message of a new thread waits here until the agent is ready.
   const boot = !feed.length && !stopped ? live?.boot : undefined
   const empty = !feed.length && !stopped && !boot
+  const composerActions: GuiAction[] = [
+    { name: 'new', description: 'New thread with this agent in this folder', run: () => { newThread(agent.worktree?.base ?? agent.cwd, agent.typeId) } },
+    { name: 'diff', description: changesOpen ? 'Hide the changes panel' : 'Review the changes in this folder', run: toggleChanges },
+    ...(settings.length ? [{ name: 'model', description: 'Change the model or mode', run: () => document.getElementById(id + '-setting-0')?.focus() }] : []),
+  ]
   const [away, setAway] = useState(false)
   return (
-    <div className="gui-surface" role="region" aria-label={agent.name + ' in ' + agent.cwd}
+    <div {...guiSurfaceProps(look)} role="region" aria-label={agent.name + ' in ' + agent.cwd}
       onKeyDown={e => { if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'o') { e.preventDefault(); cycleSteps() } }}>
     <div style={{ display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: 0, flex: 1, overflowWrap: 'anywhere' }}>
       <div ref={scroller} onMouseUp={() => setGuiSelection(id, window.getSelection()?.toString().trim() ?? '')} onScroll={e => {
@@ -297,13 +315,13 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
         follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 50
         if (away === follow.current) setAway(!follow.current)
       }} style={{ ...(empty ? { flex: 'none', marginTop: 'auto' } : { flex: 1 }), minHeight: 0, overflow: 'auto', padding: '20px clamp(12px, 3%, 30px)', display: 'flex', flexDirection: 'column' }}>
-        <div style={{ ...column, display: 'flex', flexDirection: 'column', gap: 14, fontSize: 15, lineHeight: 1.65, marginBlock: feed.length || boot ? 0 : 'auto' }}>
+        <div style={{ ...column, display: 'flex', flexDirection: 'column', gap: 14, fontSize: 'var(--gui-size)', fontFamily: 'var(--gui-font)', lineHeight: 1.65, marginBlock: feed.length || boot ? 0 : 'auto' }}>
           {!feed.length && !boot && <div style={{ textAlign: 'center' }}>
             <div className="grotesk" style={{ fontSize: 22, fontWeight: 600 }}>{status === 'error' ? 'The agent stopped' : stopped ? 'Session ended' : 'What should we build?'}</div>
             <div style={{ ...secondary, marginTop: 4 }}>{agent.name} in {agent.cwd?.split('/').filter(Boolean).at(-1) ?? agent.cwd}</div>
           </div>}
           {agent.acpHistoryClipped && <div style={{ ...secondary, textAlign: 'center' }}>Earlier messages are not kept.</div>}
-          <Transcript feed={feed} name={agent.name} busy={busy} onReview={changesOpen ? undefined : toggleChanges} steps={steps} />
+          <Transcript feed={feed} name={agent.name} busy={busy} onReview={changesOpen ? undefined : toggleChanges} steps={steps} railPlan={rail} />
           {boot && <>
             <UserBubble text={boot} />
             <span role="status" style={{ ...secondary, color: 'var(--accent)' }}>Starting {agent.name}…</span>
@@ -380,13 +398,13 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
             <div className="gui-composer" style={{ ...card, padding: '6px 8px 8px', borderRadius: 16, minWidth: 0 }}>
               <GuiContext agent={agent} open={contextOpen} disabled={sending || !ready} />
               <GuiInput agent={agent} field={text} sending={sending} loading={reading} onReading={setReading} onSubmit={() => void submit()}
-                onEscape={busy && !live?.cancelling ? stop : undefined} />
+                onEscape={busy && !live?.cancelling ? stop : undefined} actions={composerActions} />
               <div style={{ ...row, gap: 6 }}>
                 <button className="icon-btn" style={round} aria-expanded={contextOpen} aria-label="Attach" title="Attach files, images or output · @ for project files"
                   disabled={sending || !ready} onClick={() => setContextOpen(!contextOpen)}>
                   <Icon size={15} paths={['M12 5v14', 'M5 12h14']} />
                 </button>
-                {settings.map(option => <select key={option.id} aria-label={option.label || 'Model'} title={option.label || 'Model'} className="select-field gui-chip" style={select}
+                {settings.map((option, index) => <select key={option.id} id={id + '-setting-' + index} aria-label={option.label || 'Model'} title={option.label || 'Model'} className="select-field gui-chip" style={select}
                   disabled={!!decision || busy || sending || live?.changingModel} value={option.current} onChange={e => {
                     patchGui(id, { changingModel: true })
                     void acpModel(id, option.id, e.target.value, option.boolean).catch(err => {
@@ -414,6 +432,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
             </div>
             {<div style={{ ...row, ...secondary, gap: 10, padding: '0 4px', fontSize: 11.5 }}>
               {feed.length > 0 && <StepsControl value={steps} onChange={v => updateSettings({ guiSteps: v })} />}
+              <GuiLookButton />
               <span style={{ flex: 1 }} />
               {sandbox.active && <span>{sandbox.label}</span>}
               {live?.usage && <span title={live.usage.used.toLocaleString() + ' / ' + live.usage.size.toLocaleString() + ' tokens'}
@@ -425,6 +444,13 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
         </div>
       </div>
     </div>
+    {rail
+      ? <ThreadRail agent={agent} onReview={toggleChanges} onHide={() => updateSettings({ guiRail: false })} />
+      : <button className="icon-btn gui-rail-toggle" aria-label="Show session details" title="Show session details"
+          onClick={() => updateSettings({ guiRail: true })}
+          style={{ position: 'absolute', top: 8, right: 10, width: 26, height: 26, borderRadius: 7 }}>
+          <Icon size={14} stroke={1.7} paths={['M4 5h16v14H4z', 'M15 5v14']} />
+        </button>}
     </div>
   )
 }

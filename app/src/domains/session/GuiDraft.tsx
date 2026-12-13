@@ -8,7 +8,9 @@ import { Icon } from '../../components/ui'
 import { setGuiDraft } from './acp-events'
 import { GuiMcpPicker } from './GuiMcpPicker'
 import { InstallAdapter } from './InstallAdapter'
+import { GuiLookButton } from './GuiLookMenu'
 import { recentCwdsFor } from './recent-cwds'
+import { guiSurfaceProps, useGuiLook } from './gui-look'
 import { draftBlocker, threadAgents, withDraftAgent, withDraftFolder, type DraftChoices } from './thread-draft'
 
 const FOLDER_ICON = ['M3 7a2 2 0 012-2h4l2 2h9a1 1 0 011 1v10a2 2 0 01-2 2H5a2 2 0 01-2-2V7z']
@@ -47,6 +49,7 @@ export function GuiDraft({ agent: initial }: { agent: Agent }) {
   const [menu, setMenu] = useState<{ kind: 'agent' | 'folder'; x: number; y: number }>()
   const [path, setPath] = useState('')
   const field = useRef<HTMLTextAreaElement>(null)
+  const look = useGuiLook()
   const shell = s.settings.shell || 'zsh'
   const executable = (agent.cmd ?? '').trim().split(/\s+/)[0]
   const [missing, setMissing] = useState('')
@@ -79,13 +82,15 @@ export function GuiDraft({ agent: initial }: { agent: Agent }) {
   const recent = recentCwdsFor(s.settings, s.agents.filter(a => !a.guiDraft), undefined, 8)
   const folder = cwd.split('/').filter(Boolean).at(-1) || cwd
 
-  return <div style={{ flex: 1, minHeight: 0, overflow: 'auto', display: 'flex', flexDirection: 'column', padding: '24px clamp(16px, 4%, 40px)' }}>
-    <div style={{ width: '100%', maxWidth: 760, margin: 'auto', display: 'grid', gap: 14 }}>
+  const surface = guiSurfaceProps(look)
+  return <div {...surface} style={{ ...surface.style, overflow: 'auto', flexDirection: 'column', padding: '24px clamp(16px, 4%, 40px)' }}>
+    <div style={{ width: '100%', maxWidth: 'min(760px, var(--gui-width))', margin: 'auto', display: 'grid', gap: 14 }}>
       <div style={{ textAlign: 'center', marginBottom: 6 }}>
         <div className="grotesk" style={{ fontSize: 26, fontWeight: 600, letterSpacing: -0.3 }}>What should we build?</div>
         <div style={{ color: 'var(--mut)', fontSize: 13, marginTop: 6 }}>
           {type?.name ?? 'Choose an agent'}{folder ? <> in <span className="mono" style={{ color: 'var(--text2)' }}>{folder}</span></> : null}
         </div>
+        <div style={{ marginTop: 4 }}><GuiLookButton /></div>
       </div>
       <div className="gui-composer" style={{ background: 'var(--panel)', border: '1px solid var(--line2)', borderRadius: 18, padding: '8px 10px 8px', boxShadow: '0 8px 30px rgba(0,0,0,.18)' }}>
         <textarea ref={field} rows={3} value={draft} aria-label="Describe a task"

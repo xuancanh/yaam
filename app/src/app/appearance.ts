@@ -42,6 +42,10 @@ export const APPEARANCE_DEFAULTS: Required<AppearanceSettings> = {
   monoFont: 'jetbrains',
   tableFontSize: 13,
   tableFont: 'sans',
+  guiTheme: 'auto',
+  guiFont: 'sans',
+  guiTextSize: 15,
+  guiWidth: 'normal',
 }
 
 /** Accent presets shown in Settings → Appearance (custom well appended). */

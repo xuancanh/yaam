@@ -61,7 +61,49 @@
   font-family: var(--font-sans);
 }
 
-:root[data-theme='light'] {
+/* GUI threads can carry their own palette (Settings → Appearance → Threads).
+   Every named thread theme starts from dark, then its block below overrides. */
+[data-gui-theme='dark'], [data-gui-theme='midnight'], [data-gui-theme='forest'],
+[data-gui-theme='light'], [data-gui-theme='paper'], [data-gui-theme='sakura'] {
+  --bg: #08090c;
+  --bg2: #0a0b0f; /* chat / explorer canvas */
+  --bg3: #07080b; /* code blocks, file viewer */
+  --panel: #0d0f14;
+  --panel2: #12151c;
+  --panel3: #171b23;
+  --line: #23272f;
+  --line2: #2c313b;
+  --line3: #3a4150;
+  --line-soft: #1a1e26; /* settings-row separators, source gutters */
+  --hover: #1b1f27;
+  --text: #e7e9f0;
+  --text2: #c7ccd6; /* code / long-form reading */
+  --mut: #8b93a1;
+  --mut2: #9aa3b2;
+  --dim: #626b79;
+  --faint: #4a5262;
+  --accent: #f5c451;
+  --green: #3ddc97;
+  --amber: #ffb020;
+  --red: #ff5c5c;
+  --red-soft: #ff7a7a;
+  --code-bg: rgba(255, 255, 255, 0.07);
+  --selection: rgba(245, 196, 81, 0.28);
+  --accent-faint: rgba(245, 196, 81, 0.07);
+  --accent-soft: rgba(245, 196, 81, 0.13);
+  --accent-border: rgba(245, 196, 81, 0.42);
+  --hl-comment: #5b6472;
+  --hl-string: #7fe3b0;
+  --hl-keyword: #c77dff;
+  --hl-number: #f5c451;
+  --hl-tag: #7fd1ff;
+  --hl-attr: #e8a87c;
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.32), 0 4px 14px rgba(0, 0, 0, 0.18);
+  --shadow-float: 0 2px 6px rgba(0, 0, 0, 0.3), 0 12px 32px rgba(0, 0, 0, 0.24);
+}
+
+:root[data-theme='light'],
+.gui-theme[data-gui-theme='light'] {
   --bg: #eef0f4;
   --bg2: #f7f8fa;
   --bg3: #fbfbfd;
@@ -99,7 +141,8 @@
   --shadow-float: 0 1px 3px rgba(25, 30, 50, 0.08), 0 8px 24px rgba(25, 30, 50, 0.1);
 }
 
-:root[data-theme='paper'] {
+:root[data-theme='paper'],
+.gui-theme[data-gui-theme='paper'] {
   /* reader-warm: light without the glare — unbleached paper tones */
   --bg: #ece6d8;
   --bg2: #f4efe4;
@@ -138,7 +181,8 @@
   --shadow-float: 0 1px 3px rgba(70, 55, 20, 0.1), 0 8px 24px rgba(70, 55, 20, 0.12);
 }
 
-:root[data-theme='midnight'] {
+:root[data-theme='midnight'],
+.gui-theme[data-gui-theme='midnight'] {
   --bg: #060a14;
   --bg2: #081020;
   --bg3: #050912;
@@ -168,7 +212,8 @@
   --accent-border: rgba(111, 168, 255, 0.42);
 }
 
-:root[data-theme='forest'] {
+:root[data-theme='forest'],
+.gui-theme[data-gui-theme='forest'] {
   /* deep evergreen: dark with mossy surfaces and a leaf-green accent */
   --bg: #070d09;
   --bg2: #09110c;
@@ -204,7 +249,8 @@
   --hl-attr: #d9c78a;
 }
 
-:root[data-theme='sakura'] {
+:root[data-theme='sakura'],
+.gui-theme[data-gui-theme='sakura'] {
   /* light with warm blossom-pink accents */
   --bg: #f6eef0;
   --bg2: #fbf5f6;
@@ -980,7 +1026,14 @@ button {
 .diff-line .diff-comment-btn { opacity: 0; transition: opacity .1s; }
 .diff-line:hover .diff-comment-btn { opacity: 1; }
 
-.gui-surface { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; }
+.gui-surface { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0;
+  --gui-font: var(--font-sans); --gui-size: 15px; --gui-width: 800px;
+  background: var(--bg2); color: var(--text); }
+.gui-surface.gui-theme { container: gui / inline-size; }
+@container gui (max-width: 900px) { .gui-rail, .gui-rail-toggle { display: none !important; } }
+.gui-badge { font-size: 11px; padding: 2px 8px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); }
+.gui-reading { font-family: var(--gui-font); font-size: var(--gui-size); }
+.gui-column { width: 100%; max-width: var(--gui-width); margin: 0 auto; min-width: 0; }
 .gui-composer { transition: border-color .12s; }
 .gui-composer:focus-within { border-color: var(--line3); }
 .gui-chip:not(:disabled):hover { background: var(--panel3) !important; border-color: var(--line2) !important; }

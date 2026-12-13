@@ -6,6 +6,7 @@ import { ColorSwatches } from '../../components/ColorSwatches'
 import { Switch } from '../../components/ui'
 import { FIELD_STYLE } from './common'
 import { SectionLabel } from './SectionLabel'
+import { GUI_THEMES } from '../session/gui-look'
 
 /** −/＋ stepper for the interface scale — more reliable than a drag slider for
  *  landing on an exact 5% increment. */
@@ -90,6 +91,11 @@ export function AppearanceSection() {
             <option value="light">Light</option>
             <option value="paper">Paper</option>
             <option value="sakura">Sakura</option>
+          </select>
+        </AppearanceRow>
+        <AppearanceRow label="Thread theme" detail="GUI threads can keep their own palette, like terminals. Font, size and width are in the Aa menu under any thread's composer.">
+          <select value={a.guiTheme} onChange={e => patch({ guiTheme: e.target.value as AppearanceSettings['guiTheme'] })} style={{ ...FIELD_STYLE, width: 160 }}>
+            {GUI_THEMES.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
           </select>
         </AppearanceRow>
         <AppearanceRow label="File viewer syntax" detail="Syntax-highlight palette for code in the file viewer and editor. Auto follows the theme; the named palettes look best on dark themes.">
