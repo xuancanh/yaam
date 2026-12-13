@@ -12,6 +12,12 @@ const presets = [
   ['dsh', 'DeepSeek Harness', 'dsh --profile acp'],
 ] as const
 
+/** The npm package YAAM can install for an adapter executable, if any. */
+export function adapterPackage(executable: string): string | undefined {
+  const preset = presets.find(p => p[2] === executable)
+  return preset?.length === 4 ? preset[3] : undefined
+}
+
 export function guiAgents(types: AgentType[]): AgentType[] {
   const configured = types.filter(t => t.enabled && t.acp)
   const agents = presets.map(([base, name, model, pkg]): AgentType => {

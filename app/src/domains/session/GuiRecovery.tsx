@@ -1,6 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { Agent } from '../../core/types'
-import { useActions } from '../../store'
+import { useActions, useConductorSelector } from '../../store'
+import { guiInstalled, isTauri } from '../../core/native'
+import { adapterPackage } from './gui-agents'
+import { InstallAdapter } from './InstallAdapter'
 import { guiTranscript, setGuiDraft } from './acp-events'
 import { GuiMcpPicker } from './GuiMcpPicker'
 
@@ -16,6 +19,15 @@ export function GuiRecovery({ agent }: { agent: Agent }) {
   const [command, setCommand] = useState(cmd ?? '')
   const resumable = agent.acpCanResume && agent.cliSessionId
   const selected = servers.length ? servers : undefined
+  const shell = useConductorSelector(s => s.settings.shell) || 'zsh'
+  const executable = (cmd ?? '').trim().split(/\s+/)[0]
+  const [missing, setMissing] = useState(false)
+  useEffect(() => {
+    if (!isTauri || agent.status !== 'error' || !adapterPackage(executable)) return
+    let live = true
+    guiInstalled(executable, shell).then(ok => { if (live) setMissing(!ok) }, () => {})
+    return () => { live = false }
+  }, [agent.status, executable, shell])
   return <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', background: 'var(--panel)',
     border: '1px solid var(--line2)', borderRadius: 12, padding: '10px 12px' }}>
     <span style={{ fontSize: 12, color: 'var(--mut)', flex: '1 1 160px' }}>
@@ -41,5 +53,9 @@ export function GuiRecovery({ agent }: { agent: Agent }) {
       <button className={resumable ? 'open-btn' : 'approve-btn'} style={button} onClick={() => resume(id, true, selected)}>New conversation</button>
       {cmd && <button className="open-btn" style={button} onClick={() => setEditing(true)}>Edit command</button>}
     </>}
+    {missing && <div style={{ flexBasis: '100%', fontSize: 12, color: 'var(--amber)' }}>
+      Couldn’t find {executable} in the login shell.
+      <InstallAdapter executable={executable} shell={shell} onInstalled={() => setMissing(false)} />
+    </div>}
   </div>
 }

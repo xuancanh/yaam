@@ -833,6 +833,51 @@ pub async fn gui_installed(executable: String, shell: String) -> Result<bool, St
     .map_err(|e| e.to_string())?
 }
 
+/// Adapter packages YAAM offers to install. The webview names an executable,
+/// never a package, so it cannot install anything outside this list.
+const ADAPTER_PACKAGES: [(&str, &str); 2] = [
+    ("claude-agent-acp", "@agentclientprotocol/claude-agent-acp"),
+    ("codex-acp", "@agentclientprotocol/codex-acp"),
+];
+
+fn adapter_package(executable: &str) -> Option<&'static str> {
+    ADAPTER_PACKAGES.iter().find(|(bin, _)| *bin == executable).map(|(_, pkg)| *pkg)
+}
+
+/// Install a known ACP adapter with npm through the user's login shell, then
+/// confirm the executable resolves there.
+#[tauri::command]
+pub async fn gui_install(executable: String, shell: String) -> Result<(), String> {
+    let Some(package) = adapter_package(&executable) else {
+        return Err(format!("YAAM can't install {executable}. Install it yourself."));
+    };
+    let probe_shell = shell.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = crate::util::run_bounded(
+            Command::new(&shell).args(["-lc", r#"npm install -g "$1""#, "yaam", package]),
+            std::time::Duration::from_secs(300),
+            64 * 1024,
+        )?;
+        if out.code == Some(127) {
+            return Err("npm isn't available in the login shell. Install Node.js, then try again.".to_string());
+        }
+        if out.code != Some(0) {
+            let text = String::from_utf8_lossy(&out.stderr);
+            let text = text.trim();
+            let tail: String = text.chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect();
+            let hint = if text.contains("EACCES") { " npm can't write its global folder. Fix npm's prefix or run the command in a terminal." } else { "" };
+            return Err(format!("npm install -g {package} failed.{hint}\n{tail}"));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if !gui_installed(executable.clone(), probe_shell).await? {
+        return Err(format!("Installed, but {executable} isn't on the login shell's PATH yet."));
+    }
+    Ok(())
+}
+
 /// Spawn an ACP agent for one YAAM session and run the handshake. `command`
 /// runs through the user's shell (login + -c) so PATH matches their terminal.
 #[tauri::command]
@@ -1561,6 +1606,14 @@ pub async fn acp_stop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installs_only_known_adapters() {
+        assert_eq!(adapter_package("claude-agent-acp"), Some("@agentclientprotocol/claude-agent-acp"));
+        assert_eq!(adapter_package("codex-acp"), Some("@agentclientprotocol/codex-acp"));
+        assert_eq!(adapter_package("gemini"), None);
+        assert_eq!(adapter_package("claude-agent-acp; rm -rf ~"), None);
+    }
 
     #[test]
     #[cfg(unix)]

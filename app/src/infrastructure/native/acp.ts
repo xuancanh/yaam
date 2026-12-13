@@ -38,6 +38,11 @@ export async function guiInstalled(executable: string, shell: string): Promise<b
   return invoke('gui_installed', { executable, shell })
 }
 
+/** npm-install a known ACP adapter in the login shell. Rust holds the allowlist. */
+export async function guiInstall(executable: string, shell: string): Promise<void> {
+  await invoke('gui_install', { executable, shell })
+}
+
 /** Spawn an ACP agent for a session and run the handshake. */
 export async function acpStart(agent: string, command: string, cwd: string, shell?: string, options?: { connection: string; resume?: string; codex?: boolean; mcpServers?: GuiMcpServer[] }): Promise<void> {
   if (!isTauri) throw new Error('ACP sessions require the desktop app')

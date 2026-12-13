@@ -19,7 +19,7 @@
 | DeepSeek Harness | `dsh --profile acp` | ACP |
 | Custom ACP | your command | ACP over stdio |
 
-The dialog warns when the executable is not on the login shell's PATH. Sign in with the agent's own CLI first. Session records store the command, so keep credentials out of it.
+The dialog warns when the executable is not on the login shell's PATH. For the Claude and Codex adapters it also offers **Install**, which runs `npm install -g` for that one package in the login shell (Node.js required); a stopped session whose adapter is missing offers the same button. YAAM never installs anything without that click. Sign in with the agent's own CLI first. Session records store the command, so keep credentials out of it.
 
 **Advanced** offers an isolated git worktree, the OS write sandbox and, for ACP agents, MCP servers to pass to the agent. Codex has its own sandbox. If the two conflict, Codex asks before retrying outside its sandbox.
 

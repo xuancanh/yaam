@@ -6,6 +6,7 @@ import { SHELLS } from '../../core/data'
 import { filterRecent, recentCwdsFor, splitPath } from './recent-cwds'
 import { GuiMcpPicker } from './GuiMcpPicker'
 import { guiAgents } from './gui-agents'
+import { InstallAdapter } from './InstallAdapter'
 import { sortByUsage } from './type-usage'
 import { folderSuggestions, splitForComplete } from './path-complete'
 
@@ -329,6 +330,7 @@ export function NewSessionDialog({ onClose, initialCwd }: { onClose: () => void;
                 {guiTypes.find(t => t.id === typeId)?.desc}
                 {missing && missing === executable && <div role="alert" style={{ color: 'var(--amber)', marginTop: 5 }}>
                   Couldn’t find {executable} in the login shell. Install it or enter its full path.
+                  <InstallAdapter key={executable} executable={executable} shell={shell} onInstalled={() => setMissing('')} />
                 </div>}
               </div>}
               {gui && <div>
