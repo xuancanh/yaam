@@ -2,7 +2,7 @@
 
 Work has two kinds of session:
 
-- **Thread** (YAAM GUI, **⌘T** or **New thread**) runs a local coding agent over a structured protocol and shows the conversation as a chat pane, with tool calls, plans, approvals and proposed diffs. It needs an absolute local folder and stops when YAAM quits.
+- **Thread** (YAAM GUI, **⌘T** or **New thread**) runs a local coding agent over a structured protocol and shows the conversation as a chat pane, with tool calls, plans, approvals and proposed diffs. It runs in a local folder or, from **Run on** on a new thread, on a saved machine over SSH.
 - **Terminal session** (Native CLI, **⌘⇧T** or the terminal icon) runs the agent's own terminal UI in a PTY, locally or over SSH. Use it for templates, detached sessions and anything that depends on the agent's TUI. Its dialog's **YAAM GUI** choice opens a thread in the chosen folder instead.
 
 ## Agents
@@ -50,6 +50,7 @@ The pane header shows the folder, the git branch and, when the folder has change
 - **Past conversations.** `/resume` or **Past conversations** in the rail lists the agent's stored conversations (Claude, Codex, Antigravity and other agents that support listing), for this folder or all. Choosing one continues it in this thread; the agent replays its history.
 - **Goals (Codex).** `/goal <objective>` sets a goal; Codex starts working at once and keeps going in turns of its own until it marks the goal complete, hits its budget, or needs you. Those turns show like any other. The rail's **Goal** card shows the objective, status, tokens and time, with **Pause**, **Resume** and **Clear** (also `/goal pause`, `/goal resume`, `/goal clear`). Antigravity has its own `/goal` command.
 - **Usage.** Claude reports the session's cost and Codex its total tokens; the rail and the usage summary show the real figures instead of estimates.
+- **Remote machines.** **Run on** on a new thread picks a saved machine (Settings → Machines). The agent runs there through a plain `ssh` pipe in the remote login shell, so it must be installed and signed in on that machine. Files and Changes browse the remote folder; worktrees, the sandbox, MCP servers, last-turn snapshots, previews and pull requests are local only.
 - **Reopen on launch.** Threads that were connected when YAAM quit reconnect on the next launch and reload their conversation where the agent supports it. Threads you stopped stay stopped. Turn it off in Settings → Appearance.
 - **Find.** ⌘F, or **More → Find in thread**, highlights every match; Enter and Shift+Enter step through them, opening folded work that holds one.
 - **Side questions.** `/side` or **Ask on the side** opens a draft thread beside this one with the same agent and folder and a recap of this thread, for questions that shouldn't interrupt it. Nothing is written back to the main thread.

@@ -536,15 +536,15 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
       const acpLive = { connection: crypto.randomUUID(), boot: prompt }
       const started: Agent = {
         ...draft, guiDraft: undefined, status: 'running', launchedAt: Date.now(), acpLive,
-        sandbox: sandbox ? {} : undefined,
-        log: [{ t: 'sys', x: `spawning · ${draft.cmd} @ ${draft.cwd}` }],
+        sandbox: sandbox && !draft.machine ? {} : undefined,
+        log: [{ t: 'sys', x: `spawning · ${draft.cmd} @ ${draft.machine ? draft.machine.host + ':' : ''}${draft.cwd}` }],
       }
       dispatch(s => ({
         ...s,
         agents: s.agents.map(a => a.id === id ? started : a),
         settings: {
           ...s.settings,
-          recentCwds: rememberCwd(s.settings.recentCwds, draft.cwd ?? '', undefined),
+          recentCwds: rememberCwd(s.settings.recentCwds, draft.cwd ?? '', draft.machineId),
           ...(draft.typeId ? { agentTypeUsage: recordTypeUse(s.settings.agentTypeUsage, draft.typeId) } : {}),
         },
       }))
@@ -559,14 +559,14 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
             ? { ...a, status: 'error' as const, log: a.log.concat([{ t: 'err' as const, x: String(err) }]) } : a),
       }))
       const type = threadAgents(st.agentTypes).find(t => t.id === draft.typeId)
-      const servers = guiMcpServers(mcp ?? [], st.mcpServers ?? [])
+      const servers = draft.machine ? [] : guiMcpServers(mcp ?? [], st.mcpServers ?? [])
       const shell = st.settings?.shell || 'zsh'
       const spawn = (dir: string) => {
         const current = stateRef.current.agents.find(a => a.id === id)
         if (current?.acpLive?.connection !== acpLive.connection) return Promise.resolve()
         return startGuiAgent(port, current, dir, shell, type?.env, undefined, servers)
       }
-      if (isolate) {
+      if (isolate && !draft.machine) {
         port.createWorktree(draft.cwd!, id).then(wt => {
           dispatch(s => ({
             ...s,

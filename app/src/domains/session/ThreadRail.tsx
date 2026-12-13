@@ -114,7 +114,7 @@ function ServersCard({ id, feed }: { id: string; feed: AcpItem[] }) {
 export function ThreadRail({ agent, onReview, onReviewTurn, onHide, onSide, onPast }: { agent: Agent; onReview: () => void; onReviewTurn: () => void; onHide: () => void; onSide: () => void; onPast: () => void }) {
   const live = agent.acpLive
   const feed = agent.acpFeed ?? []
-  const changes = useChanges(agent.cwd, !!live?.busy)
+  const changes = useChanges(agent.machine ? undefined : agent.cwd, !!live?.busy)
   const plan = latestPlan(feed)
   const done = plan?.filter(s => s.state === 'done').length ?? 0
   const usage = live?.usage
@@ -187,7 +187,7 @@ export function ThreadRail({ agent, onReview, onReviewTurn, onHide, onSide, onPa
       </> : <span style={{ fontSize: 12.5, color: 'var(--dim)' }}>No uncommitted changes</span>}
     </Card>}
 
-    <ServersCard id={agent.id} feed={feed} />
+    {!agent.machine && <ServersCard id={agent.id} feed={feed} />}
 
     {agent.cwd && !agent.machine && <PrCard agent={agent} branch={changes?.branch} />}
 

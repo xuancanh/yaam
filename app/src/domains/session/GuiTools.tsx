@@ -3,10 +3,10 @@ import type { Agent } from '../../core/types'
 import { gitStatus } from '../../core/native'
 
 /** Branch and changed-file count for a GUI session's folder. Refreshes between turns. */
-export function useRepoStatus(agent: Pick<Agent, 'cwd' | 'acpLive' | 'guiDraft'>) {
+export function useRepoStatus(agent: Pick<Agent, 'cwd' | 'acpLive' | 'guiDraft' | 'machine'>) {
   const [repo, setRepo] = useState<{ cwd: string; branch: string; changed: number }>()
   const busy = !!agent.acpLive?.busy
-  const cwd = agent.guiDraft ? undefined : agent.cwd
+  const cwd = agent.guiDraft || agent.machine ? undefined : agent.cwd
   useEffect(() => {
     if (!cwd || busy) return
     let live = true

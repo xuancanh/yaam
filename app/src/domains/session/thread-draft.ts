@@ -1,7 +1,7 @@
 // A GUI thread that exists before its agent process: the pane shows a blank
 // page with the agent, folder and isolation as editable chips, and the first
 // message starts the process with that message as its opening prompt.
-import type { Agent, AgentType, AppState } from '../../core/types'
+import type { Agent, AgentType, AppState, Machine } from '../../core/types'
 import { buildLaunch } from './launch'
 import { guiAgents } from './gui-agents'
 import { recentCwdsFor } from './recent-cwds'
@@ -47,9 +47,16 @@ export function withDraftFolder(agent: Agent, cwd: string): Agent {
   return { ...agent, cwd: dir, repo: dir ? dir.split('/').pop() || dir : '~' }
 }
 
+/** Run the draft on a saved machine over ssh, or locally (undefined). */
+export function withDraftMachine(agent: Agent, machine: Machine | undefined, localCwd: string): Agent {
+  const next = withDraftFolder(agent, machine ? machine.remoteDir || '~' : localCwd)
+  return { ...next, machine: machine ? { ...machine } : undefined, machineId: machine?.id,
+    guiDraft: machine ? { ...agent.guiDraft, isolate: undefined, sandbox: undefined, mcp: undefined } : agent.guiDraft }
+}
+
 /** Why a draft can't start yet, or undefined when it can. */
 export function draftBlocker(agent: Agent): string | undefined {
   if (!agent.cmd?.trim()) return 'Choose an agent'
-  if (!agent.cwd?.startsWith('/')) return 'Choose a folder'
+  if (agent.machine ? !agent.cwd?.trim() : !agent.cwd?.startsWith('/')) return 'Choose a folder'
   if (agent.guiDraft?.sandbox && (agent.cwd === '/' || agent.cwd === '~')) return 'Sandboxed threads need a specific folder'
 }

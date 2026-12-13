@@ -491,3 +491,24 @@ describe('past conversations', () => {
     expect(port.acpStart).toHaveBeenCalledWith('g', 'agy acp', '/repo', 'zsh', expect.objectContaining({ resume: 'past-1' }))
   })
 })
+
+describe('remote threads', () => {
+  it('starts a draft on a saved machine over ssh with no local-only extras', async () => {
+    const box = { id: 'box', label: 'Box', host: 'box.lan', user: 'dev', remoteDir: '~/proj' }
+    seed([], { agentTypes: [], settings: { shell: 'zsh', machines: [box] }, notifications: [], mcpServers: [{ id: 'm1', name: 'local', enabled: true, transport: 'stdio', command: 'x' }] } as unknown as Partial<AppState>)
+    const port = fakePort()
+    const actions = createSessionActions(ctx(port))
+    const id = actions.newThread('/work/shop', 'claude-acp')!
+    useAppStore.setState(s => ({ agents: s.agents.map(a => a.id === id ? { ...a, machine: box as never, machineId: 'box', cwd: '~/proj', guiDraft: { isolate: true, sandbox: true, mcp: ['m1'] } } : a) }))
+    expect(actions.startThread(id, 'Fix it')).toBe(true)
+    await flush()
+    expect(port.createWorktree).not.toHaveBeenCalled()
+    expect(port.sandboxWrapper).not.toHaveBeenCalled()
+    const [, command, cwd, , opts] = vi.mocked(port.acpStart).mock.calls[0]
+    expect(command).toMatch(/^ssh .*'dev@box\.lan'/)
+    expect(cwd).toBe('~/proj')
+    expect(opts).toMatchObject({ remote: true })
+    expect(opts).not.toHaveProperty('mcpServers')
+    expect(get(id)!.sandbox).toBeUndefined()
+  })
+})

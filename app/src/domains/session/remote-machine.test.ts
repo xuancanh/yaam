@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { shq, tmuxName, sshPrefix, wrapLaunch, killRemote, findMachine, testCommand, remoteSessionProbe, codexIdFromRolloutPath } from './remote-machine'
+import { shq, tmuxName, sshPrefix, wrapLaunch, killRemote, findMachine, testCommand, remoteSessionProbe, codexIdFromRolloutPath, wrapAcpRemote } from './remote-machine'
 import type { Machine } from '../../core/types'
 
 const m = (over: Partial<Machine> = {}): Machine =>
@@ -119,5 +119,18 @@ describe('codexIdFromRolloutPath', () => {
   it('ignores anything too short to carry a UUID', () => {
     expect(codexIdFromRolloutPath('rollout.jsonl')).toBeUndefined()
     expect(codexIdFromRolloutPath('')).toBeUndefined()
+  })
+})
+
+describe('GUI agents over ssh', () => {
+  it('pipes the agent through the remote login shell, no terminal', () => {
+    const m = { id: 'm', label: 'box', host: 'box.lan', user: 'dev', port: 2222 } as Machine
+    const cmd = wrapAcpRemote(m, 'claude-agent-acp', 'a1', '~/proj')
+    expect(cmd).toMatch(/^ssh -o BatchMode=yes -o ConnectTimeout=8 -p 2222 /)
+    expect(cmd).not.toContain('-tt')
+    expect(cmd).toContain("'dev@box.lan'")
+    const b64 = /printf %s (\S+) \| base64 -d/.exec(cmd)![1]
+    expect(atob(b64)).toBe(`cd "$HOME"/'proj' && exec claude-agent-acp`)
+    expect(cmd).toContain('${SHELL:-/bin/sh}" -lc')
   })
 })

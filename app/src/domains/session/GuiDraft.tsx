@@ -11,11 +11,12 @@ import { InstallAdapter } from './InstallAdapter'
 import { GuiLookButton } from './GuiLookMenu'
 import { recentCwdsFor } from './recent-cwds'
 import { guiSurfaceProps, useGuiLook } from './gui-look'
-import { draftBlocker, threadAgents, withDraftAgent, withDraftFolder, type DraftChoices } from './thread-draft'
+import { draftBlocker, threadAgents, withDraftAgent, withDraftFolder, withDraftMachine, type DraftChoices } from './thread-draft'
 
 const FOLDER_ICON = ['M3 7a2 2 0 012-2h4l2 2h9a1 1 0 011 1v10a2 2 0 01-2 2H5a2 2 0 01-2-2V7z']
 const BRANCH_ICON = ['M6 3v12', 'M6 15a3 3 0 103 3', 'M18 9a3 3 0 10-3-3', 'M18 9a9 9 0 01-9 9']
 const SHIELD_ICON = ['M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z']
+const SERVER_ICON = ['M4 5h16v6H4z', 'M4 13h16v6H4z', 'M8 8h.01', 'M8 16h.01']
 
 function update(id: string, change: (a: Agent) => Agent) {
   dispatch(s => ({ ...s, agents: s.agents.map(a => a.id === id && a.guiDraft ? change(a) : a) }))
@@ -46,7 +47,9 @@ export function GuiDraft({ agent: initial }: { agent: Agent }) {
   const draft = agent.acpDraft ?? ''
   const types = threadAgents(s.agentTypes)
   const type = types.find(t => t.id === agent.typeId)
-  const [menu, setMenu] = useState<{ kind: 'agent' | 'folder'; x: number; y: number }>()
+  const [menu, setMenu] = useState<{ kind: 'agent' | 'folder' | 'machine'; x: number; y: number }>()
+  const machines = (s.settings.machines ?? []).filter(m => m.host?.trim() && m.user?.trim())
+  const remote = agent.machine
   const [path, setPath] = useState('')
   const field = useRef<HTMLTextAreaElement>(null)
   const look = useGuiLook()
@@ -54,11 +57,11 @@ export function GuiDraft({ agent: initial }: { agent: Agent }) {
   const executable = (agent.cmd ?? '').trim().split(/\s+/)[0]
   const [missing, setMissing] = useState('')
   useEffect(() => {
-    if (!isTauri || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(executable)) return
+    if (!isTauri || agent.machine || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(executable)) return
     let live = true
     guiInstalled(executable, shell).then(ok => { if (live) setMissing(ok ? '' : executable) }, () => {})
     return () => { live = false }
-  }, [executable, shell])
+  }, [executable, shell, agent.machine])
   useLayoutEffect(() => {
     const el = field.current
     if (!el) return
@@ -78,14 +81,14 @@ export function GuiDraft({ agent: initial }: { agent: Agent }) {
     if (blocked || !draft.trim()) return
     if (startThread(id, draft)) setGuiDraft(id, '')
   }
-  const open = (kind: 'agent' | 'folder') => (e: React.MouseEvent<HTMLButtonElement>) => {
+  const open = (kind: 'agent' | 'folder' | 'machine') => (e: React.MouseEvent<HTMLButtonElement>) => {
     const r = e.currentTarget.getBoundingClientRect()
     setPath('')
     setMenu({ kind, x: r.left, y: r.bottom + 6 })
   }
   const close = () => { setMenu(undefined); field.current?.focus({ preventScroll: true }) }
   const setFolder = (dir: string) => { if (dir.trim()) update(id, a => withDraftFolder(a, dir)); close() }
-  const recent = recentCwdsFor(s.settings, s.agents.filter(a => !a.guiDraft), undefined, 8)
+  const recent = recentCwdsFor(s.settings, s.agents.filter(a => !a.guiDraft), agent.machineId, 8)
   const folder = cwd.split('/').filter(Boolean).at(-1) || cwd
 
   const surface = guiSurfaceProps(agent.paneTheme ? { ...look, theme: agent.paneTheme } : look)
@@ -111,10 +114,11 @@ export function GuiDraft({ agent: initial }: { agent: Agent }) {
         <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
           <Chip color={type?.color} label={type?.name ?? 'Agent'} title="Agent" onClick={open('agent')} />
           <Chip icon={FOLDER_ICON} label={folder || 'Choose folder'} title={cwd || 'Choose the folder to work in'} onClick={open('folder')} />
-          <Chip icon={BRANCH_ICON} label="Worktree" pressed={!!guiDraft.isolate}
-            title="Work in an isolated git worktree, so other sessions in this folder are untouched" onClick={() => choose(id, { isolate: !guiDraft.isolate })} />
-          <Chip icon={SHIELD_ICON} label="Sandbox" pressed={!!guiDraft.sandbox}
-            title="Limit file writes to this folder with the OS sandbox" onClick={() => choose(id, { sandbox: !guiDraft.sandbox })} />
+          {machines.length > 0 && <Chip icon={SERVER_ICON} label={remote ? remote.label || remote.host : 'This Mac'} title="Run the agent here or on a saved machine over SSH" onClick={open('machine')} />}
+          {!remote && <Chip icon={BRANCH_ICON} label="Worktree" pressed={!!guiDraft.isolate}
+            title="Work in an isolated git worktree, so other sessions in this folder are untouched" onClick={() => choose(id, { isolate: !guiDraft.isolate })} />}
+          {!remote && <Chip icon={SHIELD_ICON} label="Sandbox" pressed={!!guiDraft.sandbox}
+            title="Limit file writes to this folder with the OS sandbox" onClick={() => choose(id, { sandbox: !guiDraft.sandbox })} />}
           <span style={{ flex: 1 }} />
           <button type="button" className="icon-btn" aria-label="Start" title={blocked ?? 'Start (Enter)'} disabled={!!blocked || !draft.trim()} onClick={send}
             style={{ width: 32, height: 32, borderRadius: 16, display: 'grid', placeItems: 'center', padding: 0,
@@ -130,7 +134,8 @@ export function GuiDraft({ agent: initial }: { agent: Agent }) {
           Couldn’t find {executable} in the login shell.
           <InstallAdapter key={executable} executable={executable} shell={shell} onInstalled={() => setMissing('')} />
         </div>}
-        {agent.typeId !== 'codex-app-server' && <GuiMcpPicker selected={guiDraft.mcp ?? []} onChange={mcp => choose(id, { mcp })} />}
+        {remote && <div>Runs on {remote.host} over SSH. The agent and its sign-in must be set up there; worktree, sandbox, MCP servers, previews and pull requests are local only.</div>}
+        {agent.typeId !== 'codex-app-server' && !remote && <GuiMcpPicker selected={guiDraft.mcp ?? []} onChange={mcp => choose(id, { mcp })} />}
       </div>
     </div>
     {menu?.kind === 'agent' && <ContextMenu x={menu.x} y={menu.y} width={240} label="Agent" onClose={close}>
@@ -139,13 +144,21 @@ export function GuiDraft({ agent: initial }: { agent: Agent }) {
         <span style={{ width: 8, height: 8, borderRadius: 4, background: t.color, flex: 'none' }} />{t.name}
       </button>)}
     </ContextMenu>}
+    {menu?.kind === 'machine' && <ContextMenu x={menu.x} y={menu.y} width={260} label="Run on" onClose={close}>
+      <button role="menuitem" className="context-menu-item" style={{ fontWeight: !remote ? 600 : undefined }}
+        onClick={() => { update(id, a => withDraftMachine(a, undefined, s.settings.defaultCwd || '')); close() }}>This Mac</button>
+      {machines.map(m => <button key={m.id} role="menuitem" className="context-menu-item" style={{ fontWeight: remote?.id === m.id ? 600 : undefined }}
+        title={m.user + '@' + m.host} onClick={() => { update(id, a => withDraftMachine(a, m, '')); close() }}>
+        {m.label || m.host} <span className="mono" style={{ color: 'var(--dim)', fontSize: 11 }}>{m.user}@{m.host}</span>
+      </button>)}
+    </ContextMenu>}
     {menu?.kind === 'folder' && <ContextMenu x={menu.x} y={menu.y} width={320} label="Folder" onClose={close}
       header={<input className="mono" aria-label="Folder path" placeholder="/path/to/project · Enter" value={path} spellCheck={false}
         onChange={e => setPath(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') setFolder(path) }}
         style={{ width: '100%', padding: '6px 8px', fontSize: 12, background: 'var(--bg)', color: 'var(--text)', border: '1px solid var(--line2)', borderRadius: 6 }} />}>
       {recent.map(dir => <button key={dir} role="menuitem" className="context-menu-item mono" title={dir} onClick={() => setFolder(dir)}
         style={{ fontSize: 12, fontWeight: dir === cwd ? 600 : undefined, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{dir}</button>)}
-      {isTauri && <button role="menuitem" className="context-menu-item" onClick={() => void pickFolder(cwd || undefined).then(dir => dir ? setFolder(dir) : close())}>Choose folder…</button>}
+      {isTauri && !remote && <button role="menuitem" className="context-menu-item" onClick={() => void pickFolder(cwd || undefined).then(dir => dir ? setFolder(dir) : close())}>Choose folder…</button>}
     </ContextMenu>}
   </div>
 }

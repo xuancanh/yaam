@@ -84,6 +84,16 @@ export function wrapLaunch(m: Machine, innerCommand: string, id: string, cwd?: s
   return `${sshPrefix(m, { interactive: true, controlId: id })} ${shq(remote)}`
 }
 
+/** Local command that runs a GUI agent (ACP over stdio) on the machine: a
+ *  plain ssh pipe, no terminal, through the remote login shell so PATH
+ *  matches an interactive login there. */
+export function wrapAcpRemote(m: Machine, innerCommand: string, id: string, cwd?: string): string {
+  const dir = (cwd || m.remoteDir || '').trim()
+  const inner = dir ? `cd ${remotePathExpr(dir)} && exec ${innerCommand}` : `exec ${innerCommand}`
+  const remote = `exec "\${SHELL:-/bin/sh}" -lc "$(printf %s ${toB64(inner)} | base64 -d)"`
+  return `${sshPrefix(m, { controlId: id })} ${shq(remote)}`
+}
+
 /** One-shot command that ends the remote agent by killing its tmux session. */
 export function killRemote(m: Machine, id: string): string {
   return `${sshPrefix(m, { controlId: id })} ${shq(`tmux kill-session -t ${tmuxName(id)}`)}`

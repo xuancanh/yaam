@@ -360,7 +360,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
   // Only while the turn runs or just after, never for an old thread reopened.
   const endedAt = feed.at(-1)?.kind === 'notice' ? feed.at(-1)?.at : undefined
   useEffect(() => {
-    if (ready && fresh[0] && (busy || (endedAt != null && Date.now() - endedAt < 60_000))) offerPreview(id, fresh[0])
+    if (ready && !agent.machine && fresh[0] && (busy || (endedAt != null && Date.now() - endedAt < 60_000))) offerPreview(id, fresh[0])
   }, [id, ready, busy, endedAt, fresh])
   const [editing, setEditing] = useState<AcpItem>()
   const [finding, setFinding] = useState(false)

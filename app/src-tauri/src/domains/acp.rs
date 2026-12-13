@@ -1161,8 +1161,12 @@ pub fn acp_start(
     codex: Option<bool>,
     mcp_servers: Option<Vec<Value>>,
     approval: Option<String>,
+    remote: Option<bool>,
 ) -> Result<(), String> {
     let approval = approval.filter(|a| matches!(a.as_str(), "safe" | "edits" | "full"));
+    // An agent on another machine (over ssh): `cwd` is its folder there, so
+    // the local ssh client starts in the home directory instead.
+    let remote = remote.unwrap_or(false);
     let codex = codex.unwrap_or(false);
     let servers = mcp_servers.unwrap_or_default();
     if codex && !servers.is_empty() {
@@ -1176,7 +1180,11 @@ pub fn acp_start(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if !cwd.is_empty() {
+    if remote {
+        if let Some(home) = std::env::var_os("HOME") {
+            cmd.current_dir(home);
+        }
+    } else if !cwd.is_empty() {
         cmd.current_dir(&cwd);
     }
     #[cfg(unix)]

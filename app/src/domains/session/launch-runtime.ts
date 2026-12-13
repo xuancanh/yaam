@@ -151,8 +151,8 @@ export function createLaunchRuntime(ctx: LaunchRuntimeCtx): LaunchRuntime {
         // launch that shell directly instead.
         const commandShell = opts?.terminalShell ? undefined : (stateRef.current.settings?.shell || 'zsh')
         if (agent.acp) {
-          if (machine) throw new Error('YAAM GUI sessions require a local folder')
-          const servers = guiMcpServers(opts?.guiMcp ?? [], stateRef.current.mcpServers ?? [])
+          // Local MCP servers stay local: a remote agent gets none.
+          const servers = machine ? [] : guiMcpServers(opts?.guiMcp ?? [], stateRef.current.mcpServers ?? [])
           await startGuiAgent(port, agent, spawnCwd ?? '', commandShell, launchType?.env, undefined, servers)
           return
         }
