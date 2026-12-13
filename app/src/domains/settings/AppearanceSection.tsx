@@ -52,6 +52,7 @@ export function AppearanceSection() {
   const { updateSettings } = useActions()
   const a = { ...APPEARANCE_DEFAULTS, ...s.appearance }
   const autoReview = useConductorSelector(x => x.settings.guiAutoReview) ?? true
+  const restoreThreads = useConductorSelector(x => x.settings.guiRestore) ?? true
   const patch = (p: AppearanceSettings) => updateSettings({ appearance: { ...s.appearance, ...p } })
   return (
     <>
@@ -98,6 +99,9 @@ export function AppearanceSection() {
           <select value={a.guiTheme} onChange={e => patch({ guiTheme: e.target.value as AppearanceSettings['guiTheme'] })} style={{ ...FIELD_STYLE, width: 160 }}>
             {GUI_THEMES.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
           </select>
+        </AppearanceRow>
+        <AppearanceRow label="Reopen threads on launch" detail="GUI threads that were connected when YAAM quit reconnect on the next launch and reload their conversation where the agent supports it. Threads you stopped stay stopped.">
+          <Switch on={restoreThreads} onToggle={() => updateSettings({ guiRestore: !restoreThreads })} />
         </AppearanceRow>
         <AppearanceRow label="Open Changes after a turn" detail="When a GUI turn edits files, show what it changed. Skipped if you opened or closed Changes during the turn; closing it once stops it for that thread.">
           <Switch on={autoReview} onToggle={() => updateSettings({ guiAutoReview: !autoReview })} />

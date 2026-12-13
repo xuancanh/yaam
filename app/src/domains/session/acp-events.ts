@@ -303,7 +303,7 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
       const boot = e.resumed ? undefined : agent.acpLive?.boot
       change(id, a => ({
         ...(a.acpFeed?.length ? append(a, { id: key, kind: 'notice', text: e.resumed ? 'Conversation resumed' : 'New session · Previous messages are history only' }) : a),
-        cliSessionId: e.sessionId, acpCanResume: !!e.canResume, acpLive: { ready: true, interruptedQueue: a.acpLive?.interruptedQueue, connection: e.connection ?? key, protocol: e.protocol, model: modelConfig(e.params), controls: sessionControls(e.params), images: !!e.images, mcp: e.mcp },
+        cliSessionId: e.sessionId, acpCanResume: !!e.canResume, acpWasOpen: true, acpLive: { ready: true, interruptedQueue: a.acpLive?.interruptedQueue, connection: e.connection ?? key, protocol: e.protocol, model: modelConfig(e.params), controls: sessionControls(e.params), images: !!e.images, mcp: e.mcp },
       }))
       if (boot && deps.sendQueued) void deps.sendQueued(id, boot).catch(err => guiError(id, err))
       break
@@ -344,7 +344,7 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
       if (agent.acpLive?.busy) break
       deps.armResponseWatch?.(id)
       change(id, a => ({
-        ...append(a, { id: key, kind: 'notice', text: 'Agent resumed work', callId: 'foreground' }),
+        ...append(a, { id: key, kind: 'notice', text: e.text || 'Agent resumed work', callId: 'foreground' }),
         responding: true,
         acpLive: { ...a.acpLive, busy: true, turnId: e.id, delivery: 'responding' },
       }))
@@ -367,10 +367,30 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
             typeof size === 'number' && Number.isSafeInteger(size) && size > 0) {
           patchGui(id, { usage: { used, size, lastRequest: agent.typeId === 'codex-app-server' } })
         }
+        // Real figures replace the estimate: Claude reports the session's cost,
+        // Codex the session's total tokens.
+        const cost = record(update.cost).amount
+        const total = update.total
+        if ((typeof cost === 'number' && Number.isFinite(cost) && cost >= 0) || (typeof total === 'number' && Number.isSafeInteger(total) && total >= 0)) {
+          change(id, a => ({
+            ...a,
+            ...(typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 && { cost }),
+            ...(typeof total === 'number' && Number.isSafeInteger(total) && total >= 0 && { used: total }),
+          }))
+        }
         break
       }
       // A point before a user message that the agent can rewind to: it belongs
       // to the newest message that has none yet.
+      if (update.sessionUpdate === 'goal_update') {
+        const g = record(update.goal)
+        const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+        patchGui(id, { goal: str(g.objective) ? {
+          objective: clip(str(g.objective), 4000), status: clip(str(g.status), 40), tokensUsed: num(g.tokensUsed),
+          tokenBudget: typeof g.tokenBudget === 'number' ? g.tokenBudget : null, timeUsedSeconds: num(g.timeUsedSeconds),
+        } : undefined })
+        break
+      }
       if (update.sessionUpdate === 'cursor_update') {
         const anchor = record(update.anchor)
         const cursor = clip(str(update.cursorId), 200)

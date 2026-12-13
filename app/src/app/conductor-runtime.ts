@@ -6,6 +6,7 @@
 // composition) as a plain non-React object with an explicit start/dispose
 // lifecycle; the React provider is just glue. useConductorRuntime remains for the
 // existing hook composition path.
+import { restoreThreadsOnBoot } from '../domains/session/gui-restore'
 import type { MutableRefObject } from 'react'
 import type { AppState, EventType, NotifKind, SandboxConfig, WorkspaceData, Agent } from './../core/types'
 import { useAppStore, dispatch } from '../core/store'
@@ -184,6 +185,7 @@ export function createAppRuntime(role: WindowRole = { kind: 'main' }): AppRuntim
 
       if (role.kind === 'main') {
         master.start(); addon.start()
+        windowDisposers.push(restoreThreadsOnBoot(id => actions.resume(id)))
         // main is the sole persistence writer: absorb each satellite's workspace
         // slice into the background copy so its edits round-trip to disk.
         // Also release ownership if a nonresponsive window is reclaimed by

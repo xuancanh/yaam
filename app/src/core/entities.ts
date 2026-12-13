@@ -139,6 +139,8 @@ export interface SessionRuntimeState {
     tasks?: GuiTask[]
     /** Questions the agent is waiting on (Claude's AskUserQuestion, Codex request_user_input). */
     questions?: GuiQuestion[]
+    /** Codex goal mode: the objective it works toward across turns. */
+    goal?: { objective: string; status: string; tokensUsed: number; tokenBudget?: number | null; timeUsedSeconds: number }
     images?: boolean
     mcp?: string[]
     context?: GuiAttachment[]
@@ -306,6 +308,8 @@ export interface SessionRecord {
   /** Watch this session's pull request and wake the agent on failed checks
    *  or requested changes. */
   prWatch?: boolean
+  /** A GUI thread connected when YAAM last saved: reconnected on the next launch. */
+  acpWasOpen?: boolean
   /** This tab's own palette, for its terminal or GUI thread; unset follows Settings. */
   paneTheme?: Exclude<GuiThemeName, 'auto'>
   acpHistoryClipped?: boolean
@@ -877,6 +881,8 @@ export interface OrchestrationSettings {
   guiRail?: boolean
   /** Open Changes on the last turn after a GUI turn that edited files */
   guiAutoReview?: boolean
+  /** Reconnect GUI threads that were open when YAAM quit (default on) */
+  guiRestore?: boolean
   /** Developer mode: in-app debug log (HTTP failures, console errors) and the
    *  Web Inspector button in Settings → General */
   devMode?: boolean

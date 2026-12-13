@@ -121,3 +121,8 @@ export interface PastSession { id: string; title: string; updatedAt?: string | n
 export async function acpListSessions(agent: string, cwd?: string): Promise<PastSession[]> {
   return await invoke<PastSession[]>('acp_list_sessions', { agent, cwd: cwd ?? null })
 }
+
+/** Pause, resume or clear a Codex thread's goal. */
+export async function acpGoal(agent: string, action: 'pause' | 'resume' | 'clear'): Promise<void> {
+  await invoke('acp_goal', { agent, action })
+}

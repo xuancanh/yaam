@@ -103,7 +103,7 @@ fn rpc(method: &str, id: Option<i64>, params: serde_json::Value) -> String {
 /// Extensions YAAM renders. `asyncTasks` makes Claude Code report its
 /// background shells and tasks so the session rail can list and stop them.
 fn client_capabilities() -> Value {
-    json!({"elicitation":{"form":{}},"_meta":{"jetbrains":{"air":{"version":1,"capabilities":["asyncTasks","sessionRewind"]}}}})
+    json!({"elicitation":{"form":{}},"_meta":{"jetbrains":{"air":{"version":1,"capabilities":["asyncTasks","backgroundSubagents","sessionRewind"]}}}})
 }
 
 fn initialize_line() -> String {
@@ -450,7 +450,22 @@ fn reader_loop(
                     peer.turn = r["turn"]["id"].as_str().map(str::to_owned);
                     continue;
                 }
+                // Goal progress arrives between turns too.
+                Inbound::Notification { method, params }
+                    if (method == "thread/goal/updated" || method == "thread/goal/cleared") && params["threadId"] == sid =>
+                {
+                    let goal = if method == "thread/goal/cleared" { Value::Null } else { params["goal"].clone() };
+                    emit(&handle.connection, json!({"kind":"update","params":{"sessionId":sid,"update":{"sessionUpdate":"goal_update","goal":goal}}}));
+                    continue;
+                }
                 Inbound::Notification { method, params } => {
+                    // A turn Codex starts on its own (an active goal) becomes a
+                    // tracked turn, so its work shows and its end is reported.
+                    if method == "turn/started" && handle.turn.is_none() && params["threadId"] == sid {
+                        let id = token();
+                        handle.turn = Some(id);
+                        emit(&handle.connection, json!({"kind":"activity","id":id,"text":"Working toward the goal"}));
+                    }
                     peer.notification(&method, &params, sid, handle.turn)
                 }
                 Inbound::Request { id, method, params } if method == "item/tool/requestUserInput" && params["threadId"] == sid => {
@@ -1085,6 +1100,22 @@ fn past_sessions(result: &Value, codex: bool) -> Vec<Value> {
         })
         .take(100)
         .collect()
+}
+
+/// Pause, resume or clear a Codex thread's goal.
+#[tauri::command]
+pub fn acp_goal(state: State<AcpManager>, agent: String, action: String) -> Result<(), String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "acp lock poisoned".to_string())?;
+    let handle = sessions.get(&agent).ok_or("no acp session")?;
+    if handle.codex.is_none() {
+        return Err("Only Codex threads have goals here; other agents take /goal as a command.".into());
+    }
+    let sid = handle.session_id.as_deref().ok_or("The agent is still starting")?;
+    let line = codex::goal_request(token(), sid, &action).ok_or("Expected pause, resume or clear")?;
+    handle.writer.send(line).map_err(|_| "acp writer closed".to_string())
 }
 
 /// Stop one background task the agent reported (Claude Code's async tasks).

@@ -1,11 +1,14 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import type { AcpItem, Agent } from '../../core/types'
-import { gitDiff, gitStatus } from '../../core/native'
+import { acpGoal, gitDiff, gitStatus } from '../../core/native'
+import { guiError } from './acp-events'
 import { Icon } from '../../components/ui'
 import { PrCard } from './PrCard'
 import { BackgroundCard } from './BackgroundCard'
 import { detectServers } from './dev-servers'
 import { setPreview } from './preview-state'
+
+const formatTokens = (n: number) => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n)
 
 /** Added and removed lines across a unified diff. */
 export function diffStats(diff: string) {
@@ -41,6 +44,7 @@ function useChanges(cwd: string | undefined, busy: boolean) {
   return state?.cwd === cwd ? state : undefined
 }
 
+const CardType = Card
 function Card({ title, aside, children }: { title: string; aside?: ReactNode; children: ReactNode }) {
   return <section style={{ display: 'grid', gap: 8 }}>
     <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, fontSize: 11, letterSpacing: .5, color: 'var(--dim)' }}>
@@ -52,6 +56,33 @@ function Card({ title, aside, children }: { title: string; aside?: ReactNode; ch
 
 const row = { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, fontSize: 12.5, color: 'var(--text2)' } as const
 const ellipsis = { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 } as const
+
+const GOAL_STATUS: Record<string, [string, string]> = {
+  active: ['Working', 'var(--accent)'], paused: ['Paused', 'var(--mut)'], blocked: ['Blocked', 'var(--amber)'],
+  usageLimited: ['Usage limit', 'var(--amber)'], budgetLimited: ['Budget reached', 'var(--amber)'], complete: ['Complete', 'var(--green)'],
+}
+
+/** Codex goal mode: the objective, how far it is, and pause, resume or clear. */
+function GoalCard({ id, goal, Card }: { id: string; goal: NonNullable<NonNullable<Agent['acpLive']>['goal']>; Card: typeof CardType }) {
+  const [label, color] = GOAL_STATUS[goal.status] ?? [goal.status, 'var(--mut)']
+  const act = (action: 'pause' | 'resume' | 'clear') => void acpGoal(id, action).catch(err => guiError(id, err))
+  const minutes = Math.round(goal.timeUsedSeconds / 60)
+  const share = goal.tokenBudget ? Math.min(100, goal.tokensUsed / goal.tokenBudget * 100) : undefined
+  return <Card title="GOAL" aside={<span style={{ color }}>{label}</span>}>
+    <div style={{ fontSize: 12.5, color: 'var(--text)', lineHeight: 1.45, display: '-webkit-box', WebkitLineClamp: 4, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{goal.objective}</div>
+    {share != null && <div style={{ height: 4, borderRadius: 2, background: 'var(--line)' }}>
+      <div style={{ width: share + '%', height: '100%', borderRadius: 2, background: share >= 90 ? 'var(--amber)' : 'var(--accent)' }} />
+    </div>}
+    <span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
+      {formatTokens(goal.tokensUsed)}{goal.tokenBudget ? ' / ' + formatTokens(goal.tokenBudget) : ''} tokens{minutes ? ' · ' + minutes + ' min' : ''}
+    </span>
+    <div style={{ display: 'flex', gap: 10 }}>
+      {goal.status === 'active' && <button className="link-btn" style={{ fontSize: 12, color: 'var(--accent)' }} onClick={() => act('pause')}>Pause</button>}
+      {['paused', 'blocked', 'usageLimited'].includes(goal.status) && <button className="link-btn" style={{ fontSize: 12, color: 'var(--accent)' }} onClick={() => act('resume')}>Resume</button>}
+      <button className="link-btn" style={{ fontSize: 12, color: 'var(--mut)' }} onClick={() => act('clear')}>Clear</button>
+    </div>
+  </Card>
+}
 
 /** Servers the agent mentioned, with whether they answer right now. */
 function ServersCard({ id, feed }: { id: string; feed: AcpItem[] }) {
@@ -115,6 +146,8 @@ export function ThreadRail({ agent, onReview, onReviewTurn, onHide, onSide, onPa
         style={{ fontSize: 12, color: 'var(--accent)', textAlign: 'left' }}>Past conversations ›</button>}
     </Card>
 
+    {live?.goal && <GoalCard id={agent.id} goal={live.goal} Card={Card} />}
+
     {plan && <Card title="PLAN" aside={<span className="mono">{done}/{plan.length}</span>}>
       <div style={{ height: 3, borderRadius: 2, background: 'var(--line)' }}>
         <div style={{ width: (done / plan.length * 100) + '%', height: '100%', borderRadius: 2, background: 'var(--green)' }} />
@@ -162,6 +195,9 @@ export function ThreadRail({ agent, onReview, onReviewTurn, onHide, onSide, onPa
       <div title={usage!.used.toLocaleString() + ' / ' + usage!.size.toLocaleString() + ' tokens'} style={{ height: 5, borderRadius: 3, background: 'var(--line)' }}>
         <div style={{ width: pct + '%', height: '100%', borderRadius: 3, background: pct >= 90 ? 'var(--amber)' : 'var(--accent)' }} />
       </div>
+      {(agent.cost > 0 || agent.used > 0) && <span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
+        {[agent.cost > 0 && '$' + agent.cost.toFixed(2) + ' this session', agent.used > 0 && formatTokens(agent.used) + ' tokens'].filter(Boolean).join(' · ')}
+      </span>}
       {pct >= 80 && <span style={{ fontSize: 11.5, color: 'var(--mut)' }}>
         {live?.commands?.some(c => c.name === 'compact') ? 'Type /compact to free space, or start a /new thread.' : 'Start a /new thread to begin with a clean context.'}
       </span>}

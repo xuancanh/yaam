@@ -122,7 +122,7 @@ export function coordinateSessionExit(e: SessionExitEvent, p: SessionExitPorts):
           ...a,
           status: failed ? 'error' as const : 'idle' as const,
           attention: !userStopped,
-          ...(a.acp ? { responding: false, escReason: undefined, acpLive: { interruptedQueue: interruptedQueue(a.acpLive), error: userStopped ? undefined : a.acpLive?.error ?? guiFailure } } : {}),
+          ...(a.acp ? { acpWasOpen: undefined, responding: false, escReason: undefined, acpLive: { interruptedQueue: interruptedQueue(a.acpLive), error: userStopped ? undefined : a.acpLive?.error ?? guiFailure } } : {}),
           ...(usage ? { runUsage: usage } : {}),
           log: a.log.concat([
             { t: 'sys' as const, x: userStopped ? 'stopped by you' : `process exited${code !== null ? ` · code ${code}` : ''}` },

@@ -20,7 +20,8 @@ pub(super) struct Codex {
 const OUTPUT_TAIL: usize = 4000;
 
 /// Codex's own slash commands that the app-server can run. Skills follow.
-const COMMANDS: [(&str, &str, &str); 3] = [
+const COMMANDS: [(&str, &str, &str); 4] = [
+    ("goal", "Work toward an objective until it is done; /goal pause, resume or clear", "objective"),
     ("review", "Review uncommitted changes, or what you describe", "optional focus"),
     ("compact", "Summarize the conversation to free context", ""),
     ("init", "Create an AGENTS.md with instructions for this project", ""),
@@ -50,6 +51,16 @@ pub(super) fn thread(cwd: &str, resume: Option<&str>) -> String {
         None => "thread/start",
     };
     rpc(method, Some(super::ID_NEW_SESSION), params)
+}
+
+/// Pause, resume or clear the thread's goal. Resuming makes Codex start a turn.
+pub(super) fn goal_request(id: i64, sid: &str, action: &str) -> Option<String> {
+    Some(match action {
+        "pause" => rpc("thread/goal/set", Some(id), json!({"threadId":sid,"origin":"user","status":"paused"})),
+        "resume" => rpc("thread/goal/set", Some(id), json!({"threadId":sid,"origin":"user","status":"active"})),
+        "clear" => rpc("thread/goal/clear", Some(id), json!({"threadId":sid})),
+        _ => return None,
+    })
 }
 
 pub(super) fn skills_request(id: i64, cwd: &str) -> String {
@@ -118,6 +129,10 @@ impl Codex {
                     return rpc("review/start", Some(id), json!({"threadId":sid,"target":target,"delivery":"inline"}));
                 }
                 "compact" => return rpc("thread/compact/start", Some(id), json!({"threadId":sid})),
+                // Setting an active goal makes Codex start the turn itself.
+                "goal" if !rest.is_empty() => {
+                    return rpc("thread/goal/set", Some(id), json!({"threadId":sid,"origin":"user","objective":rest.chars().take(4000).collect::<String>()}));
+                }
                 "init" => return self.turn(id, sid, json!([{"type":"text","text":INIT_PROMPT}])),
                 skill => {
                     if let Some((_, _, path)) = self.skills.iter().find(|(s, _, _)| s == skill) {
@@ -279,6 +294,7 @@ impl Codex {
             "thread/tokenUsage/updated" => json!({
                 "sessionUpdate":"usage_update",
                 "used":p["tokenUsage"]["last"]["totalTokens"],
+                "total":p["tokenUsage"]["total"]["totalTokens"],
                 "size":p["tokenUsage"]["modelContextWindow"],
             }),
             "turn/diff/updated" => json!({"sessionUpdate":"turn_diff","diff":p["diff"]}),
@@ -423,8 +439,14 @@ mod tests {
             {"name":"off","description":"Disabled","path":"/s/off/SKILL.md","enabled":false},
         ]}]}));
         let names: Vec<_> = peer.commands()["availableCommands"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_owned()).collect();
-        assert_eq!(names, ["review", "compact", "init", "deploy"]);
+        assert_eq!(names, ["goal", "review", "compact", "init", "deploy"]);
         let text = |t: &str| json!([{"type":"text","text":t}]);
+        let goal = sent(peer.prompt(7, "t", text("/goal ship the fix")));
+        assert_eq!(goal["method"], "thread/goal/set");
+        assert_eq!(goal["params"], json!({"threadId":"t","origin":"user","objective":"ship the fix"}));
+        assert_eq!(sent(goal_request(3, "t", "pause").unwrap())["params"]["status"], "paused");
+        assert_eq!(sent(goal_request(3, "t", "clear").unwrap())["method"], "thread/goal/clear");
+        assert!(goal_request(3, "t", "nope").is_none());
         let review = sent(peer.prompt(7, "t", text("/review")));
         assert_eq!(review["method"], "review/start");
         assert_eq!(review["params"]["target"], json!({"type":"uncommittedChanges"}));
@@ -461,7 +483,7 @@ mod tests {
         }});
         let event = peer.notification("thread/tokenUsage/updated", &usage, "t", Some(5));
         assert!(matches!(event, Inbound::Notification { params, .. }
-            if params["update"] == json!({"sessionUpdate":"usage_update","used":25,"size":100})));
+            if params["update"] == json!({"sessionUpdate":"usage_update","used":25,"total":175,"size":100})));
         assert!(matches!(
             peer.notification("thread/tokenUsage/updated", &usage, "other", Some(5)),
             Inbound::Ignored

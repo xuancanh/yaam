@@ -20,7 +20,7 @@ import { requestTurnReview } from './turn-diff'
 import { guiSurfaceProps, useGuiLook } from './gui-look'
 import { GuiContext } from './GuiContext'
 import { draftLabel, prepareGuiPrompt } from './gui-context'
-import { acpCancel, acpModel, acpRewind, acpSteer } from '../../core/native'
+import { acpCancel, acpGoal, acpModel, acpRewind, acpSteer } from '../../core/native'
 import { setGuiSelection } from '../../core/terminals'
 import { ProposedChanges } from '../../components/ProposedChanges'
 import { Markdown } from '../../components/Markdown'
@@ -294,6 +294,12 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
   const submit = async (steer = false) => {
     if (steer ? blocked : disabled) return
     const pendingDraft = { text: draft.trim(), attachments }
+    // Codex goal controls act on the goal, not as a message.
+    const goalAction = agent.typeId === 'codex-app-server' && /^\/goal\s+(pause|resume|clear)\s*$/i.exec(pendingDraft.text)?.[1]?.toLowerCase()
+    if (goalAction && !attachments.length) {
+      try { await acpGoal(id, goalAction as 'pause' | 'resume' | 'clear'); setGuiDraft(id, '') } catch (err) { guiError(id, err) }
+      return
+    }
     const unchanged = () => {
       const current = useAppStore.getState().agents.find(a => a.id === id)
       return current && current.acpLive?.connection === live?.connection && current.acpDraft === agent.acpDraft && current.acpLive?.context === live?.context

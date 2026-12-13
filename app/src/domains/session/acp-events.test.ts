@@ -467,3 +467,31 @@ describe('template and external prompts', () => {
     expect(send).toHaveBeenCalledWith('a1', 'now')
   })
 })
+
+describe('codex goals, cost and questions', () => {
+  it('tracks a goal, a turn Codex starts itself, and real usage', () => {
+    const d = { stateRef, setNeedsInput: vi.fn(), clearNeeds: vi.fn() }
+    useAppStore.setState({ agents: [agent({ typeId: 'codex-app-server', acpLive: { ready: true, connection: 'c' } })] })
+    const goal = { objective: 'Ship the fix', status: 'active', tokensUsed: 1200, tokenBudget: 30000, timeUsedSeconds: 65 }
+    applyAcpEvent(d, { agent: 'a1', kind: 'update', params: { update: { sessionUpdate: 'goal_update', goal } } })
+    expect(stateRef.current.agents[0].acpLive?.goal).toEqual(goal)
+    applyAcpEvent(d, { agent: 'a1', kind: 'activity', id: 77, text: 'Working toward the goal' })
+    expect(stateRef.current.agents[0].acpLive).toMatchObject({ busy: true, turnId: 77 })
+    expect(stateRef.current.agents[0].acpFeed?.at(-1)?.text).toBe('Working toward the goal')
+    applyAcpEvent(d, { agent: 'a1', kind: 'update', params: { update: { sessionUpdate: 'usage_update', used: 10, size: 100, total: 5400, cost: { amount: 0.42, currency: 'USD' } } } })
+    expect(stateRef.current.agents[0]).toMatchObject({ used: 5400, cost: 0.42 })
+    applyAcpEvent(d, { agent: 'a1', kind: 'update', params: { update: { sessionUpdate: 'goal_update', goal: null } } })
+    expect(stateRef.current.agents[0].acpLive?.goal).toBeUndefined()
+  })
+
+  it('shows a question as needing you and clears it once answered', () => {
+    const d = { stateRef, setNeedsInput: vi.fn(), clearNeeds: vi.fn() }
+    useAppStore.setState({ agents: [agent({ acpLive: { ready: true, busy: true } })] })
+    applyAcpEvent(d, { agent: 'a1', kind: 'question', requestId: 12, source: 'codex', params: { questions: [{ id: 'q', header: 'Scope', question: 'Minimal fix?', isOther: false, isSecret: false, options: [{ label: 'Yes', description: '' }] }] } })
+    expect(stateRef.current.agents[0].acpLive?.questions?.[0]).toMatchObject({ requestId: 12, source: 'codex' })
+    expect(d.setNeedsInput).toHaveBeenCalledWith('a1', 'Minimal fix?')
+    applyAcpEvent(d, { agent: 'a1', kind: 'answered', requestId: 12 })
+    expect(stateRef.current.agents[0].acpLive?.questions).toBeUndefined()
+    expect(d.clearNeeds).toHaveBeenCalledWith('a1', 'Answered')
+  })
+})

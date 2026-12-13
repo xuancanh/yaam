@@ -162,6 +162,7 @@ pub fn run() {
             domains::acp::acp_answer_question,
             domains::acp::acp_rewind,
             domains::acp::acp_list_sessions,
+            domains::acp::acp_goal,
             domains::acp::acp_window_boundary,
             domains::acp::acp_start,
             domains::acp::acp_prompt,
