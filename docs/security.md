@@ -118,6 +118,42 @@ settings. The tool harness returns blocked decisions to the model rather than
 performing the side effect. An integrity retry catches final prose that claims
 an action without an action tool call.
 
+### Native coding sessions
+
+The desktop runs a local agent process using its saved command. The agent
+can run code with the session's filesystem and network access.
+
+The main process owns each GUI connection and checks live decision tokens.
+An exit belongs to one process generation. A delayed reply or stop must
+never apply to a replacement. Paired clients can answer one-time requests.
+A phone review identifies the checkout, staged or working diff, side,
+line and contents. The desktop rechecks them before sending. Changes after
+that check can still affect the agent's work.
+
+A provider can supply proposed changes with a permission request. The content
+is untrusted and may differ from the eventual disk change. YAAM presents it
+as plain text and keeps it out of saved decisions. Watched companion snapshots
+include small proposals (up to 16 KB) so a phone can review them. A missing tool input can be supplemented with selected
+fields from the same live ACP v1 call. The bridge clears this lookup on turn
+completion and discards it on process replacement.
+
+Agent processes on Unix start in their own process groups. Stopping a live
+peer targets the group while YAAM owns the unreaped child. A tool that
+creates another process group can outlive it. The delayed stop control
+checks the process connection and cancelling turn under the session lock.
+Interrupted queue text stays in memory for manual review. Attachment data
+does not carry over with those messages.
+
+Before broadcasting GUI errors to windows, the native bridge replaces
+recognized sign-in failures and messages containing known credential
+markers with generic guidance. It drains agent stderr without logging it.
+This filter cannot reliably detect arbitrary secrets in output. Never
+put credentials in prompts, screenshots or launch commands.
+
+Workspace archives and session files share a filter for temporary context, private thoughts and tool detail. Draft text and visible
+answers can still contain sensitive material. Provider-side history and
+copies already delivered to another device have their own lifetimes.
+
 ### Chat agents
 
 Chat sessions default to Ask mode. Read-only file/navigation, web fetch, and
@@ -257,6 +293,17 @@ Built-in agent-state roots must be real directories rather than symlinks, and
 device access is limited to a fresh minimal `/dev` on Linux and PTY/standard-I/O
 nodes on macOS.
 
+On each local YAAM GUI launch and resume, the wrapper runs a short check in the
+same sandbox before executing the agent. On macOS it creates a private temporary
+directory and checks that a normal file can be created while a synthetic
+`.git/config` receives a permission denial. On Linux it checks the read-only
+root mount in the current mount namespace. Failure prevents the command from
+running. Desktop and companion require a live handshake before displaying the
+active sandbox label. These checks sample one write restriction. They cannot
+certify every path, network policy, or provider permission. Login shell startup
+and separately configured services such as external MCP servers have their own
+trust boundaries.
+
 The feature is **fail-closed**: if the wrapper can't be built (unsupported OS,
 missing `sandbox-exec`/`bwrap`, bad cwd) the launch or resume errors instead of
 running unprotected, and a remote host without bubblewrap aborts before the
@@ -289,9 +336,13 @@ cap. These are availability controls, not privilege reduction.
 
 Configured stdio MCP servers are local executables with supplied args, cwd, and
 environment. They run with user authority and can implement arbitrary tools.
-MCP tool calls are not part of the chat built-in Ask-mode list. Installing or
-enabling an MCP server therefore establishes trust in that server and its tool
-implementation.
+Chat Ask mode requires approval for MCP tool calls. Auto mode can use a connected
+server without asking. Review the executable before enabling it, since discovery
+already starts the process. Reconfiguration or removal invalidates cached Chat
+sessions and their pending approvals. A request already received by the server
+can still have effects. ACP agents manage their own connections. YAAM excludes
+servers with private headers or environment settings from ACP launch options.
+Keep credentials out of command arguments, server names and URL paths.
 
 ## Network model
 
@@ -344,6 +395,10 @@ is deliberately layered:
   before reading it (no unauthenticated 12 MB buffering), and the terminal
   byte stream is limited to sessions in the published snapshot.
 
+- **Device-scoped responses.** The desktop uses a request key scoped to the
+  authenticated device for both WebSocket and HTTP replies. Devices can reuse
+  the same request and retry IDs without consuming each other’s answers.
+
 - **Two bounded writes.** Phone photos (`POST /api/upload`) are type-sniffed
   (JPEG/PNG/WebP/GIF only), written under random server-chosen names in
   `~/.yaam/remote-uploads` (newest 40 kept), and only their path goes back.
@@ -376,13 +431,16 @@ default.
 ## Secret handling
 
 Credential-bearing fields include the Master API key, chat-agent keys, GitHub
-tokens, remote URL/device tokens, MCP headers, and durable-agent brain-profile
+tokens, remote URL/device tokens, MCP headers and environment variables, and durable-agent brain-profile
 keys. The persistence runtime mirrors them to the OS keychain under service
 `dev.yaam.conductor`.
 
 Only accounts confirmed written to the keychain are redacted from the main JSON
-file. The mirror compares exact account/value pairs and skips unchanged writes;
-removed accounts are deleted. Satellite workspace windows hydrate without
+file. The main writer waits for changed credentials before saving, including
+during workspace archive and close. The mirror compares exact account and value
+pairs, skips unchanged writes and deletes removed accounts. A denied lookup
+leaves other recovered values intact. MCP servers with unresolved saved credentials
+stay disconnected. Satellite workspace windows hydrate without
 resolving keychain entries, leaving the main window as the sole keychain reader
 and writer. If keychain storage fails, YAAM intentionally keeps the value in
 plaintext state to avoid silent credential loss and logs the failure. Browser

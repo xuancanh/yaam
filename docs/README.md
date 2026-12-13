@@ -5,6 +5,8 @@ planning document disagree, the implementation documents below are canonical.
 
 ## Implementation references
 
+- [Coding in Work](desktop-coding.md) covers Native CLI and YAAM GUI sessions, approvals and phone access.
+
 - [System architecture](architecture.md) — processes, runtime composition,
   state, data flows, persistence, technologies, and operating constraints.
 - [Frontend domains](frontend-domains.md) — React/application-runtime domains,

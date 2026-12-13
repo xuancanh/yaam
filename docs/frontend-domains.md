@@ -126,15 +126,19 @@ Tests cover active/background routing, invalid session fallback, and bounds.
 
 ### Purpose
 
-Own real terminal-session state, process/terminal actions, launch planning,
-prompt attention, settle detection, exit classification, pane layout, and the
-workspace file viewer.
+Own terminal and [GUI coding sessions](desktop-coding.md), launch planning,
+prompt attention, terminal settle detection, exit classification, pane layout
+and the workspace file viewer. Native CLI sessions use a PTY. GUI sessions use
+structured ACP events or the direct Codex app-server connection.
 
 ### Main implementation units
 
 | File | Responsibility |
 | --- | --- |
 | `controller.ts` | One public lifecycle surface composed from session and prompt actions |
+| `start-gui-agent.ts`, `acp-events.ts`, `acp-terminal.ts` | Start or resume the provider and apply events and terminal updates to the correct connection |
+| `GuiPane.tsx`, `GuiInput.tsx`, `GuiContext.tsx`, `GuiRecovery.tsx` | Conversation, composer (`@` files, `/` commands, attachments), approvals with proposed diffs, and restart options |
+| `gui-mcp.ts` | MCP servers passed to an ACP agent at launch |
 | `app/commands/session-commands.ts` | Registered `send_to_session` use case and capability |
 | `ports.ts` | `SessionProcessPort` over native PTY and xterm capabilities |
 | `actions.ts` | Archive, restore, delete, resume, launch, send, and stop |
@@ -399,6 +403,11 @@ prompt construction, tool execution, approval handling, and sidebar UI.
 ### Implementation
 
 - `master.ts` is the capped ten-round Master harness and integrity check.
+- GUI requests carry a session reference and delivery state on the user
+  message. A workspace switch aborts the active turn. The runner discards
+  late answers and records interruption in the originating workspace.
+  Hydration marks unfinished requests interrupted and the prompt builder
+  skips them. A user can review and submit a new request.
 - `tools.ts` declares Master JSON schemas and dispatches calls to `MasterExec`.
 - `prompt.ts` serializes agent/workspace/tool policy state and addon directives.
 - `runner.ts` implements tool effects, policy gates, queue draining, and visible
@@ -576,8 +585,11 @@ marketplaces.
 
 The shared MCP client supports streamable HTTP and local stdio. It performs
 initialize, initialized notification, tools/list, and tools/call. HTTP handles
-plain JSON or SSE-framed responses and session ids. Rust owns stdio child
-processes; requests serialize per server.
+plain JSON or SSE-framed responses and session IDs. Discovery follows
+pagination and rejects repeated cursors and duplicate tool names. Each Chat
+turn binds its advertised names to exact sessions and original tool names.
+Editing a server revokes pending calls. Rust owns stdio child processes
+and checks the process generation on requests, notifications and stop.
 
 ## Workspace domain
 
@@ -708,7 +720,8 @@ mirroring, debounced writes, and close flushing.
   search writers.
 - `runtime.ts` owns subscription/timer lifecycle, save errors, immediate
   structural session writes, keychain readiness, Tauri close flush, and browser
-  fallback.
+  fallback. The main writer serializes credential changes before saving
+  settings, even on an immediate archive or close.
 
 Persistence tests cover schema projection, watched slices, hydration migration,
 debounce, close flush, and cleanup.

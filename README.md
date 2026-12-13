@@ -8,8 +8,9 @@ Built with [Tauri 2](https://tauri.app) + React + TypeScript.
 
 ## Highlights
 
-- **Real terminals, not fakes** — every session is an OS process in a PTY, rendered with xterm.js.
-- **Remote machines** — run any session on a saved SSH host (optionally detached in tmux; Files/Git browse the remote host too).
+- **Native CLI** opens the agent’s terminal in a real PTY rendered with xterm.js. It is the default for new sessions.
+- **[YAAM GUI](docs/desktop-coding.md)** runs a local coding agent in a conversation pane with approvals, proposed diffs, tool output and Git review.
+- **Remote machines** — run a Native CLI session on a saved SSH host (optionally detached in tmux; Files/Git browse the remote host too).
 - **Master orchestrator** — a Claude-with-tools that routes tasks, monitors sessions, and acts on your chat instructions.
 - **Chat agents** — in-app Claude-Desktop-style assistants that edit files, run commands, load skills, and call MCP servers.
 - **Worktree isolation + review queue** — sessions and tasks can run in mirrored git worktrees (multi-repo folders supported); review the diff, stage, commit, and merge back from a Fork-style git workbench.
@@ -20,7 +21,15 @@ Built with [Tauri 2](https://tauri.app) + React + TypeScript.
 - **Multi-provider** — Anthropic, OpenAI, DeepSeek, Kimi, Gemini, GLM, AWS Bedrock, OpenAI-/Anthropic-compatible custom endpoints, and keyless local servers (Ollama, LM Studio, llama-server) that can run the per-session monitors while Master stays remote.
 - **Structured sensing** — beyond screen scraping, YAAM reads each CLI's own signals (Claude Code hooks and transcripts, Codex rollouts, OpenCode's event bus, Kiro hooks, ACP over stdio), so status, approvals, and results are exact.
 
-## Sessions — real terminals
+## Choose how to work
+
+Open **Work → New agent session** and pick **Native CLI** or **YAAM GUI**. Each session keeps its own interface, so you can put a conversation and a terminal side by side.
+
+**YAAM GUI** connects to direct Codex through its app server or to local agents through the Agent Client Protocol. Use the agent’s own sign-in. Attach files with `@`, run agent commands with `/`, and open **Changes** to review the diff. A paired phone can follow the conversation, send messages and answer approvals.
+
+The [coding guide](docs/desktop-coding.md) covers setup and provider-specific features.
+
+## Native CLI sessions
 
 ![Persistent split panes — the Master orchestrator beside stacked live sessions](docs/split-panes.png)
 
@@ -29,7 +38,7 @@ Built with [Tauri 2](https://tauri.app) + React + TypeScript.
 - **Persistent split-pane layouts** — a two-level Chrome-style picker arranges 1–6 panes (single, split, three-up, rows, grid, and six-up variants); the layout and orientation are saved and restored on restart.
 - Per-pane stop/resume/exit-code status, maximize/restore, and rename.
 - **Detachable sessions** — start a session in detached mode and its PTY lives in a separate host process with its own lifecycle: it keeps running when YAAM quits, and the app reattaches later (▶) with the recent output replayed. Stop ends it for real; everything else (monitors, remote companion, resize) works as usual.
-- **Remote machines** — save SSH hosts in **Settings → Machines** and run any session on one: by default the agent runs on the host over SSH just like a local session (it ends when you disconnect), and checking **Detached** keeps it alive in a **tmux** session across disconnects and app restarts (Resume reattaches, Stop ends it). The **Files and Git** panels operate over SSH on that host, multi-repo folders included. Auth is keys/ssh-agent only (no passwords; a **Test connection** check probes tmux, `base64`, git, and the working dir). A machine can be chosen in the New Session dialog and on templates, board tasks, and schedules.
+- **Remote machines** — save SSH hosts in **Settings → Machines** and run a terminal session on one: by default the agent runs on the host over SSH just like a local session (it ends when you disconnect), and checking **Detached** keeps it alive in a **tmux** session across disconnects and app restarts (Resume reattaches, Stop ends it). The **Files and Git** panels operate over SSH on that host, multi-repo folders included. Auth is keys/ssh-agent only (no passwords; a **Test connection** check probes tmux, `base64`, git, and the working dir). A machine can be chosen in the New Session dialog and on templates, board tasks, and schedules.
 - **Resume** — sessions remember their CLI conversation id (Claude Code, including across `/clear`, Codex, Gemini CLI, Oh My Pi, DeepSeek), so a stopped or restarted session picks up the same conversation.
 - **Structured signals** — Claude Code reports lifecycle through per-session hooks and its transcript, Codex through its rollout files, OpenCode through its server event bus, and Kiro through file hooks; ACP agents run over stdio with structured permission requests. Sessions also get YAAM's manager MCP server (`report_status` / `get_task`), and exits produce typed run results.
 - **Adopt outside sessions** — CLI sessions started in a plain terminal show up in the rail and can be adopted into YAAM.
@@ -42,7 +51,7 @@ Built with [Tauri 2](https://tauri.app) + React + TypeScript.
 
 Master is a Claude model with tools (enable in Settings → Master Brain; model selectable). It coordinates the whole fleet without ever seeing raw terminal dumps:
 
-- **Per-session monitors** — every session gets its own lightweight monitor LLM that watches settled output, keeps the status card current, flags when input is needed, and escalates short digests to Master only when noteworthy.
+- **Per-session monitors** — each monitored terminal gets its own lightweight monitor LLM that watches settled output, keeps the status card current, flags when input is needed, and escalates short digests to Master only when noteworthy.
 - **Acts on your behalf** — tools to launch, message, and stop sessions; create/toggle/delete schedules; add board tasks; and change app settings and tool permissions straight from chat.
 - **Proactive** — session exits and failures trigger Master turns (follow mode).
 - **Works without a brain** — with the Master Brain off, deterministic heuristics take over: sessions still flag when they need input, task cards still reach a final state (review/failed) on exit, and session cards get a best-effort status digest that flags error-looking output — so the board and fleet never go stale.

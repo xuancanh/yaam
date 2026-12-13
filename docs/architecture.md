@@ -187,6 +187,9 @@ Persistence is split into a low-churn main file and one file per session:
 ```
 
 Frontend subscriptions debounce main and per-session writes independently.
+Main saves, workspace archives and close flushes wait for pending credential
+updates. A successful Keychain write lets YAAM omit that value from the file.
+See [credential storage](security.md) for the fallback if a write fails.
 Session additions/removals are written immediately. Rust writes through a
 unique temporary file, `fsync`, backup rotation, and rename; Unix files are
 created with mode `0600`.
@@ -285,8 +288,9 @@ satellite pinned to one workspace. `store.tsx` passes the role into
   off the global `session-data` broadcast) and its own workspace's watchers, but
   **does not start** persistence, Master/scheduler, addon hooks, or integrations
   (`chat.ts` gates these on `role.kind === 'main'`; `conductor-runtime.ts` skips
-  `master.start()`/`addon.start()`). It pins its active workspace once
-  `bootStatus === 'ready'`, then debounce-forwards its workspace slice
+  `master.start()`/`addon.start()`). Once the agent listener and hydration
+  are ready, the satellite requests a live snapshot from main. It displays the
+  workspace only after receiving the snapshot, then forwards its workspace slice
   (`scopedFromState`) plus that workspace's sessions to main via a `ws:sync`
   event. Main merges the slice into the background `workspaceData[id]` and
   persists it — so a satellite's edits round-trip to disk through the single
@@ -301,10 +305,21 @@ flowchart LR
   subgraph Sat[workspace satellite ws-<id>]
     UI[renders + drives workspace X] --- SR[session I/O + watchers]
   end
+  Main -- "ws:handoff (live workspace)" --> Sat
   Sat -- "ws:sync (slice + X's agents)" --> Main
   Sat -- "ws:reattach on close" --> Main
   Main -- "shared backend: PTYs, invoke, session-data broadcast" --- Sat
 ```
+
+**Live GUI handoff.** Both windows observe the same ordered boundary in the
+native agent event stream. The outgoing window flushes pending text deltas and
+hands over the live session, draft, decisions and any active terminal streams.
+The incoming window buffers events until it has merged that snapshot. On close
+the roles reverse. This is separate from disk hydration, which clears process
+state on purpose. The [handoff code](../app/src/app/runtime/window-handoff.ts)
+replaces sessions by ID even if an early session save placed a new session in
+the default workspace before the workspace list reached disk. Only the main
+window writes the durable projections.
 
 **Exclusivity + restore.** A spun-out workspace is added to the runtime-only
 `detachedWorkspaces` set (never persisted, so a restart comes back fully

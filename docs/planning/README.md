@@ -7,6 +7,8 @@ architecture.
 
 ## Product roadmaps
 
+- [Desktop coding tools and phone handoff](desktop-coding-feature-audit.md)
+- [Desktop coding UX study and proposal](desktop-coding-ux.md)
 - [Original product roadmap](roadmap.md)
 - [Session-first roadmap proposal](roadmap-session-first.md)
 
