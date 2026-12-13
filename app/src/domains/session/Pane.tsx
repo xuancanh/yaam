@@ -362,7 +362,7 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
           <ContextMenu x={moreMenu.x} y={moreMenu.y} width={236} label={`More for ${agent.name}`} onClose={() => setMoreMenu(null)}>
             <MenuSection label="PANELS" first />
             {agent.kind !== 'chat' && <MenuToggle on={promptsOpen} icon={<Icon paths={PROMPTS_ICON} size={13} stroke={1.6} />} label="Quick prompts" onPick={() => { setMoreMenu(null); togglePrompts() }} />}
-            {!agent.acp && agent.kind !== 'chat' && <MenuToggle on={flowOpen} icon={<Icon paths={FLOW_ICON} size={13} stroke={1.7} />} label="Flow timeline" onPick={() => { setMoreMenu(null); toggleFlow() }} />}
+            {agent.kind !== 'chat' && !agent.guiDraft && <MenuToggle on={flowOpen} icon={<Icon paths={FLOW_ICON} size={13} stroke={1.7} />} label="Flow timeline" onPick={() => { setMoreMenu(null); toggleFlow() }} />}
             <MenuToggle on={historyOpen} icon={<Icon paths={ACTIVITY_ICON} size={14} stroke={1.7} />} label="Activity" onPick={() => { setMoreMenu(null); toggleHistory() }} />
             {panelIds.map(id => (
               <AddonMenuItem key={id} addonId={id} on={addonPanel?.addonId === id && !!panelAddon}

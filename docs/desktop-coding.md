@@ -56,13 +56,16 @@ The pane header shows the folder, the git branch and, when the folder has change
 - **Changes.** **N changed** in the header opens the Git workbench. Click a diff line's gutter to leave a comment; **Send N comments to agent** delivers them as one message.
 - **Settings.** Model, reasoning and mode selectors sit inside the composer, next to **+**, when the agent offers them. The context percentage and sandbox state sit under it.
 
-The pane header works as it does for CLI sessions: Files, Changes, a quick shell (⌘J), quick prompts, activity, addon panels and the task watcher. A `{selection}` quick prompt uses the text selected in the transcript.
+The pane header works as it does for CLI sessions: Files, Changes, a quick shell (⌘J), quick prompts, the flow timeline (built from the thread's own history), activity, addon panels and the task watcher. A `{selection}` quick prompt uses the text selected in the transcript.
 
 When the process stops, the pane offers **Resume** if the agent supports it, **New with recap**, which starts a new conversation with a short recap in the draft, **New conversation** and **Edit command**. Queued messages that were not sent stay listed so you can restore or discard them.
 
 ## Templates, schedules and tasks
 
 Templates, schedules and board tasks can use a GUI agent type. The session starts and sends the template prompt, with the system prompt in front, as its first message. A one-shot session closes when that turn ends, and the result goes to the task watcher like a CLI exit. Approvals appear in the pane as usual. The template's model, approval mode, extra CLI flags and remote machine do not apply to GUI agents.
+
+For a GUI agent, a template's **model** is matched against the agent's own model list and its **approval** level against the agent's mode (Ask, Accept edits, Bypass) once it connects, before the first message. Codex threads start with the matching policy: safe is read-only, full never asks.
+
 
 ## Phone
 

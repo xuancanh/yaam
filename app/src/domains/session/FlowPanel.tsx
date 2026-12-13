@@ -6,6 +6,8 @@ import type { Agent } from '../../core/types'
 import { requestOpenFile } from './open-file-bus'
 import { resolveTermPath } from '../../core/terminal-links'
 import { flowFor, flowStats, onFlow } from './session-flow'
+import { guiFlow } from './gui-flow'
+import { useConductorSelector } from '../../store'
 import type { FlowKind, FlowStep } from './session-flow'
 
 const KIND: Record<FlowKind, { glyph: string; color: string; name: string }> = {
@@ -41,7 +43,9 @@ export function FlowPanel({ agent }: { agent: Agent }) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
   useEffect(() => onFlow(agent.id, () => bump(n => n + 1)), [agent.id])
-  const steps = flowFor(agent.id)
+  // GUI threads read their own history; terminals use the transcript tail.
+  const feed = useConductorSelector(x => agent.acp ? x.agents.find(a => a.id === agent.id)?.acpFeed : undefined)
+  const steps = useMemo(() => agent.acp ? guiFlow(feed ?? []) : flowFor(agent.id), [agent.acp, feed, agent.id, flowFor(agent.id).length]) // eslint-disable-line react-hooks/exhaustive-deps
   const stats = flowStats(steps)
   const groups = useMemo(() => turns(steps), [steps, steps.length]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
