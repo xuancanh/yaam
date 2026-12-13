@@ -478,3 +478,16 @@ describe('side threads', () => {
     expect(get(side)!.acpDraft!.endsWith('Question: ')).toBe(true)
   })
 })
+
+describe('past conversations', () => {
+  it('switches a stopped thread to a past conversation and resumes it', async () => {
+    const types = [{ id: 'agy', name: 'Antigravity', model: 'agy', color: '#4285F4', enabled: true, tools: 0 }] as AgentType[]
+    seed([agent({ id: 'g', acp: true, typeId: 'agy-acp', cmd: 'agy acp', status: 'idle', cliSessionId: 'old', acpFeed: [{ id: 'x', kind: 'user', text: 'old' }] })],
+      { agentTypes: types, settings: { shell: 'zsh' }, mcpServers: [] } as unknown as Partial<AppState>)
+    const port = fakePort()
+    await createSessionActions(ctx(port)).resumeConversation('g', 'past-1')
+    await flush()
+    expect(get('g')).toMatchObject({ cliSessionId: 'past-1', acpCanResume: true, acpFeed: [] })
+    expect(port.acpStart).toHaveBeenCalledWith('g', 'agy acp', '/repo', 'zsh', expect.objectContaining({ resume: 'past-1' }))
+  })
+})

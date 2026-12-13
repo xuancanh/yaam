@@ -31,6 +31,7 @@ export function freshSettingsSlice(): SettingsSlice {
       { id: 'gemini', name: 'Gemini CLI', color: '#6C8EF5', model: 'gemini', tools: 5, desc: 'Google CLI — very large-context refactors.', enabled: true, resumeCmd: 'gemini --resume {id}', resumeFallbackCmd: 'gemini --resume latest', probe: 'gemini' },
       { id: 'agy', name: 'Antigravity', color: '#4285F4', model: 'agy', tools: 6, desc: 'Google Antigravity CLI (agy). Sign in once by running agy.', enabled: true, resumeCmd: 'agy --conversation {id}', resumeFallbackCmd: 'agy --continue' },
       { id: 'omp', name: 'Oh My Pi', color: '#F472B6', model: 'omp', tools: 6, desc: 'Oh My Pi (omp): multi-provider terminal agent, bring your own models.', enabled: true, resumeCmd: 'omp --resume {id}', resumeFallbackCmd: 'omp --continue', probe: 'omp' },
+      { id: 'pi', name: 'Pi', color: '#A78BFA', model: 'pi', tools: 6, desc: 'Pi coding agent: a minimal terminal harness for any model. GUI threads use the pi-acp adapter.', enabled: true, resumeFallbackCmd: 'pi --continue' },
       // DeepSeek's official coding-agent path is Claude Code against DeepSeek's
       // Anthropic-compatible endpoint (api-docs.deepseek.com, Claude Code
       // integration). The token reads DEEPSEEK_API_KEY from the login shell

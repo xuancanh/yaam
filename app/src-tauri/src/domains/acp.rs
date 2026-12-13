@@ -1035,6 +1035,58 @@ pub async fn acp_rewind(state: State<'_, AcpManager>, agent: String, target: Str
     Ok(())
 }
 
+/// Past conversations the running agent can resume, newest first:
+/// ACP `session/list`, Codex `thread/list`. Each is {id, title, updatedAt, cwd}.
+#[tauri::command]
+pub async fn acp_list_sessions(state: State<'_, AcpManager>, agent: String, cwd: Option<String>) -> Result<Vec<Value>, String> {
+    let (reply, codex) = {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "acp lock poisoned".to_string())?;
+        let handle = sessions.get_mut(&agent).ok_or("Start the thread to see its past conversations.")?;
+        if handle.session_id.is_none() {
+            return Err("The agent is still starting.".into());
+        }
+        let id = token();
+        let codex = handle.codex.is_some();
+        let line = if codex {
+            let mut params = json!({"limit":50,"sortKey":"updated_at"});
+            if let Some(dir) = cwd.as_deref() { params["cwd"] = json!(dir); }
+            rpc("thread/list", Some(id), params)
+        } else {
+            rpc("session/list", Some(id), cwd.as_deref().map(|d| json!({"cwd":d})).unwrap_or(json!({})))
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        handle.waiters.insert(id, tx);
+        handle.writer.send(line).map_err(|_| "acp writer closed".to_string())?;
+        (rx, codex)
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(20), reply)
+        .await
+        .map_err(|_| "The agent did not answer".to_string())?
+        .map_err(|_| "The agent closed".to_string())?
+        .map_err(|e| if e["code"] == -32601 { "This agent cannot list past conversations.".to_string() } else { e["message"].as_str().unwrap_or("Listing failed").to_string() })?;
+    Ok(past_sessions(&result, codex))
+}
+
+fn past_sessions(result: &Value, codex: bool) -> Vec<Value> {
+    let rows = if codex { &result["data"] } else { &result["sessions"] };
+    rows.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let id = r[if codex { "id" } else { "sessionId" }].as_str()?;
+            let title = r["name"].as_str().filter(|t| !t.is_empty())
+                .or(r["title"].as_str())
+                .or(r["preview"].as_str())
+                .unwrap_or("Untitled");
+            Some(json!({"id":id,"title":title.chars().take(200).collect::<String>(),"updatedAt":r["updatedAt"],"cwd":r["cwd"]}))
+        })
+        .take(100)
+        .collect()
+}
+
 /// Stop one background task the agent reported (Claude Code's async tasks).
 #[tauri::command]
 pub fn acp_task_stop(state: State<AcpManager>, agent: String, task: String) -> Result<(), String> {
@@ -1793,6 +1845,14 @@ pub async fn acp_stop(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn past_sessions_normalize_acp_and_codex() {
+        let acp = past_sessions(&json!({"sessions":[{"sessionId":"s1","cwd":"/p","title":"Fix login","updatedAt":"2026-12-12T06:51:30Z"}]}), false);
+        assert_eq!(acp[0], json!({"id":"s1","title":"Fix login","updatedAt":"2026-12-12T06:51:30Z","cwd":"/p"}));
+        let codex = past_sessions(&json!({"data":[{"id":"t1","name":null,"preview":"Add tests","updatedAt":1797000000,"cwd":"/p"}]}), true);
+        assert_eq!(codex[0], json!({"id":"t1","title":"Add tests","updatedAt":1797000000,"cwd":"/p"}));
+    }
 
     #[test]
     fn question_replies_match_each_protocol() {

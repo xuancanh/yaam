@@ -16,10 +16,12 @@ Work has two kinds of session:
 | Gemini CLI | `gemini --acp` | ACP |
 | Antigravity | `agy acp` | ACP, built into the [Antigravity CLI](https://antigravity.google/docs/cli/acp/) |
 | Kiro | `kiro-cli acp` | ACP |
+| Oh My Pi | `omp acp` | ACP, built into omp |
+| Pi | `pi-acp` | ACP via the [pi-acp adapter](https://www.npmjs.com/package/pi-acp); needs `pi` installed |
 | DeepSeek Harness | `dsh --profile acp` | ACP |
 | Custom ACP | your command | ACP over stdio |
 
-A thread warns when the agent's executable is not on the login shell's PATH. For the Claude and Codex adapters it also offers **Install**, which runs `npm install -g` for that one package in the login shell (Node.js required); a stopped session whose adapter is missing offers the same button. YAAM never installs anything without that click. Sign in with the agent's own CLI first. Session records store the command, so keep credentials out of it.
+A thread warns when the agent's executable is not on the login shell's PATH. For the Claude, Codex and Pi adapters it also offers **Install**, which runs `npm install -g` for that one package in the login shell (Node.js required); a stopped session whose adapter is missing offers the same button. YAAM never installs anything without that click. Sign in with the agent's own CLI first. Session records store the command, so keep credentials out of it.
 
 **Worktree** and **Sandbox** on a new thread isolate it in a git worktree or under the OS write sandbox; ACP agents also list MCP servers to pass along. Codex has its own sandbox. If the two conflict, Codex asks before retrying outside its sandbox.
 
@@ -42,6 +44,10 @@ The pane header shows the folder, the git branch and, when the folder has change
 - **Pull request.** The rail shows the branch's pull request through your `gh` CLI: state, checks and review. **Fix failing checks** and **Address the review** hand the details to the agent. **Watch and fix automatically** reads the PR every two minutes and wakes the agent once for each new set of failed checks or request for changes, then stops when the PR merges or closes. On a feature branch with no PR, **Push and open pull request** pushes to origin and runs `gh pr create --fill` after you confirm.
 - **Preview.** When the agent starts a local server during a turn (`http://localhost:5173` in its output), the page opens once beside the thread in a sandboxed frame. The rail lists every server it mentioned with a live dot and **Open**. Type a port or a localhost URL in the address bar; other addresses open in your browser. Closing the preview stops it opening by itself for that thread.
 - **Background work.** Subagents show as one line in the transcript with their current step; click for every call they made. The rail's **Background** card lists running subagents, background shells and monitors that Claude Code reports (YAAM advertises the async-task extension), with **Output** and **Stop**, and Codex commands still running after a turn. Codex command output streams while it runs.
+- **Agent questions.** When the agent asks you something mid-turn (Claude's multiple-choice questions, Codex's request for input, or any ACP agent's form), it appears as a card above the composer with pickers. One single-choice question answers on click or its number key; several fields answer with **Answer**. **Skip** declines.
+- **Edit an earlier message.** Hover one of your messages and choose **Edit** (Claude and Codex). Sending drops that message and everything after it from the agent's conversation, then sends the new text. Files on disk stay as they are. Claude cannot rewind before its first message.
+- **Past conversations.** `/resume` or **Past conversations** in the rail lists the agent's stored conversations (Claude, Codex, Antigravity and other agents that support listing), for this folder or all. Choosing one continues it in this thread; the agent replays its history.
+- **Find.** ⌘F, or **More → Find in thread**, highlights every match; Enter and Shift+Enter step through them, opening folded work that holds one.
 - **Side questions.** `/side` or **Ask on the side** opens a draft thread beside this one with the same agent and folder and a recap of this thread, for questions that shouldn't interrupt it. Nothing is written back to the main thread.
 - **Changes.** **N changed** in the header opens the Git workbench. Click a diff line's gutter to leave a comment; **Send N comments to agent** delivers them as one message.
 - **Settings.** Model, reasoning and mode selectors sit inside the composer, next to **+**, when the agent offers them. The context percentage and sandbox state sit under it.

@@ -11,6 +11,8 @@ import { GuiLookButton } from './GuiLookMenu'
 import { ThreadRail } from './ThreadRail'
 import { QuestionCard } from './QuestionCard'
 import { ThreadFind } from './ThreadFind'
+import { PastConversations } from './PastConversations'
+import { onThreadFind } from './thread-find'
 import { PreviewPanel } from './PreviewPanel'
 import { detectServers } from './dev-servers'
 import { offerPreview, usePreview } from './preview-state'
@@ -356,6 +358,8 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
   }, [id, ready, busy, endedAt, fresh])
   const [editing, setEditing] = useState<AcpItem>()
   const [finding, setFinding] = useState(false)
+  const [past, setPast] = useState(false)
+  useEffect(() => onThreadFind(id, () => setFinding(true)), [id])
   const startEdit = (item: AcpItem) => {
     if (draft.trim() && draft !== item.text) { guiError(id, 'Clear the current draft first.'); return }
     setEditing(item)
@@ -365,6 +369,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
   const reviewTurn = () => { requestTurnReview(id); if (!changesOpen) toggleChanges() }
   const composerActions: GuiAction[] = [
     { name: 'new', description: 'New thread with this agent in this folder', run: () => { newThread(agent.worktree?.base ?? agent.cwd, agent.typeId) } },
+    { name: 'resume', description: 'Continue one of this agent’s past conversations here', run: () => setPast(true) },
     { name: 'side', description: 'Ask a side question in a new thread beside this one', run: () => { sideThread(id) } },
     { name: 'diff', description: changesOpen ? 'Hide the changes panel' : 'Review the changes in this folder', run: toggleChanges },
     ...(settings.length ? [{ name: 'model', description: 'Change the model or mode', run: () => document.getElementById(id + '-setting-0')?.focus() }] : []),
@@ -377,6 +382,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
         if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') { e.preventDefault(); setFinding(true) }
       }}>
     <div style={{ position: 'relative', display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: 0, flex: 1, overflowWrap: 'anywhere' }}>
+      {past && <PastConversations agent={agent} onClose={() => { setPast(false); text.current?.focus() }} />}
       {finding && <ThreadFind root={scroller} onClose={() => { setFinding(false); text.current?.focus() }} />}
       <div ref={scroller} onMouseUp={() => setGuiSelection(id, window.getSelection()?.toString().trim() ?? '')} onScroll={e => {
         const el = e.currentTarget
@@ -520,7 +526,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
     </div>
     {preview && <PreviewPanel id={id} url={preview} />}
     {rail
-      ? <ThreadRail agent={agent} onSide={() => sideThread(id)} onReview={() => { if (!changesOpen) toggleChanges() }} onReviewTurn={reviewTurn} onHide={() => updateSettings({ guiRail: false })} />
+      ? <ThreadRail agent={agent} onPast={() => setPast(true)} onSide={() => sideThread(id)} onReview={() => { if (!changesOpen) toggleChanges() }} onReviewTurn={reviewTurn} onHide={() => updateSettings({ guiRail: false })} />
       : <button className="icon-btn gui-rail-toggle" aria-label="Show session details" title="Show session details"
           onClick={() => updateSettings({ guiRail: true })}
           style={{ position: 'absolute', top: 8, right: 10, width: 26, height: 26, borderRadius: 7 }}>

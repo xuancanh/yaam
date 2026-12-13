@@ -72,6 +72,8 @@ export interface SessionActions {
   /** A side thread next to `id`: same agent and folder, the main thread's
    *  recap in its draft, and nothing written back to the main thread. */
   sideThread: (id: string) => string | null
+  /** Switch a GUI thread to one of its agent's past conversations. */
+  resumeConversation: (id: string, sessionId: string) => Promise<void>
   /** Start a draft thread's agent with `text` as its opening message. */
   startThread: (id: string, text: string) => boolean
   /** user-initiated full terminal reset (modes + scrollback) — the manual fix
@@ -113,7 +115,7 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
     }))
     armResponseWatch(id)
   })
-  return {
+  const actions: SessionActions = {
     mergeSessionWorktree: async (id, message) => {
       const agent = ctx.stateRef.current.agents.find(a => a.id === id)
       if (!agent?.worktree) return 'this session has no worktree'
@@ -503,6 +505,26 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
       return named.id
     },
 
+    resumeConversation: async (id, sessionId) => {
+      const agent = stateRef.current.agents.find(a => a.id === id)
+      if (!agent?.acp || agent.guiDraft) return
+      if (agent.status === 'running' || agent.status === 'needs') {
+        markUserStopped(id)
+        await port.acpStop(id, agent.acpLive?.connection).catch(() => {})
+        // The exit handler marks it stopped; resume refuses a live session.
+        for (let i = 0; i < 50 && ['running', 'needs'].includes(stateRef.current.agents.find(a => a.id === id)?.status ?? ''); i++) {
+          await new Promise(r => setTimeout(r, 100))
+        }
+      }
+      dispatch(s => ({
+        ...s,
+        agents: s.agents.map(a => a.id === id
+          ? { ...a, cliSessionId: sessionId, acpCanResume: true, acpFeed: [], acpHistoryClipped: undefined, acpTurnDiff: undefined }
+          : a),
+      }))
+      actions.resume(id, false)
+    },
+
     startThread: (id, text) => {
       const st = stateRef.current
       const draft = st.agents.find(a => a.id === id)
@@ -689,4 +711,5 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
       flash('Session stopped')
     },
   }
+  return actions
 }

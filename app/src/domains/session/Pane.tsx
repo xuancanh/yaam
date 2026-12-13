@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 import { useActions, useConductorSelector } from '../../store'
 import { ACCENT } from '../../core/data'
 import { openTerminalSearch } from '../../core/terminals'
+import { openThreadFind } from './thread-find'
 import { clearFocusedSession, setFocusedSession } from '../../core/focus-session'
 import type { Agent } from '../../core/types'
 import { AgentAvatar, EditableName, IC, Icon, StatusPill } from '../../components/ui'
@@ -367,6 +368,12 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
               <AddonMenuItem key={id} addonId={id} on={addonPanel?.addonId === id && !!panelAddon}
                 onPick={() => { setMoreMenu(null); if (addonPanel?.addonId === id && panelAddon) setAddonPanel(null); else openAddonPanelHere(id) }} />
             ))}
+            {agent.acp && !agent.guiDraft && (
+              <button role="menuitem" className="context-menu-item" onClick={() => { setMoreMenu(null); openThreadFind(agent.id) }}>
+                <Icon paths={['M11 4a7 7 0 100 14 7 7 0 000-14z', 'M20 20l-4-4']} size={13} />
+                <span style={{ flex: 1 }}>Find in thread</span><span className="mono" style={{ fontSize: 10.5, color: 'var(--dim)' }}>⌘F</span>
+              </button>
+            )}
             {!agent.acp && agent.kind !== 'chat' && <MenuSection label="TERMINAL" />}
             {!agent.acp && agent.kind !== 'chat' && (
               <button role="menuitem" className="context-menu-item" onClick={() => { setMoreMenu(null); openTerminalSearch(agent.id) }}>

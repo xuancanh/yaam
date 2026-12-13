@@ -80,7 +80,7 @@ function ServersCard({ id, feed }: { id: string; feed: AcpItem[] }) {
 
 /** What a person checks while an agent works, in one glance: where it runs,
  * what it changed, where it is in its plan, and how much context is left. */
-export function ThreadRail({ agent, onReview, onReviewTurn, onHide, onSide }: { agent: Agent; onReview: () => void; onReviewTurn: () => void; onHide: () => void; onSide: () => void }) {
+export function ThreadRail({ agent, onReview, onReviewTurn, onHide, onSide, onPast }: { agent: Agent; onReview: () => void; onReviewTurn: () => void; onHide: () => void; onSide: () => void; onPast: () => void }) {
   const live = agent.acpLive
   const feed = agent.acpFeed ?? []
   const changes = useChanges(agent.cwd, !!live?.busy)
@@ -111,6 +111,8 @@ export function ThreadRail({ agent, onReview, onReviewTurn, onHide, onSide }: { 
       </div>}
       <button className="link-btn" onClick={onSide} title="Open a new thread beside this one with a recap, for questions that shouldn't interrupt it (/side)"
         style={{ fontSize: 12, color: 'var(--accent)', textAlign: 'left' }}>Ask on the side ›</button>
+      {live?.ready && <button className="link-btn" onClick={onPast} title="Continue one of this agent's past conversations here (/resume)"
+        style={{ fontSize: 12, color: 'var(--accent)', textAlign: 'left' }}>Past conversations ›</button>}
     </Card>
 
     {plan && <Card title="PLAN" aside={<span className="mono">{done}/{plan.length}</span>}>

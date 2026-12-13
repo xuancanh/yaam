@@ -114,3 +114,10 @@ export async function acpAnswerQuestion(agent: string, request: number, answer: 
 export async function acpRewind(agent: string, target: string): Promise<void> {
   await invoke('acp_rewind', { agent, target })
 }
+
+export interface PastSession { id: string; title: string; updatedAt?: string | number | null; cwd?: string }
+
+/** Past conversations the running agent can resume, newest first. */
+export async function acpListSessions(agent: string, cwd?: string): Promise<PastSession[]> {
+  return await invoke<PastSession[]>('acp_list_sessions', { agent, cwd: cwd ?? null })
+}
