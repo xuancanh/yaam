@@ -307,7 +307,11 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
   const preview = usePreview(id)
   // A server the agent started in this turn opens once beside the thread.
   const fresh = useMemo(() => detectServers(feed.slice(feed.findLastIndex(i => i.kind === 'user') + 1)), [feed])
-  useEffect(() => { if (ready && fresh[0]) offerPreview(id, fresh[0]) }, [id, ready, fresh])
+  // Only while the turn runs or just after, never for an old thread reopened.
+  const endedAt = feed.at(-1)?.kind === 'notice' ? feed.at(-1)?.at : undefined
+  useEffect(() => {
+    if (ready && fresh[0] && (busy || (endedAt != null && Date.now() - endedAt < 60_000))) offerPreview(id, fresh[0])
+  }, [id, ready, busy, endedAt, fresh])
   const reviewTurn = () => { requestTurnReview(id); if (!changesOpen) toggleChanges() }
   const composerActions: GuiAction[] = [
     { name: 'new', description: 'New thread with this agent in this folder', run: () => { newThread(agent.worktree?.base ?? agent.cwd, agent.typeId) } },

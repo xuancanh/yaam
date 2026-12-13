@@ -3,23 +3,23 @@
    app/appearance.ts stamps them from Settings → Appearance. */
 :root {
   /* dark (default) */
-  --bg: #08090c;
-  --bg2: #0a0b0f; /* chat / explorer canvas */
-  --bg3: #07080b; /* code blocks, file viewer */
-  --panel: #0d0f14;
-  --panel2: #12151c;
-  --panel3: #171b23;
-  --line: #23272f;
-  --line2: #2c313b;
-  --line3: #3a4150;
-  --line-soft: #1a1e26; /* settings-row separators, source gutters */
-  --hover: #1b1f27;
-  --text: #e7e9f0;
-  --text2: #c7ccd6; /* code / long-form reading */
-  --mut: #8b93a1;
-  --mut2: #9aa3b2;
-  --dim: #626b79;
-  --faint: #4a5262;
+  --bg: #0f1013;
+  --bg2: #121317; /* chat / explorer canvas */
+  --bg3: #0d0e11; /* code blocks, file viewer */
+  --panel: #16171b;
+  --panel2: #1b1d22;
+  --panel3: #22242a;
+  --line: #25272d;
+  --line2: #2e3138;
+  --line3: #3d4149;
+  --line-soft: #1c1e23; /* settings-row separators, source gutters */
+  --hover: #22242a;
+  --text: #ececf1;
+  --text2: #cbced6; /* code / long-form reading */
+  --mut: #8f95a1;
+  --mut2: #a1a7b2;
+  --dim: #686e7a;
+  --faint: #4c515c;
   --accent: #f5c451;
   --green: #3ddc97;
   --amber: #ffb020;
@@ -65,23 +65,23 @@
    Every named thread theme starts from dark, then its block below overrides. */
 [data-gui-theme='dark'], [data-gui-theme='midnight'], [data-gui-theme='forest'],
 [data-gui-theme='light'], [data-gui-theme='paper'], [data-gui-theme='sakura'] {
-  --bg: #08090c;
-  --bg2: #0a0b0f; /* chat / explorer canvas */
-  --bg3: #07080b; /* code blocks, file viewer */
-  --panel: #0d0f14;
-  --panel2: #12151c;
-  --panel3: #171b23;
-  --line: #23272f;
-  --line2: #2c313b;
-  --line3: #3a4150;
-  --line-soft: #1a1e26; /* settings-row separators, source gutters */
-  --hover: #1b1f27;
-  --text: #e7e9f0;
-  --text2: #c7ccd6; /* code / long-form reading */
-  --mut: #8b93a1;
-  --mut2: #9aa3b2;
-  --dim: #626b79;
-  --faint: #4a5262;
+  --bg: #0f1013;
+  --bg2: #121317; /* chat / explorer canvas */
+  --bg3: #0d0e11; /* code blocks, file viewer */
+  --panel: #16171b;
+  --panel2: #1b1d22;
+  --panel3: #22242a;
+  --line: #25272d;
+  --line2: #2e3138;
+  --line3: #3d4149;
+  --line-soft: #1c1e23; /* settings-row separators, source gutters */
+  --hover: #22242a;
+  --text: #ececf1;
+  --text2: #cbced6; /* code / long-form reading */
+  --mut: #8f95a1;
+  --mut2: #a1a7b2;
+  --dim: #686e7a;
+  --faint: #4c515c;
   --accent: #f5c451;
   --green: #3ddc97;
   --amber: #ffb020;
@@ -719,9 +719,14 @@ button {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 5px 10px;
+  padding: 0 11px;
   border: none;
-  height: 100%;
+  background: transparent;
+  color: inherit;
+  height: 32px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background .12s;
   /* Equal-width tabs: every tab shares the same basis, so they line up. With a
      few tabs they cap at an optimal readable width (max-width); as more open
      they shrink evenly toward a floor (min-width), after which the bar scrolls.
@@ -737,6 +742,7 @@ button {
 .tab-btn:hover {
   background: var(--panel2);
 }
+.tab-btn[aria-current='page'] { background: var(--panel3); box-shadow: inset 0 0 0 1px var(--line2); }
 
 .open-btn {
   flex: 1;

@@ -6,7 +6,7 @@ import { GUI_FONTS, GUI_SIZE, GUI_THEMES, GUI_WIDTHS, guiLook } from './gui-look
 
 // Swatch colors for each palette: background, panel, accent.
 const SWATCH: Record<string, [string, string, string]> = {
-  dark: ['#0a0b0f', '#12151c', '#f5c451'], midnight: ['#081020', '#0a101f', '#6fa8ff'],
+  dark: ['#121317', '#1b1d22', '#f5c451'], midnight: ['#081020', '#0a101f', '#6fa8ff'],
   forest: ['#09110c', '#0b120d', '#5fd68b'], light: ['#f7f8fa', '#ffffff', '#b07d10'],
   paper: ['#f4efe4', '#f7f2e6', '#8a6d1f'], sakura: ['#fbf5f6', '#fffbfc', '#c14e6e'],
 }

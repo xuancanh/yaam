@@ -496,12 +496,8 @@ export function Workspace() {
                   aria-label={a ? `${a.name} · ${a.repo}` : undefined}
                   onClick={() => (a ? focusTab(a.id) : activateGroup(g.id))}
                   onContextMenu={a ? e => openTabMenu(e, a) : e => openGroupMenu(e, g.id)}
-                  style={{
-                    background: activeG ? 'var(--panel2)' : 'transparent',
-                    borderTop: `2px solid ${activeG
-                      ? accent ?? 'var(--line2)'
-                      : accent ? hexToRgba(accent, 0.45) : 'transparent'}`,
-                  }}
+                  aria-current={activeG ? 'page' : undefined}
+                  style={activeG && accent ? { boxShadow: `inset 0 0 0 1px var(--line2), inset 0 -2px 0 ${accent}` } : undefined}
                 >
                   {a ? tabDot(a) : <LayoutGlyph rows={groupRows(g)} color="var(--dim)" />}
                   <span style={{ fontSize: 12.5, fontWeight: 600, color: activeG ? 'var(--text)' : 'var(--mut2)', whiteSpace: 'nowrap' }}>
@@ -569,7 +565,7 @@ export function Workspace() {
               aria-label={`${a.name} · ${a.repo}`}
               onClick={() => focusTab(a.id)}
               onContextMenu={e => openTabMenu(e, a)}
-              style={{ background: 'transparent', borderTop: `2px solid ${hexToRgba(uiTint(a.color), 0.45)}` }}
+              style={undefined}
             >
               {tabDot(a)}
               <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--mut2)', whiteSpace: 'nowrap' }}>{a.name}</span>
