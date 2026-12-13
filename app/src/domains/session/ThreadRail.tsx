@@ -3,6 +3,7 @@ import type { AcpItem, Agent } from '../../core/types'
 import { gitDiff, gitStatus } from '../../core/native'
 import { Icon } from '../../components/ui'
 import { PrCard } from './PrCard'
+import { BackgroundCard } from './BackgroundCard'
 import { detectServers } from './dev-servers'
 import { setPreview } from './preview-state'
 
@@ -85,8 +86,6 @@ export function ThreadRail({ agent, onReview, onReviewTurn, onHide, onSide }: { 
   const changes = useChanges(agent.cwd, !!live?.busy)
   const plan = latestPlan(feed)
   const done = plan?.filter(s => s.state === 'done').length ?? 0
-  const delegated = feed.filter(i => i.kind === 'tool' && i.children?.length && !['completed', 'failed'].includes(i.status ?? ''))
-    .flatMap(i => i.children ?? []).filter(c => !/^(completed|done|failed|shutdown|closed)$/i.test(c.status))
   const usage = live?.usage
   const pct = usage ? Math.min(100, Math.round(usage.used / usage.size * 100)) : undefined
   const model = live?.model?.options.find(o => o.value === live.model?.current)?.name ?? live?.model?.current
@@ -130,13 +129,7 @@ export function ThreadRail({ agent, onReview, onReviewTurn, onHide, onSide }: { 
       </ol>
     </Card>}
 
-    {!!delegated.length && <Card title="SUBAGENTS" aside={<span className="mono">{delegated.length}</span>}>
-      {delegated.slice(0, 6).map(c => <div key={c.id} style={row}>
-        <span style={{ width: 6, height: 6, borderRadius: 3, background: 'var(--accent)', flex: 'none', animation: 'cpulse 1.1s ease-in-out infinite' }} />
-        <span style={ellipsis}>{c.name || 'Subagent'}</span>
-        <span style={{ marginLeft: 'auto', color: 'var(--dim)', fontSize: 11 }}>{c.status}</span>
-      </div>)}
-    </Card>}
+    <BackgroundCard agent={agent} Card={Card} />
 
     {changes && <Card title="CHANGES" aside={changes.files.length ? <span className="mono">{changes.files.length} files</span> : undefined}>
       {changes.files.length ? <>

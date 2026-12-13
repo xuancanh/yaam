@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { Agent, BoardTask } from '../../core/types'
-import { indicatorColor } from '../../core/data'
+import { indicatorColor, uiTint } from '../../core/data'
+import { sessionState } from '../../core/session-state'
 import { readScreen } from '../../core/terminals'
 import { brainOn } from '../../llm/client'
 import { useConductorSelector } from '../../store'
@@ -27,8 +28,47 @@ export function dedent(lines: string[]): string[] {
   return cut ? lines.map(l => l.slice(cut)) : lines
 }
 
+const clamp = (n: number) => ({ display: '-webkit-box', WebkitLineClamp: n, WebkitBoxOrient: 'vertical' as const, overflow: 'hidden' })
+const plain = (md: string) => md.replace(/```[\s\S]*?```/g, '[code]').replace(/[*_`#>]/g, '').replace(/\s+/g, ' ').trim()
+
+/** A GUI thread at a glance: what you asked, what it is doing or waiting
+ *  for, and its latest answer. Reads the live agent, not the tab's copy. */
+function GuiPreview({ id }: { id: string }) {
+  const agent = useConductorSelector(x => x.agents.find(a => a.id === id))
+  if (!agent) return null
+  const feed = agent.acpFeed ?? []
+  const asked = agent.guiDraft ? agent.acpDraft : feed.findLast(i => i.kind === 'user')?.text ?? agent.acpLive?.boot
+  const reply = feed.findLast(i => i.kind === 'assistant')?.text
+  const pending = agent.acpLive?.pending?.[0]
+  const step = agent.acpLive?.busy ? feed.findLast(i => i.kind === 'tool' && !['completed', 'failed'].includes(i.status ?? ''))?.text : undefined
+  const plan = feed.findLast(i => i.kind === 'plan')?.text.split('\n').filter(Boolean)
+  const usage = agent.acpLive?.usage
+  const facts = [
+    plan && plan.filter(l => l.startsWith('✓ ')).length + '/' + plan.length + ' plan',
+    agent.acpTurnDiff?.files ? agent.acpTurnDiff.files + ' files last turn' : '',
+    usage ? Math.round(usage.used / usage.size * 100) + '% context' : '',
+  ].filter(Boolean)
+  const label = { fontSize: 9, letterSpacing: .55, color: 'var(--dim)' } as const
+  return <div style={{ display: 'grid', gap: 9, padding: '10px 12px' }}>
+    {agent.guiDraft && <div style={{ fontSize: 11.5, color: 'var(--mut)' }}>Not started · {agent.cwd?.split('/').filter(Boolean).at(-1)}</div>}
+    {asked && <div style={{ display: 'grid', gap: 3 }}>
+      <span className="mono" style={label}>{agent.guiDraft ? 'DRAFT' : 'YOU'}</span>
+      <span style={{ fontSize: 11.5, color: 'var(--text2)', ...clamp(2) }}>{asked}</span>
+    </div>}
+    {pending && <div style={{ fontSize: 11.5, color: 'var(--amber)', ...clamp(2) }}>Waiting for you · {pending.question}</div>}
+    {step && <div className="mono" style={{ fontSize: 11, color: 'var(--accent)', ...clamp(1) }}>{step}</div>}
+    {reply && <div style={{ display: 'grid', gap: 3 }}>
+      <span className="mono" style={label}>{agent.name.toUpperCase()}</span>
+      <span style={{ fontSize: 11.5, lineHeight: 1.45, color: 'var(--text)', ...clamp(5) }}>{plain(reply)}</span>
+    </div>}
+    {!asked && !reply && !agent.guiDraft && <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>No messages yet.</span>}
+    {facts.length > 0 && <div className="mono" style={{ fontSize: 10, color: 'var(--dim)' }}>{facts.join(' · ')}</div>}
+  </div>
+}
+
 function PreviewCard({ agent, task, anchor, placement }: { agent: Agent; task?: BoardTask; anchor: HTMLElement; placement: PreviewPlacement }) {
   const status = sessionWorkStatus(agent, task)
+  const state = sessionState(useAppStore.getState().agents.find(a => a.id === agent.id) ?? agent)
   // watcher/monitor briefs only exist when the Master Brain is enabled AND has
   // credentials (the same gate every runner uses); otherwise the TASK/NOW/NEXT
   // rows are permanent placeholders, so the preview reduces to the live terminal
@@ -38,6 +78,7 @@ function PreviewCard({ agent, task, anchor, placement }: { agent: Agent; task?: 
   const [position, setPosition] = useState({ top: 0, left: 0, ready: false })
 
   useEffect(() => {
+    if (agent.acp) return
     setLines(previewLines(agent))
     const timer = window.setInterval(() => setLines(previewLines(agent)), 700)
     return () => window.clearInterval(timer)
@@ -81,11 +122,12 @@ function PreviewCard({ agent, task, anchor, placement }: { agent: Agent; task?: 
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 12px', borderBottom: '1px solid var(--line)' }}>
-        <span style={{ width: 8, height: 8, borderRadius: '50%', background: indicatorColor(agent), flexShrink: 0 }} />
+        <span style={{ width: 8, height: 8, borderRadius: '50%', background: agent.acp ? uiTint(state.color) : indicatorColor(agent), flexShrink: 0 }} />
         <strong style={{ minWidth: 0, flex: 1, fontSize: 12.5, color: 'var(--text)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{agent.name}</strong>
-        <span className="mono" style={{ fontSize: 9.5, color: 'var(--dim)', textTransform: 'uppercase' }}>{agent.status}</span>
+        <span className="mono" style={{ fontSize: 9.5, color: 'var(--dim)', textTransform: 'uppercase' }}>{agent.acp ? state.label : agent.status}</span>
       </div>
-      {briefsOn && <div style={{ display: 'grid', gap: 7, padding: '10px 12px' }}>
+      {agent.acp && <GuiPreview id={agent.id} />}
+      {!agent.acp && briefsOn && <div style={{ display: 'grid', gap: 7, padding: '10px 12px' }}>
         {([
           ['TASK', status.task, 'var(--accent)'],
           ['NOW', status.current, 'var(--text)'],
@@ -102,7 +144,7 @@ function PreviewCard({ agent, task, anchor, placement }: { agent: Agent; task?: 
           </div>
         )}
       </div>}
-      <div style={{ borderTop: '1px solid var(--line)', background: 'var(--bg)', padding: '8px 10px 9px' }}>
+      {!agent.acp && <div style={{ borderTop: '1px solid var(--line)', background: 'var(--bg)', padding: '8px 10px 9px' }}>
         <div className="mono" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 8.5, letterSpacing: .65, color: 'var(--dim)', marginBottom: 6 }}>
           <span style={{ width: 5, height: 5, borderRadius: '50%', background: agent.responding ? 'var(--green)' : 'var(--dim)' }} />
           {briefsOn ? 'LIVE TERMINAL · EVIDENCE' : 'LIVE TERMINAL'}
@@ -116,7 +158,7 @@ function PreviewCard({ agent, task, anchor, placement }: { agent: Agent; task?: 
             ? lines.map((line, i) => <div key={i} style={{ whiteSpace: 'pre', overflow: 'hidden', textOverflow: 'ellipsis', flexShrink: 0, minHeight: '1.32em' }}>{line}</div>)
             : 'No terminal output yet.'}
         </div>
-      </div>
+      </div>}
     </div>
   ), document.body)
 }

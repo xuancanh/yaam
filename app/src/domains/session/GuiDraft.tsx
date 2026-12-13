@@ -88,7 +88,7 @@ export function GuiDraft({ agent: initial }: { agent: Agent }) {
   const recent = recentCwdsFor(s.settings, s.agents.filter(a => !a.guiDraft), undefined, 8)
   const folder = cwd.split('/').filter(Boolean).at(-1) || cwd
 
-  const surface = guiSurfaceProps(look)
+  const surface = guiSurfaceProps(agent.paneTheme ? { ...look, theme: agent.paneTheme } : look)
   return <div {...surface} style={{ ...surface.style, overflow: 'auto', flexDirection: 'column', padding: '24px clamp(16px, 4%, 40px)' }}>
     <div style={{ width: '100%', maxWidth: 'min(760px, var(--gui-width))', margin: 'auto', display: 'grid', gap: 14 }}>
       <div style={{ textAlign: 'center', marginBottom: 6 }}>
@@ -96,7 +96,7 @@ export function GuiDraft({ agent: initial }: { agent: Agent }) {
         <div style={{ color: 'var(--mut)', fontSize: 13, marginTop: 6 }}>
           {type?.name ?? 'Choose an agent'}{folder ? <> in <span className="mono" style={{ color: 'var(--text2)' }}>{folder}</span></> : null}
         </div>
-        <div style={{ marginTop: 4 }}><GuiLookButton /></div>
+        <div style={{ marginTop: 4 }}><GuiLookButton id={id} /></div>
       </div>
       <div className="gui-composer" style={{ background: 'var(--panel)', border: '1px solid var(--line2)', borderRadius: 18, padding: '8px 10px 8px', boxShadow: '0 8px 30px rgba(0,0,0,.18)' }}>
         <textarea ref={field} rows={3} value={draft} aria-label="Describe a task"

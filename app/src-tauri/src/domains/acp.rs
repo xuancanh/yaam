@@ -95,13 +95,19 @@ fn rpc(method: &str, id: Option<i64>, params: serde_json::Value) -> String {
     v.to_string()
 }
 
+/// Extensions YAAM renders. `asyncTasks` makes Claude Code report its
+/// background shells and tasks so the session rail can list and stop them.
+fn client_capabilities() -> Value {
+    json!({"_meta":{"jetbrains":{"air":{"version":1,"capabilities":["asyncTasks"]}}}})
+}
+
 fn initialize_line() -> String {
     let info = json!({"name":"yaam","version":env!("CARGO_PKG_VERSION")});
     rpc(
         "initialize",
         Some(ID_INITIALIZE),
         json!({"protocolVersion":2,
-        "capabilities":{}, "info":info, "clientCapabilities":{}, "clientInfo":info}),
+        "capabilities":{}, "info":info, "clientCapabilities":client_capabilities(), "clientInfo":info}),
     )
 }
 
@@ -113,7 +119,7 @@ fn v1_initialize() -> String {
         Some(ID_V1_INITIALIZE),
         serde_json::json!({
             "protocolVersion": 1,
-            "clientCapabilities": {},
+            "clientCapabilities": client_capabilities(),
             "clientInfo": { "name": "yaam", "version": env!("CARGO_PKG_VERSION") }
         }),
     )
@@ -899,6 +905,34 @@ pub async fn gui_install(executable: String, shell: String) -> Result<(), String
 
 /// Spawn an ACP agent for one YAAM session and run the handshake. `command`
 /// runs through the user's shell (login + -c) so PATH matches their terminal.
+/// Stop one background task the agent reported (Claude Code's async tasks).
+#[tauri::command]
+pub fn acp_task_stop(state: State<AcpManager>, agent: String, task: String) -> Result<(), String> {
+    if task.is_empty() || task.len() > 200 {
+        return Err("Expected a task id".into());
+    }
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "acp lock poisoned".to_string())?;
+    let handle = sessions.get(&agent).ok_or("no acp session")?;
+    if handle.codex.is_some() {
+        return Err("Codex does not support stopping background tasks".into());
+    }
+    let sid = handle
+        .session_id
+        .as_deref()
+        .ok_or("ACP session is still starting")?;
+    handle
+        .writer
+        .send(rpc(
+            "_session/async_task/stop",
+            Some(token()),
+            json!({"sessionId":sid,"asyncTaskId":task}),
+        ))
+        .map_err(|_| "acp writer closed".to_string())
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn acp_start(

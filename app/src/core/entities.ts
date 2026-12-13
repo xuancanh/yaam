@@ -135,6 +135,8 @@ export interface SessionRuntimeState {
     controls?: GuiOption[]
     commands?: GuiCommandInfo[]
     usage?: { used: number; size: number; lastRequest: boolean }
+    /** Background shells, monitors and tasks the agent reported (Claude Code). */
+    tasks?: GuiTask[]
     images?: boolean
     mcp?: string[]
     context?: GuiAttachment[]
@@ -212,6 +214,23 @@ export interface AcpItem {
   tool?: string
   /** Epoch ms for user messages and turn ends, so a finished turn can say how long it took. */
   at?: number
+  /** The subagent task call this tool call ran inside. */
+  parent?: string
+}
+
+/** One piece of background work an agent reported. */
+export interface GuiTask {
+  id: string
+  name: string
+  type?: string
+  description?: string
+  state: string
+  summary?: string
+  lastTool?: string
+  outputFile?: string
+  toolCallId?: string
+  canStop?: boolean
+  at: number
 }
 
 /** One concrete next action an assistant proposes for a session: clicking it
@@ -268,6 +287,8 @@ export interface SessionRecord {
   /** Watch this session's pull request and wake the agent on failed checks
    *  or requested changes. */
   prWatch?: boolean
+  /** This tab's own palette, for its terminal or GUI thread; unset follows Settings. */
+  paneTheme?: Exclude<GuiThemeName, 'auto'>
   acpHistoryClipped?: boolean
   acpCanResume?: boolean
   acpDraft?: string

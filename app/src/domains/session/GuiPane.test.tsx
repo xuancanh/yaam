@@ -226,3 +226,22 @@ it('offers YAAM actions in the slash menu and runs them at once', () => {
   expect(newThread).toHaveBeenCalledWith('/repo', 'opencode-acp')
   expect(field.value).toBe('')
 })
+
+it('nests a subagent’s calls under its task with the live step', () => {
+  const { agent } = buildLaunch({ command: 'claude-agent-acp', typeId: 'claude-acp', cwd: '/repo' }, [], 'ws')!
+  agent.acpLive = { connection: 'live', ready: true, busy: true }
+  agent.status = 'running'
+  agent.acpFeed = [
+    { id: 'u', kind: 'user', text: 'Audit checkout' },
+    { id: 't', kind: 'tool', callId: 'task1', text: 'Explore checkout', status: 'in_progress' },
+    { id: 'c1', kind: 'tool', callId: 'r1', text: 'Read src/cart.ts', status: 'completed', parent: 'task1' },
+    { id: 'c2', kind: 'tool', callId: 'r2', text: 'Grep coupon', status: 'in_progress', parent: 'task1' },
+  ]
+  useAppStore.setState({ agents: [agent] })
+  const view = render(<ActionsCtx.Provider value={{} as unknown as ConductorActions}>
+    <GuiPane agent={agent} active changesOpen={false} toggleChanges={() => {}} />
+  </ActionsCtx.Provider>)
+  const summary = view.container.querySelector('.gui-subagent > summary')!
+  expect(summary.textContent).toBe('Explore checkout · 2 steps · Grep coupon')
+  expect(view.container.querySelectorAll('.gui-subagent .gui-subagent').length).toBe(0)
+})

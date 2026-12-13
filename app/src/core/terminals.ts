@@ -120,10 +120,21 @@ function currentAppTheme(): string {
   return root.getAttribute('data-term-theme') ?? root.getAttribute('data-theme') ?? 'dark'
 }
 
+// A tab can carry its own palette; those terminals ignore the global theme.
+const sessionThemes = new Map<string, string>()
+
+/** Give one session's terminal its own palette (undefined: follow Settings). */
+export function setSessionTermTheme(id: string, theme: string | undefined) {
+  if (theme) sessionThemes.set(id, theme)
+  else sessionThemes.delete(id)
+  const entry = entries.get(id)
+  if (entry) entry.term.options.theme = accentedTermTheme(theme ?? currentAppTheme())
+}
+
 /** Repaint every open terminal for a theme change (xterm ignores CSS vars). */
 export function applyTerminalTheme(theme: string) {
   const palette = accentedTermTheme(theme)
-  for (const entry of entries.values()) entry.term.options.theme = palette
+  for (const [id, entry] of entries) entry.term.options.theme = sessionThemes.has(id) ? accentedTermTheme(sessionThemes.get(id)!) : palette
 }
 let listenerStarted = false
 
@@ -195,7 +206,7 @@ export function getTerminal(
       lineHeight: 1.25,
       cursorBlink: true,
       scrollback: 5000,
-      theme: accentedTermTheme(currentAppTheme()),
+      theme: accentedTermTheme(sessionThemes.get(id) ?? currentAppTheme()),
       // TUIs style themselves with the FIXED 256-color palette (dark-tuned
       // grays), which only xterm can rescue on a light background: this makes
       // it nudge any foreground below 4.5:1 contrast until it's readable

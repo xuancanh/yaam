@@ -158,11 +158,39 @@ function TurnEnd({ item, started, edited, onReview }: { item: AcpItem; started?:
   </div>
 }
 
-const Transcript = memo(function Transcript({ feed, name, busy, onReview, steps, railPlan, lastTurnFiles }: { feed: AcpItem[]; name: string; busy: boolean; onReview?: () => void; steps: Steps; railPlan: boolean; lastTurnFiles: number }) {
+/** A subagent: its task call, with the tool calls it made folded inside and
+ * its current step on the line while it runs. */
+const Subagent = memo(function Subagent({ item, steps, name }: { item: AcpItem; steps: AcpItem[]; name: string }) {
+  const running = !['completed', 'failed'].includes(item.status ?? '')
+  const current = running ? steps.findLast(s => !['completed', 'failed'].includes(s.status ?? '')) ?? steps.at(-1) : undefined
+  const failed = steps.filter(failedItem).length
+  return <details className="gui-work gui-subagent" style={secondary}>
+    <summary style={{ cursor: 'pointer' }}>
+      <span style={{ display: 'inline-block', width: 7, height: 7, borderRadius: 4, marginRight: 7, verticalAlign: 'middle', background: toolColor(item.status),
+        animation: running ? 'cpulse 1.1s ease-in-out infinite' : undefined }} />
+      <span style={{ color: 'var(--text2)', fontWeight: 600 }}>{item.text || 'Subagent'}</span>
+      <span> · {steps.length} step{steps.length === 1 ? '' : 's'}</span>
+      {current && <span className="mono"> · {current.text}</span>}
+      {failed > 0 && <span style={{ color: 'var(--red-soft)' }}> · {failed} failed</span>}
+    </summary>
+    <div style={{ display: 'grid', gap: 6, marginTop: 6, paddingLeft: 12, borderLeft: '2px solid var(--line2)' }}>
+      {item.detail && <div style={{ whiteSpace: 'pre-wrap', maxHeight: 160, overflow: 'auto' }}>{item.detail}</div>}
+      {steps.map(step => <Item key={step.id} item={step} name={name} />)}
+    </div>
+  </details>
+})
+
+const Transcript = memo(function Transcript({ feed: all, name, busy, onReview, steps, railPlan, lastTurnFiles }: { feed: AcpItem[]; name: string; busy: boolean; onReview?: () => void; steps: Steps; railPlan: boolean; lastTurnFiles: number }) {
+  // Calls a subagent made render inside it, not in the main flow.
+  const calls = new Set(all.filter(i => i.kind === 'tool').map(i => i.callId))
+  const nested = new Map<string, AcpItem[]>()
+  for (const i of all) if (i.parent && calls.has(i.parent)) nested.set(i.parent, [...(nested.get(i.parent) ?? []), i])
+  const feed = nested.size ? all.filter(i => !(i.parent && calls.has(i.parent))) : all
+  const work = (i: AcpItem) => workItem(i) && !nested.has(i.callId ?? '')
   const groups: AcpItem[][] = []
   for (const item of feed) {
     const last = groups.at(-1)
-    if (last && workItem(item) && workItem(last[0])) last.push(item)
+    if (last && work(item) && work(last[0])) last.push(item)
     else groups.push([item])
   }
   let started: number | undefined
@@ -176,9 +204,11 @@ const Transcript = memo(function Transcript({ feed, name, busy, onReview, steps,
       started = undefined
       return end
     }
-    if (workItem(first) && steps === 'hidden') return null
-    if (workItem(first) && steps === 'all') return group.map(item => <Item key={item.id} item={item} name={name} />)
-    return group.length < 2 || !workItem(first)
+    const sub = nested.get(first.callId ?? '')
+    if (sub) return steps === 'hidden' ? null : <Subagent key={first.id} item={first} steps={sub} name={name} />
+    if (work(first) && steps === 'hidden') return null
+    if (work(first) && steps === 'all') return group.map(item => <Item key={item.id} item={item} name={name} />)
+    return group.length < 2 || !work(first)
       ? <Item key={first.id} item={first} name={name} compact={railPlan && first.kind === 'plan'} />
       : <Work key={first.id} items={group} live={busy && index === groups.length - 1} name={name} open={false} />
   })
@@ -321,7 +351,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
   ]
   const [away, setAway] = useState(false)
   return (
-    <div {...guiSurfaceProps(look)} role="region" aria-label={agent.name + ' in ' + agent.cwd}
+    <div {...guiSurfaceProps(agent.paneTheme ? { ...look, theme: agent.paneTheme } : look)} role="region" aria-label={agent.name + ' in ' + agent.cwd}
       onKeyDown={e => { if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'o') { e.preventDefault(); cycleSteps() } }}>
     <div style={{ display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: 0, flex: 1, overflowWrap: 'anywhere' }}>
       <div ref={scroller} onMouseUp={() => setGuiSelection(id, window.getSelection()?.toString().trim() ?? '')} onScroll={e => {
@@ -446,7 +476,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
             </div>
             {<div style={{ ...row, ...secondary, gap: 10, padding: '0 4px', fontSize: 11.5 }}>
               {feed.length > 0 && <StepsControl value={steps} onChange={v => updateSettings({ guiSteps: v })} />}
-              <GuiLookButton />
+              <GuiLookButton id={id} />
               <span style={{ flex: 1 }} />
               {sandbox.active && <span>{sandbox.label}</span>}
               {live?.usage && <span title={live.usage.used.toLocaleString() + ' / ' + live.usage.size.toLocaleString() + ' tokens'}

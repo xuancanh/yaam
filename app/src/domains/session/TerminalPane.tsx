@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { IC, Icon } from '../../components/ui'
-import { clearTerminalSearch, disableGpuRenderer, enableGpuRenderer, findInTerminal, fitTerminal, getTerminal, reclaimTerminal } from '../../core/terminals'
+import { clearTerminalSearch, disableGpuRenderer, enableGpuRenderer, findInTerminal, fitTerminal, getTerminal, reclaimTerminal, setSessionTermTheme, accentedTermTheme } from '../../core/terminals'
 import { resolveTermPath } from '../../core/terminal-links'
 import type { Agent } from '../../core/types'
 import { requestOpenFile } from './open-file-bus'
@@ -18,6 +18,8 @@ export function TerminalPane({ agent, active }: { agent: Agent; active: boolean 
   // this pane owns the registry callbacks while mounted: find-bar opening,
   // search result counts, and ctrl/cmd+clicked file paths (resolved against
   // the session cwd, then delivered to the Files panel via the bus)
+  // This tab's own palette, if it has one; the global terminal theme otherwise.
+  useEffect(() => setSessionTermTheme(agent.id, agent.paneTheme), [agent.id, agent.paneTheme])
   useEffect(() => {
     const entry = getTerminal(agent.id)
     entry.onSearchOpen = () => {
@@ -119,7 +121,7 @@ export function TerminalPane({ agent, active }: { agent: Agent; active: boolean 
         }}
         style={{
           flex: 1, minHeight: 0, minWidth: 0, overflow: 'hidden',
-          background: 'var(--term-bg, var(--bg2))', padding: '8px 2px 2px 10px',
+          background: agent.paneTheme ? accentedTermTheme(agent.paneTheme).background : 'var(--term-bg, var(--bg2))', padding: '8px 2px 2px 10px',
         }}
       >
         {/* FitAddon measures xterm's parent but only subtracts the .xterm

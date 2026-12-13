@@ -98,3 +98,8 @@ export function onAcpEvent(cb: (e: AcpEvent) => void, listening?: () => void): (
   })
   return () => { alive = false; unlisten() }
 }
+
+/** Stop one background task the agent reported. */
+export async function acpTaskStop(agent: string, task: string): Promise<void> {
+  await invoke('acp_task_stop', { agent, task })
+}

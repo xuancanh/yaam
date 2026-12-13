@@ -1,7 +1,7 @@
 // Native ACP events belong to the session even when no pane is mounted.
 // Conversation history and the composer draft persist. Pending decisions
 // and readiness belong to the live process.
-import type { AcpDecision, AcpItem, Agent, AppState, EscOption, GuiAttachment, GuiOption, GuiPromptContext } from '../../core/types'
+import type { AcpDecision, AcpItem, Agent, AppState, EscOption, GuiAttachment, GuiOption, GuiPromptContext, GuiTask } from '../../core/types'
 import { dispatch, useAppStore } from '../../core/store'
 import { isDetachedAgent } from '../workspace/state'
 import { acpRespondPermission, onAcpEvent } from '../../core/native'
@@ -151,12 +151,32 @@ function append(a: Agent, item: AcpItem, replace = false, replaceOutput = false)
       const old = feed[index]
       const next = feed.slice()
       next[index] = { ...old, text: item.text || old.text, status: item.status || old.status, detail: replaceOutput ? item.detail : item.detail || old.detail,
-        children: item.children ?? old.children, exitCode: item.exitCode ?? old.exitCode, tool: item.tool ?? old.tool }
+        children: item.children ?? old.children, exitCode: item.exitCode ?? old.exitCode, tool: item.tool ?? old.tool, parent: item.parent ?? old.parent }
       return { ...a, acpFeed: next }
     }
   }
   const stamped = item.at == null && ['user', 'notice', 'error'].includes(item.kind) ? { ...item, at: Date.now() } : item
   return { ...a, acpFeed: [...feed.slice(-199), stamped], acpHistoryClipped: a.acpHistoryClipped || feed.length >= 200 || undefined }
+}
+
+/** Fold one async_task_* update into the task list (newest 30 kept). */
+export function applyTask(tasks: GuiTask[], update: Record<string, unknown>): GuiTask[] {
+  const id = clip(str(update.asyncTaskId), 200)
+  if (!id) return tasks
+  const old = tasks.find(t => t.id === id)
+  const fields = {
+    ...(str(update.name) && { name: clip(str(update.name), 200) }),
+    ...(str(update.taskType) && { type: clip(str(update.taskType), 40) }),
+    ...(str(update.description) && { description: clip(str(update.description), 500) }),
+    ...(str(update.summary) && { summary: clip(str(update.summary), 1000) }),
+    ...(str(update.lastToolName) && { lastTool: clip(str(update.lastToolName), 80) }),
+    ...(str(update.outputFilePath) && { outputFile: clip(str(update.outputFilePath), 1024) }),
+    ...(str(update.toolCallId) && { toolCallId: clip(str(update.toolCallId), 128) }),
+    ...(typeof update.canStop === 'boolean' && { canStop: update.canStop }),
+    ...(str(update.state) && { state: clip(str(update.state), 40) }),
+  }
+  const next: GuiTask = { ...(old ?? { id, name: 'Background task', state: 'running' }), ...fields, at: Date.now() }
+  return [...tasks.filter(t => t.id !== id), next].slice(-30)
 }
 
 function updateItem(update: Record<string, unknown>, id: string): AcpItem | undefined {
@@ -187,6 +207,7 @@ function updateItem(update: Record<string, unknown>, id: string): AcpItem | unde
       return {
         id, kind: 'tool', callId: str(update.toolCallId) || id,
         text: clip(str(update.title), 512), status: str(update.status), ...(str(update.kind) && { tool: clip(str(update.kind), 24) }),
+        ...(str(record(record(update._meta).claudeCode).parentToolUseId) && { parent: clip(str(record(record(update._meta).claudeCode).parentToolUseId), 128) }),
         detail: clip([str(update.cwd), detail].filter(Boolean).join('\n'), 4096),
         exitCode: typeof update.exitCode === 'number' ? update.exitCode : undefined,
         children: update.children ? list(update.children).slice(0, 32).map(record).map(c => ({
@@ -345,6 +366,10 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
             typeof size === 'number' && Number.isSafeInteger(size) && size > 0) {
           patchGui(id, { usage: { used, size, lastRequest: agent.typeId === 'codex-app-server' } })
         }
+        break
+      }
+      if (typeof update.sessionUpdate === 'string' && update.sessionUpdate.startsWith('async_task_')) {
+        patchGui(id, { tasks: applyTask(agent.acpLive?.tasks ?? [], update) })
         break
       }
       if (update.sessionUpdate === 'available_commands_update') {

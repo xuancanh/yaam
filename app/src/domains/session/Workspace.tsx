@@ -15,6 +15,8 @@ import { groupRows, LAYOUT_VARIANTS } from './layout-state'
 import { Pane } from './Pane'
 import { SessionHoverPreview } from './SessionHoverPreview'
 import { brainOn } from '../../llm/client'
+import { dispatch } from '../../core/store'
+import { GUI_THEMES, SWATCH } from './gui-look'
 import { sessionState } from '../../core/session-state'
 
 /** Draw a compact visual preview of a row partition (panes per row). */
@@ -73,6 +75,8 @@ function TabContextMenu({ menu, onClose }: { menu: TabMenuState; onClose: () => 
     >
         <div className="mono" style={{ fontSize: 9, letterSpacing: .7, color: 'var(--dim)', padding: '6px 9px 0' }}>TAB COLOR</div>
         <ColorSwatches colors={TAB_COLORS} current={liveColor} onPick={c => setTabColor(menu.agent.id, c)} />
+        <div className="mono" style={{ fontSize: 9, letterSpacing: .7, color: 'var(--dim)', padding: '6px 9px 0' }}>THEME FOR THIS TAB</div>
+        <TabThemePicker id={menu.agent.id} />
         <div style={{ borderTop: '1px solid var(--line)', margin: '4px 0' }} />
         <div className="mono" style={{ fontSize: 9, letterSpacing: .7, color: 'var(--dim)', padding: '2px 9px 0' }}>MOVE TO WORKSPACE</div>
         {targets.length === 0 && (
@@ -120,6 +124,25 @@ function TabContextMenu({ menu, onClose }: { menu: TabMenuState; onClose: () => 
         </>}
     </ContextMenu>
   )
+}
+
+/** Per-tab palette: the terminal or GUI thread in this tab only. */
+function TabThemePicker({ id }: { id: string }) {
+  const current = useConductorSelector(x => x.agents.find(a => a.id === id)?.paneTheme)
+  const pick = (theme: Agent['paneTheme']) => dispatch(s => ({ ...s, agents: s.agents.map(a => a.id === id ? { ...a, paneTheme: theme } : a) }))
+  return <div role="radiogroup" aria-label="Theme for this tab" style={{ display: 'flex', flexWrap: 'wrap', gap: 5, padding: '6px 9px 8px' }}>
+    <button role="radio" aria-checked={!current} title="Follow Settings" onClick={() => pick(undefined)}
+      style={{ height: 22, padding: '0 8px', borderRadius: 6, fontSize: 10.5, cursor: 'pointer', background: 'transparent',
+        color: !current ? 'var(--text)' : 'var(--mut)', border: `1px solid ${!current ? 'var(--accent)' : 'var(--line2)'}` }}>Default</button>
+    {GUI_THEMES.filter(([t]) => t !== 'auto').map(([t, name]) => {
+      const [bg, panel, accent] = SWATCH[t]
+      return <button key={t} role="radio" aria-checked={current === t} title={name} aria-label={name} onClick={() => pick(t as Agent['paneTheme'])}
+        style={{ width: 26, height: 22, borderRadius: 6, cursor: 'pointer', padding: 0, background: bg, display: 'grid', placeItems: 'center',
+          border: `2px solid ${current === t ? 'var(--accent)' : 'var(--line2)'}` }}>
+        <span style={{ width: 12, height: 6, borderRadius: 2, background: panel, borderLeft: `2px solid ${accent}` }} />
+      </button>
+    })}
+  </div>
 }
 
 interface GroupMenuState { x: number; y: number; groupId: string }
@@ -576,11 +599,11 @@ export function Workspace() {
           </>}
         </div>
         {!runsMode && <LayoutMenu group={ag} />}
+        <button className="icon-btn" title="New thread (⌘T)" aria-label="New thread" onClick={() => newThread()} style={{ width: 30, height: 30, flexShrink: 0, color: 'var(--mut2)' }}>
+          <Icon paths={['M4 5h16v11H9l-5 4z', 'M12 8v5', 'M9.5 10.5h5']} size={16} stroke={1.6} />
+        </button>
         <button className="icon-btn" title="New terminal session (⌘⇧T)" aria-label="New terminal session" onClick={() => openNewSession()} style={{ width: 30, height: 30, flexShrink: 0, color: 'var(--mut2)' }}>
           <Icon paths={['M4 5h16v14H4z', 'M7.5 9.5l3 2.5-3 2.5', 'M12.5 15h4']} size={16} stroke={1.6} />
-        </button>
-        <button className="open-btn" title="New thread (⌘T)" onClick={() => newThread()} style={{ height: 30, flex: 'none', width: 'auto', display: 'flex', alignItems: 'center', gap: 6, padding: '0 11px', fontSize: 12.5, fontWeight: 600 }}>
-          <Icon paths={IC.plus} size={14} stroke={2} /> New thread
         </button>
       </div>
 

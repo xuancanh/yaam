@@ -1,15 +1,10 @@
 import { useState } from 'react'
 import { useActions, useConductorSelector } from '../../store'
+import { dispatch } from '../../core/store'
 import { ContextMenu } from '../../components/ContextMenu'
 import type { AppearanceSettings } from '../../core/types'
-import { GUI_FONTS, GUI_SIZE, GUI_THEMES, GUI_WIDTHS, guiLook } from './gui-look'
+import { GUI_FONTS, GUI_SIZE, GUI_THEMES, GUI_WIDTHS, SWATCH, guiLook } from './gui-look'
 
-// Swatch colors for each palette: background, panel, accent.
-const SWATCH: Record<string, [string, string, string]> = {
-  dark: ['#121317', '#1b1d22', '#f5c451'], midnight: ['#081020', '#0a101f', '#6fa8ff'],
-  forest: ['#09110c', '#0b120d', '#5fd68b'], light: ['#f7f8fa', '#ffffff', '#b07d10'],
-  paper: ['#f4efe4', '#f7f2e6', '#8a6d1f'], sakura: ['#fbf5f6', '#fffbfc', '#c14e6e'],
-}
 
 const seg = (on: boolean) => ({
   flex: 1, border: 'none', borderRadius: 6, padding: '5px 0', fontSize: 12, cursor: 'pointer',
@@ -18,30 +13,43 @@ const seg = (on: boolean) => ({
 const label = { fontSize: 11, color: 'var(--dim)', letterSpacing: .4, margin: '10px 0 6px' } as const
 
 /** Theme, font, size and width for GUI threads, reachable from any thread. */
-export function GuiLookButton() {
+export function GuiLookButton({ id }: { id?: string }) {
   const [at, setAt] = useState<{ x: number; y: number }>()
   return <>
     <button className="link-btn" aria-haspopup="menu" title="Thread appearance" onClick={e => {
       const r = e.currentTarget.getBoundingClientRect()
       setAt({ x: r.left, y: r.top - 8 })
     }} style={{ fontSize: 12, color: 'var(--mut)', padding: '2px 6px', fontWeight: 600 }}>Aa</button>
-    {at && <GuiLookMenu x={at.x} y={at.y} onClose={() => setAt(undefined)} />}
+    {at && <GuiLookMenu x={at.x} y={at.y} id={id} onClose={() => setAt(undefined)} />}
   </>
 }
 
-function GuiLookMenu({ x, y, onClose }: { x: number; y: number; onClose: () => void }) {
+function GuiLookMenu({ x, y, id, onClose }: { x: number; y: number; id?: string; onClose: () => void }) {
   const { updateSettings } = useActions()
   const appearance = useConductorSelector(s => s.settings.appearance)
+  const own = useConductorSelector(s => id ? s.agents.find(a => a.id === id)?.paneTheme : undefined)
+  const [scope, setScope] = useState<'all' | 'this'>(own ? 'this' : 'all')
   const look = guiLook(appearance)
+  const theme = scope === 'this' ? own ?? 'auto' : look.theme
   const patch = (p: Partial<AppearanceSettings>) => updateSettings({ appearance: { ...appearance, ...p } })
+  const pickTheme = (t: typeof look.theme) => {
+    if (scope === 'all' || !id) { patch({ guiTheme: t }); return }
+    dispatch(s => ({ ...s, agents: s.agents.map(a => a.id === id ? { ...a, paneTheme: t === 'auto' ? undefined : t } : a) }))
+  }
   return <ContextMenu x={x} y={y - 300} width={268} label="Thread appearance" onClose={onClose}>
     <div style={{ padding: '4px 10px 10px' }}>
-      <div style={{ ...label, marginTop: 4 }}>THEME</div>
+      <div style={{ ...label, marginTop: 4, display: 'flex', alignItems: 'center' }}>
+        <span style={{ flex: 1 }}>THEME</span>
+        {id && <span role="radiogroup" aria-label="Theme applies to" style={{ display: 'flex', gap: 2, background: 'var(--bg)', borderRadius: 6, padding: 2, letterSpacing: 0 }}>
+          {([['all', 'All threads'], ['this', 'This thread']] as const).map(([v, name]) => <button key={v} role="radio" aria-checked={scope === v}
+            onClick={() => setScope(v)} style={{ ...seg(scope === v), flex: 'none', padding: '2px 7px', fontSize: 10.5 }}>{name}</button>)}
+        </span>}
+      </div>
       <div role="radiogroup" aria-label="Thread theme" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 6 }}>
         {GUI_THEMES.map(([id, name]) => {
           const [bg, panel, accent] = SWATCH[id] ?? ['var(--bg2)', 'var(--panel)', 'var(--accent)']
-          const on = look.theme === id
-          return <button key={id} role="radio" aria-checked={on} title={name} onClick={() => patch({ guiTheme: id })}
+          const on = theme === id
+          return <button key={id} role="radio" aria-checked={on} title={scope === 'this' && id === 'auto' ? 'Follow the thread theme' : name} onClick={() => pickTheme(id)}
             style={{ display: 'grid', gap: 4, justifyItems: 'center', background: 'none', border: 'none', cursor: 'pointer', padding: 0, color: on ? 'var(--text)' : 'var(--mut)', fontSize: 10.5 }}>
             <span style={{ width: 44, height: 28, borderRadius: 7, background: bg, border: `2px solid ${on ? 'var(--accent)' : 'var(--line2)'}`, display: 'grid', placeItems: 'center' }}>
               <span style={{ width: 24, height: 10, borderRadius: 3, background: panel, borderLeft: `3px solid ${accent}` }} />

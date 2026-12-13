@@ -13,7 +13,11 @@ pub(super) struct Codex {
     streaming: HashSet<String>,
     /// Enabled skills from skills/list: (name, description, SKILL.md path).
     skills: Vec<(String, String, String)>,
+    /// Live output of running commands, by item id: the tail the UI shows.
+    output: std::collections::HashMap<String, String>,
 }
+
+const OUTPUT_TAIL: usize = 4000;
 
 /// Codex's own slash commands that the app-server can run. Skills follow.
 const COMMANDS: [(&str, &str, &str); 3] = [
@@ -232,6 +236,7 @@ impl Codex {
             "turn/completed" => {
                 self.turn = None;
                 self.streaming.clear();
+                self.output.clear();
                 let t = &p["turn"];
                 let reason = match t["status"].as_str() {
                     Some("completed") => "end_turn",
@@ -248,6 +253,19 @@ impl Codex {
                     result: Some(json!({"stopReason":reason,"turnId":t["id"]})),
                     error,
                 };
+            }
+            // Long commands (dev servers, test watchers) show output as it comes.
+            "item/commandExecution/outputDelta" => {
+                let Some(id) = p["itemId"].as_str() else { return Inbound::Ignored };
+                let buf = self.output.entry(id.to_owned()).or_default();
+                buf.push_str(p["delta"].as_str().unwrap_or_default());
+                if buf.len() > OUTPUT_TAIL * 2 {
+                    let cut = buf.len() - OUTPUT_TAIL;
+                    let cut = (cut..buf.len()).find(|i| buf.is_char_boundary(*i)).unwrap_or(buf.len());
+                    buf.drain(..cut);
+                }
+                json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":"in_progress",
+                    "content":[{"type":"content","content":{"type":"text","text":buf.clone()}}]})
             }
             "item/agentMessage/delta" => {
                 if let Some(id) = p["itemId"].as_str() {

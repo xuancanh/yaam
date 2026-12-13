@@ -158,6 +158,7 @@ pub fn run() {
             domains::opencode::opencode_unwatch,
             domains::acp::gui_installed,
             domains::acp::gui_install,
+            domains::acp::acp_task_stop,
             domains::acp::acp_window_boundary,
             domains::acp::acp_start,
             domains::acp::acp_prompt,
