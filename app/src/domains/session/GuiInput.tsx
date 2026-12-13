@@ -14,7 +14,11 @@ type Choice = { label: string; detail: string } & (
   | { kind: 'File'; path: string }
   | { kind: 'Agent' }
   | { kind: 'Skill'; skill: Skill }
+  | { kind: 'YAAM'; run: () => void }
 )
+
+/** A YAAM action offered in the `/` menu next to the agent's own commands. */
+export interface GuiAction { name: string; description: string; run: () => void }
 
 function trigger(draft: string, caret: number) {
   const prefix = draft.slice(0, caret)
@@ -76,7 +80,7 @@ function useProjectDrop(agent: Agent, enabled: boolean, box: RefObject<HTMLDivEl
   return over && enabled
 }
 
-export function GuiInput({ agent, field, sending, loading, onReading, onSubmit, onEscape }: {
+export function GuiInput({ agent, field, sending, loading, onReading, onSubmit, onEscape, actions = [] }: {
   agent: Agent
   field: RefObject<HTMLTextAreaElement | null>
   sending: boolean
@@ -85,6 +89,7 @@ export function GuiInput({ agent, field, sending, loading, onReading, onSubmit, 
   onSubmit: () => void
   /** Esc with no suggestion list open, as in the agents' own TUIs */
   onEscape?: () => void
+  actions?: GuiAction[]
 }) {
   const skills = useConductorSelector(s => s.skills)
   const { id, acpLive: live, acpDraft: draft = '', cwd = '' } = agent
@@ -104,14 +109,19 @@ export function GuiInput({ agent, field, sending, loading, onReading, onSubmit, 
       kind: 'File', label: path, path: cwd.replace(/\/+$/, '') + '/' + path, detail: 'Attach from this project',
     }))
     const options: Choice[] = []
+    const own = new Set((live?.commands ?? []).map(c => c.name))
     for (const command of live?.commands ?? []) {
       options.push({ kind: 'Agent', label: '/' + command.name, detail: [command.description, command.hint].filter(Boolean).join(' · ') })
+    }
+    // The agent's own command wins when both use a name.
+    for (const action of actions) {
+      if (!own.has(action.name)) options.push({ kind: 'YAAM', label: '/' + action.name, detail: action.description, run: action.run })
     }
     for (const skill of skills ?? []) {
       options.push({ kind: 'Skill', label: '/' + skill.name, detail: skill.description, skill })
     }
     return options.filter(o => o.label.slice(1).toLowerCase().startsWith(query))
-  }, [query, token?.files, files, cwd, live?.commands, skills])
+  }, [query, token?.files, files, cwd, live?.commands, skills, actions])
   // Grow with the draft, like a chat box, up to a cap; then scroll.
   useLayoutEffect(() => {
     const el = field.current
@@ -133,6 +143,12 @@ export function GuiInput({ agent, field, sending, loading, onReading, onSubmit, 
   const choose = async (choice: Choice) => {
     if (!token || !enabled) return
     setCaret(-1)
+    if (choice.kind === 'YAAM') {
+      // Runs at once; the typed `/name` is removed from the draft.
+      setGuiDraft(id, draft.slice(0, token.start) + draft.slice(caret))
+      choice.run()
+      return
+    }
     let insert = ''
     try {
       let item: GuiAttachment | undefined
@@ -217,6 +233,6 @@ export function GuiInput({ agent, field, sending, loading, onReading, onSubmit, 
           onEscape()
         }
       }}
-      style={{ color: 'var(--text)', font: 'inherit', fontSize: 14, lineHeight: 1.5, background: 'transparent', resize: 'none', minHeight: 48, maxHeight: 240, width: '100%', border: 'none', outline: 'none', padding: '6px 6px 2px' }} />
+      style={{ color: 'var(--text)', font: 'inherit', fontSize: 'calc(var(--gui-size) - 1px)', lineHeight: 1.5, background: 'transparent', resize: 'none', minHeight: 48, maxHeight: 240, width: '100%', border: 'none', outline: 'none', padding: '6px 6px 2px' }} />
   </div>
 }

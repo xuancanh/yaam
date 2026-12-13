@@ -11,7 +11,22 @@ pub(super) struct Codex {
     pub models: Vec<Value>,
     pub effort: Option<String>,
     streaming: HashSet<String>,
+    /// Enabled skills from skills/list: (name, description, SKILL.md path).
+    skills: Vec<(String, String, String)>,
 }
+
+/// Codex's own slash commands that the app-server can run. Skills follow.
+const COMMANDS: [(&str, &str, &str); 3] = [
+    ("review", "Review uncommitted changes, or what you describe", "optional focus"),
+    ("compact", "Summarize the conversation to free context", ""),
+    ("init", "Create an AGENTS.md with instructions for this project", ""),
+];
+
+/// What Codex's /init asks for, so the GUI behaves like the TUI.
+const INIT_PROMPT: &str = "Generate a file named AGENTS.md that serves as a contributor guide for this repository. \
+Look at the project structure, build and test commands, code style and conventions, and commit and pull request \
+practices, then write a concise, well-organized guide (200-400 words) with clear section headings. \
+If an AGENTS.md already exists, improve it instead.";
 
 pub(super) fn initialize() -> String {
     rpc(
@@ -33,8 +48,88 @@ pub(super) fn thread(cwd: &str, resume: Option<&str>) -> String {
     rpc(method, Some(super::ID_NEW_SESSION), params)
 }
 
+pub(super) fn skills_request(id: i64, cwd: &str) -> String {
+    rpc("skills/list", Some(id), json!({"cwds":[cwd]}))
+}
+
 impl Codex {
+    pub fn set_skills(&mut self, result: &Value) {
+        self.skills = result["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|entry| entry["skills"].as_array().into_iter().flatten())
+            .filter(|s| s["enabled"] != false)
+            .filter_map(|s| {
+                let name = s["name"].as_str()?;
+                let path = s["path"].as_str()?;
+                let description = s["interface"]["shortDescription"]
+                    .as_str()
+                    .or(s["shortDescription"].as_str())
+                    .or(s["description"].as_str())
+                    .unwrap_or_default();
+                Some((name.to_owned(), description.to_owned(), path.to_owned()))
+            })
+            .take(300)
+            .collect();
+    }
+
+    /// The `/` menu for this thread: Codex commands, then skills.
+    pub fn commands(&self) -> Value {
+        let mut list: Vec<Value> = COMMANDS
+            .iter()
+            .map(|(name, description, hint)| json!({"name":name,"description":description,"input":{"hint":hint}}))
+            .collect();
+        for (name, description, _) in &self.skills {
+            if !COMMANDS.iter().any(|(c, _, _)| c == name) {
+                list.push(json!({"name":name,"description":format!("Skill · {description}")}));
+            }
+        }
+        json!({"sessionUpdate":"available_commands_update","availableCommands":list})
+    }
+
+    /// `/name rest` when the prompt is a single text block starting with a
+    /// known command or skill.
+    fn command<'a>(&self, input: &'a Value) -> Option<(&'a str, &'a str)> {
+        let items = input.as_array()?;
+        let [item] = items.as_slice() else { return None };
+        if item["type"] != "text" {
+            return None;
+        }
+        let text = item["text"].as_str()?.trim_start().strip_prefix('/')?;
+        let (name, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let known = COMMANDS.iter().any(|(c, _, _)| *c == name) || self.skills.iter().any(|(s, _, _)| s == name);
+        known.then_some((name, rest.trim()))
+    }
+
     pub fn prompt(&self, id: i64, sid: &str, input: Value) -> String {
+        if let Some((name, rest)) = self.command(&input) {
+            match name {
+                "review" => {
+                    let target = if rest.is_empty() {
+                        json!({"type":"uncommittedChanges"})
+                    } else {
+                        json!({"type":"custom","instructions":rest})
+                    };
+                    return rpc("review/start", Some(id), json!({"threadId":sid,"target":target,"delivery":"inline"}));
+                }
+                "compact" => return rpc("thread/compact/start", Some(id), json!({"threadId":sid})),
+                "init" => return self.turn(id, sid, json!([{"type":"text","text":INIT_PROMPT}])),
+                skill => {
+                    if let Some((_, _, path)) = self.skills.iter().find(|(s, _, _)| s == skill) {
+                        let text = format!("${skill} {rest}");
+                        return self.turn(id, sid, json!([
+                            {"type":"skill","name":skill,"path":path},
+                            {"type":"text","text":text.trim_end()},
+                        ]));
+                    }
+                }
+            }
+        }
+        self.turn(id, sid, input)
+    }
+
+    fn turn(&self, id: i64, sid: &str, input: Value) -> String {
         let mut params = json!({"threadId":sid,"input":input});
         if let Some(model) = &self.model {
             params["model"] = json!(model);
@@ -187,6 +282,11 @@ impl Codex {
                         return Inbound::Ignored;
                     }
                     json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":item["text"]}})
+                } else if kind == "exitedReviewMode" {
+                    if !done {
+                        return Inbound::Ignored;
+                    }
+                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":item["review"]}})
                 } else {
                     let title = match kind {
                         "commandExecution" => {
@@ -212,6 +312,7 @@ impl Codex {
                                 .or(item["agentPath"].as_str())
                                 .unwrap_or("Delegated work")
                         ),
+                        "contextCompaction" => "Compact context".to_owned(),
                         "webSearch" => {
                             format!("Search · {}", item["query"].as_str().unwrap_or_default())
                         }
@@ -290,6 +391,42 @@ pub(super) fn approval(method: &str, p: &Value, sid: &str) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+
+    fn sent(line: String) -> Value {
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[test]
+    fn slash_commands_map_to_app_server_methods() {
+        let mut peer = Codex::default();
+        peer.set_skills(&json!({"data":[{"cwd":"/p","skills":[
+            {"name":"deploy","description":"Ship it","path":"/s/deploy/SKILL.md","enabled":true},
+            {"name":"off","description":"Disabled","path":"/s/off/SKILL.md","enabled":false},
+        ]}]}));
+        let names: Vec<_> = peer.commands()["availableCommands"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(names, ["review", "compact", "init", "deploy"]);
+        let text = |t: &str| json!([{"type":"text","text":t}]);
+        let review = sent(peer.prompt(7, "t", text("/review")));
+        assert_eq!(review["method"], "review/start");
+        assert_eq!(review["params"]["target"], json!({"type":"uncommittedChanges"}));
+        let custom = sent(peer.prompt(7, "t", text("/review focus on auth")));
+        assert_eq!(custom["params"]["target"], json!({"type":"custom","instructions":"focus on auth"}));
+        assert_eq!(sent(peer.prompt(7, "t", text("/compact")))["method"], "thread/compact/start");
+        let init = sent(peer.prompt(7, "t", text("/init")));
+        assert_eq!(init["method"], "turn/start");
+        assert!(init["params"]["input"][0]["text"].as_str().unwrap().contains("AGENTS.md"));
+        let skill = sent(peer.prompt(7, "t", text("/deploy to staging")));
+        assert_eq!(skill["params"]["input"][0], json!({"type":"skill","name":"deploy","path":"/s/deploy/SKILL.md"}));
+        assert_eq!(skill["params"]["input"][1]["text"], "$deploy to staging");
+        // Unknown commands, attachments and plain text pass through unchanged.
+        for input in [text("/unknown x"), text("/off"), text("hello /review"),
+            json!([{"type":"text","text":"/review"},{"type":"text","text":"excerpt"}])] {
+            let line = sent(peer.prompt(7, "t", input.clone()));
+            assert_eq!(line["method"], "turn/start");
+            assert_eq!(line["params"]["input"], input);
+        }
+    }
+
     use super::*;
     #[test]
     fn usage_tracks_the_last_request_in_this_turn() {

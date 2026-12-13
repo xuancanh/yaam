@@ -79,6 +79,8 @@ const ID_NEW_SESSION: i64 = 1;
 /// Codex model/list, and the ACP v1 retry after a rejected v2 initialize
 const ID_MODELS: i64 = -1;
 const ID_V1_INITIALIZE: i64 = -2;
+/// Codex skills/list, for the `/` menu
+const ID_SKILLS: i64 = -3;
 // Opaque tokens never alias a previous child's JSON-RPC ids, even across windows.
 static NEXT_TOKEN: AtomicI64 = AtomicI64::new(2);
 fn token() -> i64 {
@@ -375,6 +377,7 @@ fn reader_loop(
                 } => {
                     let _ = writer.send(rpc("initialized", None, json!({})));
                     let _ = writer.send(rpc("model/list", Some(ID_MODELS), json!({})));
+                    let _ = writer.send(codex::skills_request(ID_SKILLS, &cwd));
                     let _ = writer.send(codex::thread(&cwd, handle.resume.as_deref()));
                     handle.can_resume = handle.resume.is_some();
                     continue;
@@ -389,6 +392,16 @@ fn reader_loop(
                         emit(
                             &handle.connection,
                             json!({"kind":"config","params":peer.config()}),
+                        );
+                    }
+                    continue;
+                }
+                Inbound::Response { id: ID_SKILLS, result, .. } => {
+                    peer.set_skills(&result.unwrap_or_default());
+                    if !sid.is_empty() {
+                        emit(
+                            &handle.connection,
+                            json!({"kind":"update","params":{"sessionId":sid,"update":peer.commands()}}),
                         );
                     }
                     continue;
@@ -654,6 +667,12 @@ fn reader_loop(
                         "resumed":handle.resume.is_some(),"canResume":handle.can_resume,
                         "params":settings(&result),"mcp":mcp,"images":images}),
                 );
+                if let Some(peer) = handle.codex.as_ref() {
+                    emit(
+                        &handle.connection,
+                        json!({"kind":"update","params":{"sessionId":sid,"update":peer.commands()}}),
+                    );
+                }
                 if let Some(peer) = handle.v2.as_mut() {
                     if result["availableCommands"].is_array() {
                         emit(
