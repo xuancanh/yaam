@@ -208,6 +208,8 @@ export interface AcpItem {
   exitCode?: number
   status?: string
   detail?: string
+  /** ACP tool kind: read, edit, delete, move, search, execute, think, fetch, other */
+  tool?: string
 }
 
 /** One concrete next action an assistant proposes for a session: clicking it

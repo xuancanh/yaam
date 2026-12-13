@@ -981,3 +981,10 @@ button {
 .diff-line:hover .diff-comment-btn { opacity: 1; }
 
 .gui-surface { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; }
+.gui-composer { transition: border-color .12s; }
+.gui-composer:focus-within { border-color: var(--line3); }
+.gui-chip:not(:disabled):hover { background: var(--panel3) !important; border-color: var(--line2) !important; }
+.gui-work > summary { list-style: none; }
+.gui-work > summary::-webkit-details-marker { display: none; }
+.gui-work > summary::before { content: '›'; display: inline-block; width: 12px; transition: transform .12s; }
+.gui-work[open] > summary::before { transform: rotate(90deg); }

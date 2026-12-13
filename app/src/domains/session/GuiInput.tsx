@@ -112,6 +112,13 @@ export function GuiInput({ agent, field, sending, loading, onReading, onSubmit, 
     }
     return options.filter(o => o.label.slice(1).toLowerCase().startsWith(query))
   }, [query, token?.files, files, cwd, live?.commands, skills])
+  // Grow with the draft, like a chat box, up to a cap; then scroll.
+  useLayoutEffect(() => {
+    const el = field.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = Math.min(el.scrollHeight + 2, 240) + 'px'
+  }, [draft, field])
   const selected = index < choices.length ? index : 0
   const active = choices[selected]
   const popup = !!token && (!!active || token.files)
@@ -174,9 +181,9 @@ export function GuiInput({ agent, field, sending, loading, onReading, onSubmit, 
       </div>
     </div>}
     {(over || loading) && <div role="status" style={{ color: 'var(--accent)', fontSize: 12 }}>{over ? 'Drop project files here' : 'Attaching file…'}</div>}
-    <textarea ref={field} aria-label={'Message ' + agent.name} rows={3} value={draft}
+    <textarea ref={field} aria-label={'Message ' + agent.name} rows={2} value={draft}
       aria-controls={popup ? list : undefined} aria-activedescendant={popup && active ? optionId : undefined} aria-autocomplete="list"
-      readOnly={sending || loading} placeholder={live?.busy ? 'Draft a follow-up…' : 'Ask ' + agent.name + ' · @ files' + (skills?.length || live?.commands?.length ? ' · / actions' : '')}
+      readOnly={sending || loading} placeholder={live?.busy ? 'Queue a follow-up…' : agent.acpFeed?.length ? 'Reply to ' + agent.name + '…' : 'Describe a task · @ to add files' + (skills?.length || live?.commands?.length ? ' · / for commands' : '')}
       onPaste={e => {
         const file = Array.from(e.clipboardData.files).find(f => f.type.startsWith('image/'))
         if (!file || !enabled) return
@@ -210,6 +217,6 @@ export function GuiInput({ agent, field, sending, loading, onReading, onSubmit, 
           onEscape()
         }
       }}
-      style={{ color: 'var(--text)', font: 'inherit', fontSize: 14, background: 'transparent', resize: 'vertical', minHeight: 46, maxHeight: 200, width: '100%', border: 'none', padding: 5 }} />
+      style={{ color: 'var(--text)', font: 'inherit', fontSize: 14, lineHeight: 1.5, background: 'transparent', resize: 'none', minHeight: 48, maxHeight: 240, width: '100%', border: 'none', outline: 'none', padding: '6px 6px 2px' }} />
   </div>
 }

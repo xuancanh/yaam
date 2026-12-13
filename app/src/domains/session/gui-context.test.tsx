@@ -44,13 +44,13 @@ it('reviews a range, blocks changed lines, then sends only the refreshed excerpt
   await v.findByText('foo.ts#2–2')
   expect(JSON.stringify(selectSession(current()))).not.toContain('private()')
   lines[1] = 'newCode()'
-  fireEvent.click(v.getByText('Send'))
+  fireEvent.click(v.getByRole('button', { name: 'Send' }))
   await v.findByRole('alert')
   expect(sendPrompt).not.toHaveBeenCalled()
   expect(current().acpDraft).toBe('Check this')
   fireEvent.click(v.getByText('Apply'))
   await v.findByText('newCode()')
-  fireEvent.click(v.getByText('Send'))
+  fireEvent.click(v.getByRole('button', { name: 'Send' }))
   await waitFor(() => expect(sendPrompt).toHaveBeenCalledWith(agent.id, 'Check this\n\nAttached · foo.ts#2–2', undefined,
     { draftLength: 10, excerpts: ['\n\nReference material · foo.ts#2–2\nnewCode()'], images: [] }))
   expect(current().acpLive?.context).toBeUndefined()
@@ -192,7 +192,7 @@ it('attaches the selected YAAM skill privately and stops delivery after an edit'
     expect((await prepareGuiPrompt(current(), { text: field.value, attachments: current().acpLive!.context! }, useAppStore.getState))
       .context.excerpts[0]).toContain(skill.body)
     act(() => useAppStore.setState({ skills: [{ ...skill, body: 'Changed' }] }))
-    fireEvent.click(v.getByText('Send'))
+    fireEvent.click(v.getByRole('button', { name: 'Send' }))
     expect((await v.findByRole('alert')).textContent).toContain('changed')
     expect(sendPrompt).not.toHaveBeenCalled()
   } finally { act(() => useAppStore.setState({ skills: old })) }

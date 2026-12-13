@@ -146,7 +146,7 @@ function append(a: Agent, item: AcpItem, replace = false, replaceOutput = false)
       const old = feed[index]
       const next = feed.slice()
       next[index] = { ...old, text: item.text || old.text, status: item.status || old.status, detail: replaceOutput ? item.detail : item.detail || old.detail,
-        children: item.children ?? old.children, exitCode: item.exitCode ?? old.exitCode }
+        children: item.children ?? old.children, exitCode: item.exitCode ?? old.exitCode, tool: item.tool ?? old.tool }
       return { ...a, acpFeed: next }
     }
   }
@@ -180,7 +180,7 @@ function updateItem(update: Record<string, unknown>, id: string): AcpItem | unde
       }).filter(Boolean).join('\n')
       return {
         id, kind: 'tool', callId: str(update.toolCallId) || id,
-        text: clip(str(update.title), 512), status: str(update.status),
+        text: clip(str(update.title), 512), status: str(update.status), ...(str(update.kind) && { tool: clip(str(update.kind), 24) }),
         detail: clip([str(update.cwd), detail].filter(Boolean).join('\n'), 4096),
         exitCode: typeof update.exitCode === 'number' ? update.exitCode : undefined,
         children: update.children ? list(update.children).slice(0, 32).map(record).map(c => ({

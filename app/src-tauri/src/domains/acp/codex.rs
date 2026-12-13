@@ -242,7 +242,13 @@ impl Codex {
                         children
                             .push(json!({"id":id,"name":item["agentPath"],"status":item["kind"]}));
                     }
-                    json!({"sessionUpdate":"tool_call_update","toolCallId":item["id"],"title":title,"status":status,
+                    let tool_kind = match kind {
+                        "commandExecution" => "execute",
+                        "fileChange" => "edit",
+                        "webSearch" => "fetch",
+                        _ => "other",
+                    };
+                    json!({"sessionUpdate":"tool_call_update","toolCallId":item["id"],"title":title,"status":status,"kind":tool_kind,
                         "children":children,"cwd":item["cwd"],"exitCode":item["exitCode"],
                         "content":[{"type":"content","content":{"type":"text","text":item["aggregatedOutput"]}}]})
                 }

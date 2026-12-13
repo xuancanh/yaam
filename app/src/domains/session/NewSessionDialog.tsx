@@ -81,7 +81,6 @@ export function NewSessionDialog({ onClose, initialCwd }: { onClose: () => void;
   const [templateId, setTemplateId] = useState('')
   const [shellOverride, setShellOverride] = useState('')
   const [command, setCommand] = useState(() => enabledTypes.find(t => t.id === typeOrder[0])?.model ?? '')
-  const [firstPrompt, setFirstPrompt] = useState('')
   const [task, setTask] = useState('')
 
   const [cwd, setCwd] = useState(initialCwd || s.settings.defaultCwd || '')
@@ -214,7 +213,7 @@ export function NewSessionDialog({ onClose, initialCwd }: { onClose: () => void;
     }
     // worktree isolation is local-only; detached = tmux on a machine, setsid host locally
     const tools = gui && typeId !== 'codex-app-server' && d === cwd.trim() && guiMcp.length ? [guiMcp] : []
-    newRealSession(effectiveCommand, d, isShell ? shell : undefined, machine ? false : (isolate || undefined), (!gui && detached) || undefined, machineId || undefined, sandbox && !isShell ? {} : undefined, isShell || isCustom ? undefined : typeId, gui ? firstPrompt.trim() || undefined : undefined, ...tools)
+    newRealSession(effectiveCommand, d, isShell ? shell : undefined, machine ? false : (isolate || undefined), (!gui && detached) || undefined, machineId || undefined, sandbox && !isShell ? {} : undefined, isShell || isCustom ? undefined : typeId, undefined, ...tools)
     onClose()
   }
 
@@ -333,13 +332,8 @@ export function NewSessionDialog({ onClose, initialCwd }: { onClose: () => void;
                   <InstallAdapter key={executable} executable={executable} shell={shell} onInstalled={() => setMissing('')} />
                 </div>}
               </div>}
-              {gui && <div>
-                <FieldLabel aside="Editable before sending">First prompt</FieldLabel>
-                <textarea rows={2} aria-label="First prompt" style={{ ...FIELD_STYLE, fontFamily: 'inherit', resize: 'vertical' }}
-                  placeholder="What would you like to build?" value={firstPrompt} onChange={e => setFirstPrompt(e.target.value)} />
-                {!isolate && cwd.trim() && s.agents.some(a => !a.archived && !a.machine && a.cwd === cwd.trim() && (a.status === 'running' || a.status === 'needs')) &&
-                  <button className="open-btn" style={{ fontSize: 12 }} onClick={() => setIsolate(true)}>Another session uses this folder · Create an isolated worktree</button>}
-              </div>}
+              {gui && !isolate && cwd.trim() && s.agents.some(a => !a.archived && !a.machine && a.cwd === cwd.trim() && (a.status === 'running' || a.status === 'needs')) &&
+                <button className="open-btn" style={{ fontSize: 12, justifySelf: 'start' }} onClick={() => setIsolate(true)}>Another session uses this folder · Create an isolated worktree</button>}
               {!gui && machines.length > 0 && (
                 <div>
                   <FieldLabel>Run on</FieldLabel>

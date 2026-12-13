@@ -10,7 +10,7 @@ import { buildLaunch } from './launch'
 import { applyAcpEvent } from './acp-events'
 import { acpCancel } from '../../core/native'
 
-vi.mock('../../core/native', () => ({ isTauri: true, guiInstalled: async () => true, gitStatus: async () => ({ files: [] }), listDir: async () => [], acpCancel: vi.fn(async () => {}) }))
+vi.mock('../../core/native', () => ({ isTauri: true, guiInstalled: async () => true, gitStatus: async () => ({ files: [] }), listDir: async () => [], acpCancel: vi.fn(async () => {}), acpRespondPermission: vi.fn(async () => {}) }))
 afterEach(() => { cleanup(); useAppStore.setState({ agents: [] }) })
 
 describe('Work session interface', () => {
@@ -28,9 +28,9 @@ describe('Work session interface', () => {
     fireEvent.click(button('Native CLI'))
     expect((view.getByLabelText('Command') as HTMLInputElement).value).toBe('codex')
     fireEvent.click(button('YAAM GUI'))
-    fireEvent.change(view.getByLabelText('First prompt'), { target: { value: 'Fix checkout' } })
+    expect(view.queryByLabelText('First prompt')).toBeNull()
     fireEvent.click(button('Start GUI session'))
-    expect(newRealSession).toHaveBeenCalledWith('codex app-server', '/repo', undefined, undefined, undefined, undefined, undefined, 'codex-app-server', 'Fix checkout')
+    expect(newRealSession).toHaveBeenCalledWith('codex app-server', '/repo', undefined, undefined, undefined, undefined, undefined, 'codex-app-server', undefined)
   })
 
   it('blocks submission before ready, retains failed drafts, and renders streamed work and decisions', async () => {
@@ -52,7 +52,7 @@ describe('Work session interface', () => {
     expect(sendPrompt).not.toHaveBeenCalled()
     await act(async () => { fireEvent.keyDown(field, { key: 'Enter' }) })
     expect(field.value).toBe('Check this')
-    await act(async () => { fireEvent.click(view.getByText('Send')) })
+    await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Send' })) })
     expect(sendPrompt).toHaveBeenCalledWith(agent.id, 'Check this')
     expect(field.value).toBe('')
     act(() => {
@@ -61,7 +61,7 @@ describe('Work session interface', () => {
       applyAcpEvent(deps, { agent: agent.id, kind: 'permission', requestId: 8, params: { toolCall: { title: 'Run tests' }, options: [] } })
     })
     expect(view.getByText('Checking')).toBeTruthy()
-    expect(view.getByText('Stop')).toBeTruthy()
+    expect(view.getByRole('button', { name: 'Stop' })).toBeTruthy()
     expect(view.getByText('Deny')).toBeTruthy()
     fireEvent.click(view.getByText('Review request ↑'))
     const group = view.getByRole('group', { name: 'Permission request' })
@@ -154,4 +154,32 @@ it('recalls the last message with up arrow and stops a running turn with Esc', (
   expect(field.value).toBe('Run the tests')
   fireEvent.keyDown(field, { key: 'Escape' })
   expect(acpCancel).toHaveBeenCalledWith(agent.id, 4)
+})
+
+it('folds a turn of work into a recap and answers approvals with number keys', () => {
+  const { agent } = buildLaunch({ command: 'opencode acp', typeId: 'opencode-acp', cwd: '/repo' }, [], 'ws')!
+  agent.acpLive = { connection: 'live', ready: true }
+  agent.acpFeed = [
+    { id: 'u', kind: 'user', text: 'Fix it' },
+    { id: 't', kind: 'thought', text: 'Looking' },
+    { id: 'a', kind: 'tool', text: 'npm test', tool: 'execute', status: 'failed', exitCode: 1 },
+    { id: 'b', kind: 'tool', text: 'Edit src/a.ts', tool: 'edit', status: 'completed' },
+    { id: 'r', kind: 'assistant', text: 'Fixed the test.' },
+  ]
+  useAppStore.setState({ agents: [agent] })
+  const view = render(<ActionsCtx.Provider value={{} as unknown as ConductorActions}>
+    <GuiPane agent={agent} active changesOpen={false} toggleChanges={() => {}} />
+  </ActionsCtx.Provider>)
+  expect(view.container.querySelector('.gui-work > summary')?.textContent).toBe('Ran 1 command · 1 edit · 1 failed')
+  expect(view.getByText('Fixed the test.')).toBeTruthy()
+  const deps = { stateRef: { get current() { return useAppStore.getState() } }, setNeedsInput: vi.fn(), clearNeeds: vi.fn() }
+  act(() => applyAcpEvent(deps, { agent: agent.id, kind: 'permission', requestId: 3, params: {
+    toolCall: { title: 'Run tests' },
+    options: [{ optionId: 'y', name: 'Allow', kind: 'allow_once' }, { optionId: 'n', name: 'Reject', kind: 'reject_once' }],
+  } }))
+  const group = view.getByRole('group', { name: 'Permission request' })
+  fireEvent.keyDown(group, { key: '2', metaKey: true })
+  expect(useAppStore.getState().agents[0].acpLive?.pending?.[0]?.sending).toBeFalsy()
+  fireEvent.keyDown(group, { key: '2' })
+  expect(useAppStore.getState().agents[0].acpLive?.pending?.[0]?.sending).toBe(true)
 })

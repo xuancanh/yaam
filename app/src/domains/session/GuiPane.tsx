@@ -16,13 +16,15 @@ import { ProposedChanges } from '../../components/ProposedChanges'
 import { Markdown } from '../../components/Markdown'
 import { Icon } from '../../components/ui'
 import { deliverAcpAnswer, guiError, patchGui, setGuiDraft } from './acp-events'
+import { failedItem, workSummary } from './gui-work'
 
 const row = { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } as const
 const card = { background: 'var(--panel)', border: '1px solid var(--line2)', borderRadius: 12, padding: '10px 12px' }
 const secondary = { color: 'var(--mut)', fontSize: 12 }
 const column = { width: '100%', maxWidth: 800, margin: '0 auto', minWidth: 0 }
 const button = { flex: 'none', padding: '5px 11px', fontSize: 12 }
-const select = { ...button, maxWidth: 180, color: 'var(--text2)', background: 'transparent', border: '1px solid var(--line2)', borderRadius: 7 }
+const select = { ...button, maxWidth: 180, padding: '4px 8px', color: 'var(--text2)', background: 'transparent', border: '1px solid transparent', borderRadius: 8 }
+const round = { flex: 'none', width: 30, height: 30, borderRadius: 15, display: 'grid', placeItems: 'center', padding: 0 } as const
 const toolColor = (status?: string) => status === 'failed' ? 'var(--red-soft)' : status === 'completed' ? 'var(--green)' : 'var(--amber)'
 
 function ToolTitle({ item }: { item: AcpItem }) {
@@ -39,7 +41,7 @@ const Item = memo(function Item({ item, name }: { item: AcpItem; name: string })
     case 'user':
       return <div style={{ ...card, alignSelf: 'flex-end', maxWidth: '88%', whiteSpace: 'pre-wrap', background: 'var(--panel2)', borderBottomRightRadius: 3 }}>{item.text}</div>
     case 'assistant':
-      return <div><div className="grotesk" style={{ fontWeight: 600, color: 'var(--accent)', fontSize: 12.5, marginBottom: 4 }}>{name}</div><Markdown text={item.text} /></div>
+      return <div aria-label={name}><Markdown text={item.text} /></div>
     case 'thought':
       return <details style={secondary}><summary style={{ cursor: 'pointer' }}>Thinking</summary><Markdown text={item.text} /></details>
     case 'tool': {
@@ -66,6 +68,10 @@ const Item = memo(function Item({ item, name }: { item: AcpItem; name: string })
   }
 })
 
+function Key({ n }: { n: number }) {
+  return n < 10 ? <span aria-hidden className="mono" style={{ opacity: .55, marginRight: 6, fontSize: 11 }}>{n}</span> : null
+}
+
 /** Turn progress with elapsed time. Only this line ticks each second. */
 const turnStarts = new Map<string, number>()
 function BusyLine({ turn, label }: { turn: string; label: string }) {
@@ -87,23 +93,39 @@ function BusyLine({ turn, label }: { turn: string; label: string }) {
   </span>
 }
 
-// Fold runs of three or more completed calls. Failures, active work and
-// delegation stay visible.
-const Transcript = memo(function Transcript({ feed, name }: { feed: AcpItem[]; name: string }) {
+function liveStep(item: AcpItem) {
+  if (item.kind === 'thought') return 'Thinking'
+  return item.status === 'completed' || item.status === 'failed' ? undefined : item.text || 'Working'
+}
+
+/** One turn's tool calls and thinking, folded to a recap. The answer, plans,
+ * delegation, approvals and errors stay outside it. */
+const Work = memo(function Work({ items, live, name }: { items: AcpItem[]; live: boolean; name: string }) {
+  const failed = items.filter(failedItem).length
+  const step = live ? liveStep(items.at(-1)!) : undefined
+  return <details className="gui-work" style={secondary}>
+    <summary style={{ cursor: 'pointer', color: step ? 'var(--text2)' : undefined }}>
+      {step ? <span className="mono">{step}</span> : workSummary(items)}
+      {failed > 0 && <span style={{ color: 'var(--red-soft)' }}> · {failed} failed</span>}
+    </summary>
+    <div style={{ display: 'grid', gap: 6, marginTop: 6, paddingLeft: 12, borderLeft: '2px solid var(--line2)' }}>
+      {items.map(item => <Item key={item.id} item={item} name={name} />)}
+    </div>
+  </details>
+})
+
+const workItem = (i: AcpItem) => i.kind === 'thought' || (i.kind === 'tool' && !i.children?.length)
+
+const Transcript = memo(function Transcript({ feed, name, busy }: { feed: AcpItem[]; name: string; busy: boolean }) {
   const groups: AcpItem[][] = []
-  const routine = (i: AcpItem) => i.kind === 'tool' && i.status === 'completed' && !i.children?.length
   for (const item of feed) {
     const last = groups.at(-1)
-    if (last && routine(item) && routine(last[0])) last.push(item)
+    if (last && workItem(item) && workItem(last[0])) last.push(item)
     else groups.push([item])
   }
-  return groups.map(group => {
-    const items = group.map(item => <Item key={item.id} item={item} name={name} />)
-    return group.length < 3 ? items : <details key={group[0].id} style={secondary}>
-      <summary style={{ cursor: 'pointer' }}>{group.length} tool calls</summary>
-      <div style={{ display: 'grid', gap: 6, marginTop: 6, paddingLeft: 12 }}>{items}</div>
-    </details>
-  })
+  return groups.map((group, index) => group.length < 2 || !workItem(group[0])
+    ? <Item key={group[0].id} item={group[0]} name={name} />
+    : <Work key={group[0].id} items={group} live={busy && index === groups.length - 1} name={name} />)
 })
 
 /** A local coding thread in the regular Work pane. File review and a separate
@@ -137,6 +159,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
   const requestDescription = useId()
   const permission = useRef<HTMLDivElement>(null)
   const requestId = decision?.requestId
+  const answers = decision ? [...decision.options.map(o => o.num), ...(decision.options.some(o => o.kind === 'reject_once') ? [] : ['deny' as const])] : []
   // After answering from the keyboard, move focus to the next request or back
   // to the composer. Never land on a fresh Allow button under a held Enter.
   useLayoutEffect(() => {
@@ -216,27 +239,30 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
   const error = live?.error ?? (stopped && (last?.t === 'err' || status === 'error') ? last?.x : undefined)
   // Turn progress shows under the transcript; this is only connection state.
   const state = decision || busy ? '' : auth ? 'Sign-in required' : ready ? '' : error ? 'Not connected' : 'Connecting…'
+  // A new thread reads like a blank page: greeting and composer centered
+  // together, docking to the bottom after the first message.
+  const empty = !feed.length && !stopped
   return (
     <div className="gui-surface" role="region" aria-label={agent.name + ' in ' + agent.cwd}>
     <div style={{ display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: 0, flex: 1, overflowWrap: 'anywhere' }}>
-      <GuiTools agent={agent} />
+      <GuiTools agent={agent} changesOpen={changesOpen} toggleChanges={toggleChanges} />
       <div ref={scroller} onMouseUp={() => setGuiSelection(id, window.getSelection()?.toString().trim() ?? '')} onScroll={e => {
         const el = e.currentTarget
         follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 50
-      }} style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '20px clamp(12px, 3%, 30px)', display: 'flex', flexDirection: 'column' }}>
+      }} style={{ ...(empty ? { flex: 'none', marginTop: 'auto' } : { flex: 1 }), minHeight: 0, overflow: 'auto', padding: '20px clamp(12px, 3%, 30px)', display: 'flex', flexDirection: 'column' }}>
         <div style={{ ...column, display: 'flex', flexDirection: 'column', gap: 12, fontSize: 14, lineHeight: 1.6, marginBlock: feed.length ? 0 : 'auto' }}>
           {!feed.length && <div style={{ textAlign: 'center' }}>
-            <div className="grotesk" style={{ fontSize: 20, fontWeight: 600 }}>{stopped ? 'Session ended' : 'What should we build?'}</div>
-            <div style={{ ...secondary, marginTop: 4 }}>{agent.name}</div>
+            <div className="grotesk" style={{ fontSize: 22, fontWeight: 600 }}>{stopped ? 'Session ended' : 'What should we build?'}</div>
+            <div style={{ ...secondary, marginTop: 4 }}>{agent.name} in {agent.cwd?.split('/').filter(Boolean).at(-1) ?? agent.cwd}</div>
           </div>}
           {agent.acpHistoryClipped && <div style={{ ...secondary, textAlign: 'center' }}>Earlier messages are not kept.</div>}
-          <Transcript feed={feed} name={agent.name} />
+          <Transcript feed={feed} name={agent.name} busy={busy} />
           {busy && !decision && (live?.cancelling
             ? <span role="status" style={{ ...secondary, color: 'var(--accent)' }}>Stopping…</span>
             : <BusyLine key={live?.turnId} turn={id + ':' + live?.connection + ':' + live?.turnId} label={live?.delivery === 'queued' ? 'Sending' : 'Working'} />)}
         </div>
       </div>
-      <div style={{ padding: '6px clamp(12px, 3%, 30px) 12px', maxHeight: '70%', overflow: 'auto' }}>
+      <div style={{ padding: '6px clamp(12px, 3%, 30px) 12px', maxHeight: '70%', overflow: 'auto', marginBottom: empty ? 'auto' : undefined }}>
         <div style={{ ...column, containerType: 'inline-size', containerName: 'gui-composer', display: 'grid', gap: 8 }}>
           {error && feed.at(-1)?.text !== error && <div role="alert" style={{ color: 'var(--red-soft)', fontSize: 12.5 }}>{error}</div>}
           {(auth || retry) && <div style={{ ...row, ...secondary }}>
@@ -256,7 +282,12 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
           {busy && live?.cancelling && <WaitingForStop key={JSON.stringify([live.connection, live.turnId])} agent={agent} />}
           {stopped ? <GuiRecovery key={id} agent={agent} /> : <>
             {decision && <div ref={permission} role="group" tabIndex={-1} aria-label="Permission request" aria-describedby={requestDescription}
-              onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); text.current?.focus() } }}
+              onKeyDown={e => {
+                if (e.key === 'Escape') { e.stopPropagation(); text.current?.focus(); return }
+                // Digits, as in the agents' own TUIs. Never Enter: it may still be held from the composer.
+                const pick = answers[Number(e.key) - 1]
+                if (pick && !e.metaKey && !e.ctrlKey && !e.altKey && !decision.sending) { e.preventDefault(); deliverAcpAnswer(id, pick, decision.requestId) }
+              }}
               style={{ ...card, borderColor: 'var(--accent-border)', outline: 'none' }}>
               <div id={requestDescription}>
                 <div role="alert" style={{ fontWeight: 600, fontSize: 13.5 }}>
@@ -267,11 +298,11 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
               {decision.proposal === null && <div role="status" style={{ ...secondary, color: 'var(--amber)', marginTop: 6 }}>Edit too large to preview. Check it in Review changes after allowing.</div>}
               {decision.proposal && <ProposedChanges key={String(decision.requestId)} changes={decision.proposal} />}
               <div style={{ ...row, marginTop: 8 }}>
-                {decision.options.map(o => <button key={o.optionId} className={o.kind === 'allow_once' ? 'approve-btn' : o.kind.startsWith('allow') ? 'open-btn' : 'deny-btn'}
-                  style={{ ...button, whiteSpace: 'normal' }}
-                  disabled={decision.sending} onClick={() => deliverAcpAnswer(id, o.num, decision.requestId)}>{o.label}</button>)}
+                {decision.options.map((o, i) => <button key={o.optionId} className={o.kind === 'allow_once' ? 'approve-btn' : o.kind.startsWith('allow') ? 'open-btn' : 'deny-btn'}
+                  style={{ ...button, whiteSpace: 'normal' }} aria-keyshortcuts={String(i + 1)}
+                  disabled={decision.sending} onClick={() => deliverAcpAnswer(id, o.num, decision.requestId)}><Key n={i + 1} />{o.label}</button>)}
                 {!decision.options.some(o => o.kind === 'reject_once') && <button className="deny-btn" style={button} disabled={decision.sending}
-                  onClick={() => deliverAcpAnswer(id, 'deny', decision.requestId)}>Deny</button>}
+                  aria-keyshortcuts={String(decision.options.length + 1)} onClick={() => deliverAcpAnswer(id, 'deny', decision.requestId)}><Key n={decision.options.length + 1} />Deny</button>}
               </div>
             </div>}
             {queue.length > 0 && <div style={{ ...card, ...secondary, padding: '8px 10px' }}>
@@ -287,45 +318,49 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
                 <button className="open-btn" style={button} aria-label="Remove queued message" disabled={live?.sendingQueued} onClick={() => removeQueued(index)}>×</button>
               </div>)}
             </div>}
-            <div style={{ ...card, padding: 8, minWidth: 0 }}>
+            <div className="gui-composer" style={{ ...card, padding: '6px 8px 8px', borderRadius: 16, minWidth: 0 }}>
               <GuiContext agent={agent} open={contextOpen} disabled={sending || !ready} />
               <GuiInput agent={agent} field={text} sending={sending} loading={reading} onReading={setReading} onSubmit={() => void submit()}
                 onEscape={busy && !live?.cancelling ? stop : undefined} />
-              <div style={row}>
-                <button className="open-btn" style={{ ...button, padding: '4px 9px' }} aria-expanded={contextOpen} aria-label="Attach" title="Attach files, images or output"
-                  disabled={sending || !ready} onClick={() => setContextOpen(!contextOpen)}>+</button>
+              <div style={{ ...row, gap: 6 }}>
+                <button className="icon-btn" style={round} aria-expanded={contextOpen} aria-label="Attach" title="Attach files, images or output · @ for project files"
+                  disabled={sending || !ready} onClick={() => setContextOpen(!contextOpen)}>
+                  <Icon size={15} paths={['M12 5v14', 'M5 12h14']} />
+                </button>
+                {settings.map(option => <select key={option.id} aria-label={option.label || 'Model'} title={option.label || 'Model'} className="select-field gui-chip" style={select}
+                  disabled={!!decision || busy || sending || live?.changingModel} value={option.current} onChange={e => {
+                    patchGui(id, { changingModel: true })
+                    void acpModel(id, option.id, e.target.value, option.boolean).catch(err => {
+                      if (useAppStore.getState().agents.find(a => a.id === id)?.acpLive?.connection === live?.connection)
+                        patchGui(id, { error: String(err), changingModel: false })
+                    })
+                  }}>
+                  {!option.options.some(o => o.value === option.current) && <option value={option.current}>{option.current || 'Default'}</option>}
+                  {option.options.map(o => <option key={o.value} value={o.value}>{option.boolean ? option.label + ' ' + o.name.toLowerCase() : o.name}</option>)}
+                </select>)}
                 {decision && <button className="open-btn" style={button} onClick={() => permission.current?.focus()}>Review request ↑</button>}
                 {state && <span role="status" style={{ ...secondary, whiteSpace: 'nowrap' }}>{state}</span>}
                 <span style={{ flex: 1 }} />
-                <button className="open-btn" aria-pressed={changesOpen} style={button} onClick={toggleChanges}>{changesOpen ? 'Hide changes' : 'Changes'}</button>
-                {busy && <button className="deny-btn" style={button} disabled={live?.cancelling} onClick={stop}>Stop</button>}
                 {busy && agent.typeId === 'codex-app-server' && !!draft.trim() && <button className="open-btn" style={button}
                   title="Send to the running turn now" disabled={blocked || live?.turnId == null} onClick={() => void submit(true)}>Steer</button>}
-                {(!busy || !!draft.trim()) && <button className="approve-btn" aria-label={busy ? 'Queue' : 'Send'}
-                  style={{ ...button, ...row, gap: 5, opacity: disabled ? .5 : 1 }} disabled={disabled} onClick={() => void submit()}>
-                  {busy ? 'Queue' : 'Send'} <Icon size={13} paths={['M12 20V4', 'M5 11l7-7 7 7']} />
-                </button>}
+                {busy && !!draft.trim() && <button className="open-btn" style={button} title="Sends when the current turn ends"
+                  disabled={disabled} onClick={() => void submit()}>Queue</button>}
+                {busy
+                  ? <button className="icon-btn" aria-label="Stop" title="Stop (Esc)" style={{ ...round, background: 'var(--text)', color: 'var(--bg)' }}
+                    disabled={live?.cancelling} onClick={stop}><svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor"><rect width="10" height="10" rx="2" /></svg></button>
+                  : <button className="icon-btn" aria-label="Send" title="Send (Enter) · Shift+Enter for a new line"
+                    style={{ ...round, background: disabled ? 'var(--line2)' : 'var(--accent)', color: disabled ? 'var(--mut)' : '#1a1405' }}
+                    disabled={disabled} onClick={() => void submit()}><Icon size={15} stroke={2.2} paths={['M12 19V5', 'M5 12l7-7 7 7']} /></button>}
               </div>
             </div>
-            <div style={{ ...row, ...secondary, gap: 6 }}>
-              {settings.map(option => <select key={option.id} aria-label={option.label || 'Model'} title={option.label || 'Model'} className="select-field" style={select}
-                disabled={!!decision || busy || sending || live?.changingModel} value={option.current} onChange={e => {
-                  patchGui(id, { changingModel: true })
-                  void acpModel(id, option.id, e.target.value, option.boolean).catch(err => {
-                    if (useAppStore.getState().agents.find(a => a.id === id)?.acpLive?.connection === live?.connection)
-                      patchGui(id, { error: String(err), changingModel: false })
-                  })
-                }}>
-                {!option.options.some(o => o.value === option.current) && <option value={option.current}>{option.current || 'Default'}</option>}
-                {option.options.map(o => <option key={o.value} value={o.value}>{option.boolean ? option.label + ' ' + o.name.toLowerCase() : o.name}</option>)}
-              </select>)}
+            {(sandbox.active || live?.usage) && <div style={{ ...row, ...secondary, gap: 10, padding: '0 8px', fontSize: 11.5 }}>
               <span style={{ flex: 1 }} />
               {sandbox.active && <span>{sandbox.label}</span>}
               {live?.usage && <span title={live.usage.used.toLocaleString() + ' / ' + live.usage.size.toLocaleString() + ' tokens'}
                 style={{ color: live.usage.used >= live.usage.size * .9 ? 'var(--amber)' : undefined }}>
                 {Math.round(live.usage.used / live.usage.size * 100)}% context
               </span>}
-            </div>
+            </div>}
           </>}
         </div>
       </div>
