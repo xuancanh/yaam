@@ -40,6 +40,17 @@ fn generate_remote_assets() {
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
+    // remote-app.html and remote-dist/ are copied separately by
+    // `npm run build:mobile`; a shell naming a chunk that is not embedded
+    // serves the phone a blank page.
+    let shell = fs::read_to_string(Path::new(&manifest_dir).join("src/domains/remote-app.html")).unwrap_or_default();
+    for part in shell.split("/assets/").skip(1) {
+        let name = part.split(['"', '\'', ' ', '>']).next().unwrap_or_default();
+        if !entries.iter().any(|(n, _, _)| n == name) {
+            println!("cargo:warning=remote-app.html references /assets/{name}, which is not in remote-dist/assets (rerun `npm run build:mobile`)");
+        }
+    }
+
     let mut code = String::from(
         "pub fn embedded_remote_asset(name: &str) -> Option<(&'static str, &'static [u8])> {\n    match name {\n",
     );

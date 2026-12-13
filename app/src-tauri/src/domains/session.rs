@@ -19,8 +19,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 // live chunks — no desktop-webview round trip, so every screen stays in sync
 // even while the desktop UI is busy.
 
-// Bounded so a phone opening a terminal replays quickly: this is base64'd
-// over the tunnel and parsed by the phone's xterm before the screen shows.
+// Bounded so a phone opening a terminal replays quickly: the whole ring is
+// sent and parsed by the phone's xterm before the screen shows.
 const TAP_RING_CAP: usize = 128 * 1024;
 const TAP_CHANNEL_CAP: usize = 512;
 
@@ -37,7 +37,7 @@ struct SessionTap {
 /// TUI sent at startup are usually trimmed away; replayed without them, the
 /// phone painted TUI frames into its normal buffer (scrollback full of stale
 /// frames) and never saw mouse mode.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct ModeTracker {
     /// 0 ground, 1 after ESC, 2 after CSI, 3 in `CSI ?` params
     state: u8,
@@ -128,20 +128,28 @@ fn tap_backlog(tap: &SessionTap) -> Vec<u8> {
     } else {
         0
     };
-    let mut out = tap.start_modes.prefix();
+    // the skipped head can finish a mode switch the trimmed part started
+    let mut modes = tap.start_modes.clone();
+    modes.feed(tap.ring.iter().take(skip).copied());
+    let mut out = modes.prefix();
     out.extend(tap.ring.iter().skip(skip).copied());
     out
 }
 
-fn direct_inputs() -> &'static Mutex<HashMap<String, mpsc::SyncSender<Vec<u8>>>> {
-    static INPUTS: OnceLock<Mutex<HashMap<String, mpsc::SyncSender<Vec<u8>>>>> = OnceLock::new();
+/// Live PTY input queues by session id, tagged with the session generation so
+/// a late exit reaper never drops a relaunched session's entry. Each entry is
+/// a sender clone: it must go when the session does, or the input writer
+/// thread (which exits once every sender is gone) leaks.
+type DirectInputs = HashMap<String, (u64, mpsc::SyncSender<Vec<u8>>)>;
+fn direct_inputs() -> &'static Mutex<DirectInputs> {
+    static INPUTS: OnceLock<Mutex<DirectInputs>> = OnceLock::new();
     INPUTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Non-blocking direct write into a live PTY's input channel, bypassing the
 /// desktop React webview for fixed-byte remote terminal keys (Ctrl-C, Esc, etc.).
 pub(crate) fn try_write_direct(id: &str, bytes: &[u8]) -> bool {
-    let tx = direct_inputs().lock().unwrap().get(id).cloned();
+    let tx = direct_inputs().lock().unwrap().get(id).map(|(_, tx)| tx.clone());
     tx.is_some_and(|tx| tx.try_send(bytes.to_vec()).is_ok())
 }
 
@@ -496,7 +504,7 @@ impl SessionManager {
             .next_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tap_start(&id, generation);
-        direct_inputs().lock().unwrap().insert(id.clone(), input.clone());
+        direct_inputs().lock().unwrap().insert(id.clone(), (generation, input.clone()));
         {
             let mut sessions = self.sessions.lock().unwrap();
             // Reusing a live id: explicitly shut the old process down first.
@@ -575,6 +583,12 @@ impl SessionManager {
             // flip before any bookkeeping: a delayed force-kill from kill() or
             // an id-reuse replace consults this flag to stay off a recycled pid
             exited.store(true, std::sync::atomic::Ordering::Release);
+            {
+                let mut inputs = direct_inputs().lock().unwrap();
+                if inputs.get(&id_exit).is_some_and(|(g, _)| *g == generation) {
+                    inputs.remove(&id_exit);
+                }
+            }
             let mgr = app_exit.state::<SessionManager>();
             let mut sessions = mgr.sessions.lock().unwrap();
             // a stop + relaunch can reuse this id before we get here — never
@@ -1082,6 +1096,20 @@ mod tests {
         let body = &text["\x1b[?1000h\x1b[?1006h\x1b[?1049h".len()..];
         assert!(body.starts_with('\x1b') || body.starts_with("frame"), "{}", &body[..20]);
         assert!(backlog.len() <= TAP_RING_CAP + 64);
+        tap_remove(&id);
+    }
+
+    #[test]
+    fn backlog_keeps_a_mode_switch_split_by_the_trim() {
+        let id = format!("tap-split-{}", std::process::id());
+        tap_start(&id, 3);
+        tap_push(&id, 3, b"\x1b[?1049h");
+        // trims exactly the leading `ESC [`, so the ring starts at `?1049h`
+        let mut filler = b"\n".to_vec();
+        filler.resize(TAP_RING_CAP - 6, b'x');
+        tap_push(&id, 3, &filler);
+        let (backlog, _rx) = tap_subscribe(&id).unwrap();
+        assert!(backlog.starts_with(b"\x1b[?1049hxx"), "{:?}", &backlog[..16]);
         tap_remove(&id);
     }
 

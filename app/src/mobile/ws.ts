@@ -33,14 +33,11 @@ interface PendingReq<T> {
 
 const decoder = new TextDecoder()
 
-async function gunzipText(bytes: Uint8Array): Promise<string> {
+async function gunzipText(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   const ds = new DecompressionStream('gzip')
   const writer = ds.writable.getWriter()
-  const copy = new Uint8Array(bytes.byteLength)
-  copy.set(bytes)
-  const writePromise = writer.write(copy).then(() => writer.close())
-  const res = new Response(ds.readable)
-  const [text] = await Promise.all([res.text(), writePromise])
+  const writePromise = writer.write(bytes).then(() => writer.close())
+  const [text] = await Promise.all([new Response(ds.readable).text(), writePromise])
   return text
 }
 
@@ -154,41 +151,44 @@ export function wsOpen(url: string, cb: WsCallbacks): boolean {
     if (activeTerm) sendJson({ type: 'term_sub', id: activeTerm.id })
   }
 
-  // Strict FIFO queue for JSON + async gzipped frames so an uncompressed
-  // `snap_patch` text frame can never execute ahead of a preceding gzipped `snap`.
-  let rxChain: Promise<void> = Promise.resolve()
-  const enqueueJson = (work: () => Promise<string> | string) => {
-    rxChain = rxChain
-      .then(async () => {
-        if (socket !== ws) return
-        const txt = await work()
-        if (socket === ws) handleJsonMessage(txt)
-      })
-      .catch(() => {})
+  // Frames are handled strictly in arrival order. Gunzipping is async, so
+  // while one is in progress every later frame (text, gzip AND PTY bytes)
+  // queues behind it: a `snap_patch` must not land before the gzipped `snap`
+  // it patches, nor a backlog before the `term_reset` that clears for it.
+  // With nothing pending, frames are handled synchronously.
+  let queue: Promise<void> = Promise.resolve()
+  let queued = 0
+  const inOrder = (work: () => void | Promise<void>) => {
+    if (!queued) {
+      const r = work()
+      if (!r) return
+      queue = r
+    } else {
+      queue = queue.then(() => { if (socket === ws) return work() })
+    }
+    queued++
+    queue = queue.catch(() => {}).finally(() => { queued-- })
+  }
+  const handlePty = (buf: Uint8Array) => {
+    const idLen = buf[1]
+    if (buf.byteLength < 2 + idLen) return
+    const id = decoder.decode(buf.subarray(2, 2 + idLen))
+    if (activeTerm && activeTerm.id === id) activeTerm.handlers.onData(buf.subarray(2 + idLen))
   }
 
   ws.onmessage = e => {
     if (socket !== ws) return
     if (typeof e.data === 'string') {
       const raw = e.data
-      enqueueJson(() => raw)
+      inOrder(() => handleJsonMessage(raw))
       return
     }
-    if (e.data instanceof ArrayBuffer) {
-      const buf = new Uint8Array(e.data)
-      if (buf.byteLength < 2) return
-      const tag = buf[0]
-      if (tag === WS_BIN_PTY) {
-        const idLen = buf[1]
-        if (buf.byteLength < 2 + idLen) return
-        const id = decoder.decode(buf.subarray(2, 2 + idLen))
-        if (activeTerm && activeTerm.id === id) {
-          activeTerm.handlers.onData(buf.subarray(2 + idLen))
-        }
-      } else if (tag === WS_BIN_GZIP_JSON) {
-        const gz = buf.slice(1)
-        enqueueJson(() => gunzipText(gz))
-      }
+    if (!(e.data instanceof ArrayBuffer) || e.data.byteLength < 2) return
+    const buf = new Uint8Array(e.data)
+    if (buf[0] === WS_BIN_PTY) {
+      inOrder(() => handlePty(buf))
+    } else if (buf[0] === WS_BIN_GZIP_JSON) {
+      inOrder(() => gunzipText(buf.subarray(1)).then(txt => { if (socket === ws) handleJsonMessage(txt) }))
     }
   }
 

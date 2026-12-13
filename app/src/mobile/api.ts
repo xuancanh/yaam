@@ -328,11 +328,19 @@ export async function sendCommand(cmd: CommandInput): Promise<void> {
  *  the short pause keeps that case from spinning.) */
 export async function rpc<T>(kind: string, payload: string, timeoutMs = 15_000): Promise<T> {
   const id = `rpc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
-  if (wsIsOpen()) {
-    return await wsRpc<T>({ agent_id: '', text: payload, ok: false, kind, id }, id, timeoutMs)
-  }
-  await sendCommand({ kind, id, text: payload })
   const deadline = Date.now() + timeoutMs
+  // the cid makes a resend after a dropped socket a no-op on the desktop
+  const cmd: CommandInput = { kind, id, text: payload, cid: newCid() }
+  if (wsIsOpen()) {
+    try {
+      return await wsRpc<T>({ agent_id: '', ok: false, ...cmd }, id, timeoutMs)
+    } catch (e) {
+      // the socket dropped (phones drop it on every wake): the answer is
+      // keyed by device + id, so the HTTP pickup below can still collect it
+      if (!(e instanceof TypeError) || Date.now() >= deadline) throw e
+    }
+  }
+  await sendCommand(cmd)
   let first = true
   while (Date.now() < deadline) {
     if (!first) await new Promise(r => setTimeout(r, 150))

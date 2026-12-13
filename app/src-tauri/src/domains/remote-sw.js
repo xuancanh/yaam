@@ -3,10 +3,10 @@
 // /sw.js by remote.rs (hand-written, not bundled).
 //
 // Caching is deliberately narrow. Data (/api/*) is never cached: it is live
-// state from the desktop. Only the app shell (one self-contained HTML page)
-// and its icons are kept, network-first, so a launch while the desktop is
-// asleep or off the network opens the app (which says "Desktop unreachable"
-// and keeps queued messages) instead of a browser error page.
+// state from the desktop. Only the app shell (network-first), its
+// content-hashed /assets/* chunks and its icons are kept, so a launch while the
+// desktop is asleep or off the network opens the app (which says "Desktop
+// unreachable" and keeps queued messages) instead of a browser error page.
 
 const SHELL = 'yaam-shell-v3'
 const STATIC = ['/icon.png', '/icon-192.png', '/icon-maskable.png', '/apple-touch-icon.png', '/manifest.webmanifest']
@@ -19,6 +19,21 @@ self.addEventListener('activate', e => e.waitUntil((async () => {
   for (const k of await caches.keys()) if (k !== SHELL) await caches.delete(k)
   await self.clients.claim()
 })()))
+
+// Every desktop build ships new chunk hashes. When the shell changes, drop
+// cached chunks it no longer names or they pile up forever. Lazy chunks are
+// named only by the entry script, so they go too and are re-cached on use.
+async function storeShell(res) {
+  const html = await res.clone().text()
+  const cache = await caches.open(SHELL)
+  const old = await cache.match('/')
+  await cache.put('/', res)
+  if (!old || (await old.text()) === html) return
+  for (const req of await cache.keys()) {
+    const path = new URL(req.url).pathname
+    if (path.startsWith('/assets/') && !html.includes(path)) await cache.delete(req)
+  }
+}
 
 self.addEventListener('fetch', e => {
   const req = e.request
@@ -37,10 +52,7 @@ self.addEventListener('fetch', e => {
         const timer = setTimeout(() => ac.abort(), NAV_TIMEOUT_MS)
         let res
         try { res = await fetch(req, { signal: ac.signal }) } finally { clearTimeout(timer) }
-        if (res.ok) {
-          const copy = res.clone()
-          e.waitUntil(caches.open(SHELL).then(c => c.put('/', copy)).catch(() => {}))
-        }
+        if (res.ok) e.waitUntil(storeShell(res.clone()).catch(() => {}))
         return res
       } catch (err) {
         const hit = await caches.match('/')

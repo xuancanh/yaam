@@ -95,7 +95,7 @@ fn valid_command(cmd: &RemoteCommand) -> bool {
         "session_input", "session_key", "session_scroll", "session_click", "session_focus", "session_blur", "session_watch", "session_unwatch",
         "prompt_answer", "prompt_approve", "prompt_deny", "session_stop",
         "session_resume", "approve_master", "approve_chat", "workspace_switch", "rpc_fs_list",
-        "rpc_fs_read", "rpc_fs_b64", "rpc_git_status", "rpc_git_diff",
+        "rpc_fs_read", "rpc_fs_b64", "rpc_git_status", "rpc_git_diff", "rpc_gui",
     ];
     KINDS.contains(&cmd.kind.as_str())
         && cmd.kind.len() <= 32
@@ -511,14 +511,15 @@ async fn state(State(s): Shared, headers: HeaderMap, Query(q): Query<AuthQuery>)
 /// desktop answered via remote_respond; the answer is consumed on read.
 async fn rpc_result(State(s): Shared, headers: HeaderMap, Query(q): Query<AuthQuery>) -> Response {
     let gz = accepts_gzip(&headers);
-    if !check_device(&s, &q) {
+    let Some(dev) = device_id(&s, &q) else {
         return json_http_response(StatusCode::FORBIDDEN, "{\"error\":\"not paired\"}".into(), false);
-    }
+    };
+    let key = rpc_key(&dev, &q.id);
     // subscribe BEFORE the first look so an answer landing in between still wakes us
     let mut rx = s.resp_tx.subscribe();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(q.wait.min(10_000));
     loop {
-        if let Some((_, json)) = s.responses.lock().unwrap().remove(&q.id) {
+        if let Some((_, json)) = s.responses.lock().unwrap().remove(&key) {
             return json_http_response(StatusCode::OK, format!("{{\"ready\":true,\"json\":{json}}}"), gz);
         }
         if tokio::time::timeout_at(deadline, rx.changed()).await.map_or(true, |r| r.is_err()) {
@@ -527,32 +528,22 @@ async fn rpc_result(State(s): Shared, headers: HeaderMap, Query(q): Query<AuthQu
     }
 }
 
-/// Fixed-byte terminal keys safe to write directly to the PTY in Rust without
-/// bouncing through the desktop React WebView. Arrow keys are intentionally
-/// excluded because they depend on desktop xterm's DECCKM cursor mode.
+/// Signal keys written straight to the PTY, skipping the desktop WebView.
+/// Only keys whose effect does not depend on order: anything else (Enter,
+/// Tab, digits) could overtake text still on its way through the desktop.
 fn direct_key_bytes(key: &str) -> Option<&'static [u8]> {
     Some(match key {
-        "enter" => b"\r",
-        "esc" => b"\x1b",
-        "tab" => b"\t",
-        "shift+tab" => b"\x1b[Z",
-        "backspace" => b"\x7f",
         "ctrl+c" => b"\x03",
         "ctrl+d" => b"\x04",
         "ctrl+z" => b"\x1a",
-        "ctrl+l" => b"\x0c",
-        "ctrl+r" => b"\x12",
-        "ctrl+a" => b"\x01",
-        "ctrl+e" => b"\x05",
-        "pgup" => b"\x1b[5~",
-        "pgdn" => b"\x1b[6~",
-        "home" => b"\x1b[H",
-        "end" => b"\x1b[F",
-        "1" => b"1",
-        "2" => b"2",
-        "3" => b"3",
         _ => return None,
     })
+}
+
+/// A phone owns its request IDs, including across WebSocket → HTTP fallback.
+/// Length-prefix the authenticated ID so delimiters in either part are safe.
+pub(super) fn rpc_key(dev: &str, id: &str) -> String {
+    format!("{}:{dev}{id}", dev.len())
 }
 
 /// Shared command validation, device-scoped cid dedupe, and enqueue logic used
@@ -563,6 +554,9 @@ pub(super) fn enqueue_command(s: &RemoteShared, dev: &str, mut cmd: RemoteComman
     }
     // Always overwrite device_id server-side from the authenticated token.
     cmd.device_id = dev.to_string();
+    if cmd.kind.starts_with("rpc_") {
+        cmd.id = rpc_key(dev, &cmd.id);
+    }
     // Fast path: fixed-byte terminal keys bypass the desktop WebView entirely.
     if cmd.kind == "session_key" && !cmd.id.is_empty() && session_is_published(s, &cmd.id) {
         if let Some(bytes) = direct_key_bytes(&cmd.text) {
@@ -575,7 +569,7 @@ pub(super) fn enqueue_command(s: &RemoteShared, dev: &str, mut cmd: RemoteComman
     // retries with the same cid cannot both slip past the dedupe check.
     let mut commands = s.commands.lock().unwrap();
     if !cmd.cid.is_empty() {
-        let scoped_cid = format!("{dev}:{}", cmd.cid);
+        let scoped_cid = rpc_key(dev, &cmd.cid);
         let mut recent = s.recent_cids.lock().unwrap();
         if recent.contains(&scoped_cid) {
             return Ok(true);
@@ -711,6 +705,80 @@ fn upload_ext(body: &[u8]) -> Option<&'static str> {
     sniffed
 }
 
+fn read_attachment(dir: &std::path::Path, path: &str) -> Result<serde_json::Value, String> {
+    use std::io::Read;
+    const INVALID: &str = "Phone photo unavailable. Attach it again.";
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let file = std::path::Path::new(path);
+    let name = file.file_name().and_then(|x| x.to_str()).ok_or(INVALID)?;
+    if dir.join(name).as_os_str() != file.as_os_str() || !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(INVALID.into());
+    }
+    let (stem, ext) = name.strip_prefix("phone-").and_then(|s| s.rsplit_once('.')).ok_or(INVALID)?;
+    let (timestamp, token) = stem.split_once('-').ok_or(INVALID)?;
+    let issued = timestamp.parse::<u64>().map_err(|_| INVALID)?;
+    let now = now_ms();
+    if issued > now || now - issued > 24 * 60 * 60 * 1000 || token.len() != 12
+        || !token.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        || !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err(INVALID.into());
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let source = opts.open(file).map_err(|_| INVALID)?;
+    let meta = source.metadata().map_err(|_| INVALID)?;
+    if !meta.is_file() { return Err(INVALID.into()); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 { return Err(INVALID.into()); }
+    }
+    let mut bytes = Vec::new();
+    source.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|_| INVALID)?;
+    if bytes.len() as u64 > LIMIT { return Err("Keep photos under 4 MiB combined.".into()); }
+    if upload_ext(&bytes) != Some(ext) { return Err(INVALID.into()); }
+    let mime = match ext {
+        "png" => "image/png", "jpg" => "image/jpeg", "webp" => "image/webp",
+        _ => return Err("Choose a JPEG, PNG or WebP photo.".into()),
+    };
+    Ok(serde_json::json!({"mime": mime, "data": B64.encode(bytes)}))
+}
+
+#[tauri::command]
+pub async fn remote_attachment(path: String) -> Result<serde_json::Value, String> {
+    tokio::task::spawn_blocking(move || read_attachment(&uploads_dir(), &path))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[test]
+fn attachment_requires_fresh_local_upload() {
+    let dir = std::env::temp_dir().join(rand_token(24).unwrap());
+    std::fs::create_dir(&dir).unwrap();
+    let name = format!("phone-{}-t_Ab7-s2d100.jpg", now_ms());
+    let path = dir.join(&name);
+    let read = |p: &std::path::Path| read_attachment(&dir, p.to_str().unwrap());
+    std::fs::write(&path, [255, 216, 255]).unwrap();
+    assert_eq!(read(&path).unwrap()["mime"], "image/jpeg");
+    assert!(read(&dir.join("sub/..").join(&name)).is_err());
+    let expired = dir.join("phone-1-t_Ab7-s2d100.jpg");
+    std::fs::copy(&path, &expired).unwrap();
+    assert!(read(&expired).is_err());
+    std::fs::write(&path, b"GIF89a").unwrap();
+    assert!(read(&path).is_err());
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&expired, &path).unwrap();
+        assert!(read(&path).is_err());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn prune_uploads(dir: &std::path::Path, keep: usize) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = rd
@@ -748,8 +816,22 @@ async fn upload(State(s): Shared, Query(q): Query<AuthQuery>, body: Bytes) -> (S
     let written = tokio::task::spawn_blocking({
         let (dir, path) = (dir.clone(), path.clone());
         move || -> std::io::Result<()> {
-            std::fs::create_dir_all(&dir)?;
-            std::fs::write(&path, &body)?;
+            use std::io::Write;
+            let mut dirs = std::fs::DirBuilder::new();
+            dirs.recursive(true);
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+                dirs.mode(0o700);
+                options.mode(0o600);
+            }
+            dirs.create(&dir)?;
+            if !dir.symlink_metadata()?.is_dir() {
+                return Err(std::io::Error::other("Invalid upload directory"));
+            }
+            options.open(&path)?.write_all(&body)?;
             prune_uploads(&dir, MAX_UPLOADS_KEPT);
             Ok(())
         }
@@ -948,13 +1030,20 @@ async fn remote_asset(Path(name): Path<String>, headers: HeaderMap) -> Response 
         return StatusCode::NOT_FOUND.into_response();
     };
     if accepts_gzip(&headers) && raw.len() > 512 {
-        static GZ_CACHE: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
+        // Compress each immutable asset once, outside the lock, and share the
+        // bytes across responses without copying.
+        static GZ_CACHE: OnceLock<Mutex<HashMap<String, axum::body::Bytes>>> = OnceLock::new();
         let cache = GZ_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let gz = {
-            let mut map = cache.lock().unwrap();
-            map.entry(name)
-                .or_insert_with(|| gzip_bytes(raw, Compression::default()).unwrap_or_default())
-                .clone()
+        let cached = cache.lock().unwrap().get(&name).cloned();
+        let gz = match cached {
+            Some(gz) => gz,
+            None => {
+                let gz = axum::body::Bytes::from(
+                    tokio::task::spawn_blocking(move || gzip_bytes(raw, Compression::default()).unwrap_or_default())
+                        .await.unwrap_or_default());
+                cache.lock().unwrap().insert(name, gz.clone());
+                gz
+            }
         };
         if !gz.is_empty() && gz.len() < raw.len() {
             return Response::builder()
@@ -1193,20 +1282,22 @@ fn diff_snapshot_sections(
 // Tokio's blocking pool so 5 Hz streaming publishes never stutter desktop UI.
 #[tauri::command(async)]
 pub fn remote_publish(state: tauri::State<'_, RemoteManager>, json: String) {
+    // Publishes run on the blocking pool and can overlap. Holding the section
+    // lock across diff and version bump keeps patches and versions in order.
+    let mut sections = state.shared.snap_sections.lock().unwrap();
     {
         let snap = state.shared.snapshot.lock().unwrap();
-        // most store changes don't touch what the phone sees — an identical
+        // most store changes don't touch what the phone sees: an identical
         // snapshot must not wake every stream and re-render every phone
         if **snap == json {
             return;
         }
     }
-    let prev_sections = state.shared.snap_sections.lock().unwrap().clone();
-    let (sessions, next_sections, patch_json) = diff_snapshot_sections(&json, &prev_sections);
+    let (sessions, next_sections, patch_json) = diff_snapshot_sections(&json, &sections);
     let next_ver = state.shared.snap_tx.borrow().wrapping_add(1);
     *state.shared.snapshot.lock().unwrap() = Arc::new(json);
     *state.shared.published_sessions.lock().unwrap() = sessions;
-    *state.shared.snap_sections.lock().unwrap() = next_sections;
+    *sections = next_sections;
     *state.shared.last_patch.lock().unwrap() = (next_ver, Arc::new(patch_json));
     state.shared.snap_tx.send_replace(next_ver);
 }
@@ -1267,7 +1358,11 @@ pub fn remote_deny_pair(state: tauri::State<'_, RemoteManager>, device_id: Strin
 // rpc answers (file reads, diffs) can be several MB
 #[tauri::command(async)]
 pub fn remote_respond(state: tauri::State<'_, RemoteManager>, id: String, json: String) {
-    let mut map = state.shared.responses.lock().unwrap();
+    store_response(&state.shared, id, json);
+}
+
+fn store_response(shared: &RemoteShared, id: String, json: String) {
+    let mut map = shared.responses.lock().unwrap();
     let json = if json.len() > MAX_RESPONSE_TOTAL_BYTES {
         "{\"error\":\"remote response too large\"}".to_string()
     } else {
@@ -1288,7 +1383,7 @@ pub fn remote_respond(state: tauri::State<'_, RemoteManager>, id: String, json: 
     }
     map.insert(id, (now_ms(), json));
     drop(map);
-    state.shared.resp_tx.send_modify(|v| *v = v.wrapping_add(1));
+    shared.resp_tx.send_modify(|v| *v = v.wrapping_add(1));
 }
 
 /// Hydrate the paired-device set (frontend persists it in settings); anything
@@ -1329,7 +1424,7 @@ pub struct PushRequest {
     pub body: String,
     /// same tag replaces the earlier notification on the phone
     pub tag: String,
-    /// what tapping opens: "session:<id>", "task:<id>", "chat:<id>", "master", "inbox"
+    /// what tapping opens: "gui:[workspace,id]", "session:<id>", "task:<id>", "chat:<id>", "master", "inbox"
     pub open: String,
 }
 
@@ -1518,9 +1613,98 @@ mod tests {
         assert_eq!(body.0["link"], true);
     }
 
+    #[tokio::test]
+    async fn paired_gui_socket_distinguishes_queue_ack_from_desktop_reply() {
+        use futures_util::SinkExt;
+        use serde_json::{json, Value};
+        use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+        let s = shared_with("current");
+        s.devices.lock().unwrap().insert(
+            "dev1".into(),
+            PairedDevice { id: "dev1".into(), name: "phone".into(), token: "devtok".into(), at: 1 },
+        );
+        let snapshot = json!({"sessions": [{"id": "s", "gui": {"ready": true}}]});
+        *s.snapshot.lock().unwrap() = Arc::new(snapshot.to_string());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/api/ws?t=current", listener.local_addr().unwrap());
+        let app = router(s.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            assert!(connect_async(url.as_str()).await.is_err());
+            let (mut ws, _) = connect_async(format!("{url}&d=devtok")).await.unwrap();
+            let decode = |m: Message| serde_json::from_str::<Value>(m.to_text().unwrap()).unwrap();
+            assert_eq!(decode(ws.next().await.unwrap().unwrap()), json!({"type": "snap", "data": snapshot}));
+            let body = json!({"workspace": "w", "id": "s", "connection": "p", "turnId": 3,
+                              "action": "steer", "text": "Keep the migration"});
+            let frame = json!({"type": "cmd", "reqId": "req", "cmd": {
+                "kind": "rpc_gui", "id": "rpc-1", "text": body.to_string(), "device_id": "spoof"
+            }});
+            ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+            let ack = decode(ws.next().await.unwrap().unwrap());
+            assert_eq!(ack, json!({"type": "cmd_ack", "reqId": "req", "ok": true, "duplicate": false}));
+            let command = s.commands.lock().unwrap().pop().unwrap();
+            assert_eq!(command.device_id, "dev1");
+            assert_eq!(command.text, body.to_string());
+            let answer = json!({"error": "Turn changed"});
+            store_response(&s, command.id, answer.to_string());
+            let reply = decode(ws.next().await.unwrap().unwrap());
+            assert_eq!(reply, json!({"type": "rpc_res", "id": "rpc-1", "json": answer}));
+            s.devices.lock().unwrap().clear();
+            s.auth_tx.send_modify(|v| *v += 1);
+            assert!(matches!(ws.next().await, None | Some(Err(_)) | Some(Ok(Message::Close(_)))));
+        }).await.expect("GUI socket did not complete");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn paired_phones_with_matching_gui_ids_receive_only_their_own_reply() {
+        use futures_util::SinkExt;
+        use serde_json::{json, Value};
+        use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+        let shared = shared_with("current");
+        *shared.snapshot.lock().unwrap() = Arc::new("{}".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/api/ws?t=current", listener.local_addr().unwrap());
+        let app = router(shared.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut phones = vec![];
+            let decode = |m: Message| serde_json::from_str::<Value>(m.to_text().unwrap()).unwrap();
+            for name in ["one", "two"] {
+                shared.devices.lock().unwrap().insert(name.into(), PairedDevice {
+                    id: name.into(), name: name.into(), token: format!("token-{name}"), at: 1,
+                });
+                let (mut ws, _) = connect_async(format!("{url}&d=token-{name}")).await.unwrap();
+                assert_eq!(decode(ws.next().await.unwrap().unwrap())["type"], "snap");
+                let frame = json!({"type": "cmd", "reqId": "same", "cmd": {
+                    "kind": "rpc_gui", "id": "shared", "cid": "retry", "text": "{}"
+                }});
+                for duplicate in [false, true] {
+                    ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+                    let ack = decode(ws.next().await.unwrap().unwrap());
+                    assert_eq!(ack["duplicate"], duplicate);
+                }
+                phones.push((name, ws));
+            }
+            let commands = std::mem::take(&mut *shared.commands.lock().unwrap());
+            assert_eq!(commands.len(), 2);
+            assert_ne!(commands[0].id, commands[1].id);
+            for cmd in commands.into_iter().rev() {
+                store_response(&shared, cmd.id, json!({"target": cmd.device_id}).to_string());
+            }
+            for (name, mut ws) in phones {
+                let reply = decode(ws.next().await.unwrap().unwrap());
+                assert_eq!(reply, json!({"type":"rpc_res","id":"shared","json":{"target":name}}));
+            }
+        }).await.expect("Both phones must receive a reply");
+        server.abort();
+    }
+
     #[test]
-    fn mobile_chat_reply_and_rating_commands_are_allowed() {
-        for kind in ["chat_reply", "chat_rate"] {
+    fn mobile_chat_and_gui_commands_are_allowed() {
+        for kind in ["chat_reply", "chat_rate", "rpc_gui"] {
             assert!(valid_command(&RemoteCommand {
                 kind: kind.into(),
                 id: "message-1".into(),
@@ -1720,13 +1904,22 @@ mod tests {
             let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
             (status, String::from_utf8(bytes.to_vec()).unwrap())
         };
-        s.responses.lock().unwrap().insert("req1".into(), (now_ms(), "{\"entries\":[]}".into()));
+        s.responses.lock().unwrap().insert(rpc_key("dev1", "req1"), (now_ms(), "{\"entries\":[]}".into()));
         // wrong device token → 403, answer NOT consumed
         let mut q403 = q("base", "guess", "");
         q403.id = "req1".into();
         let (code, _) = read_body(rpc_result(State(s.clone()), HeaderMap::new(), Query(q403)).await).await;
         assert_eq!(code, StatusCode::FORBIDDEN);
-        assert!(s.responses.lock().unwrap().contains_key("req1"));
+        assert!(s.responses.lock().unwrap().contains_key(&rpc_key("dev1", "req1")));
+        // A second paired phone cannot consume a reply during HTTP fallback.
+        s.devices.lock().unwrap().insert(
+            "dev2".into(),
+            PairedDevice { id: "dev2".into(), name: "tablet".into(), token: "tablet-token".into(), at: 1 },
+        );
+        let mut other = q("base", "tablet-token", "");
+        other.id = "req1".into();
+        let (_, body) = read_body(rpc_result(State(s.clone()), HeaderMap::new(), Query(other)).await).await;
+        assert!(body.contains("\"ready\":false"));
         // paired device reads it once
         let mut qok = q("base", "devtok", "");
         qok.id = "req1".into();
@@ -1753,7 +1946,7 @@ mod tests {
         let s2 = s.clone();
         let answer = tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            s2.responses.lock().unwrap().insert("req2".into(), (now_ms(), "{\"ok\":1}".into()));
+            s2.responses.lock().unwrap().insert(rpc_key("dev1", "req2"), (now_ms(), "{\"ok\":1}".into()));
             s2.resp_tx.send_modify(|v| *v += 1);
         });
         let started = std::time::Instant::now();

@@ -19,7 +19,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 
 use super::remote::{
-    device_id, device_valid, enqueue_command, gzip_bytes, now_ms, session_is_published, AuthQuery,
+    device_id, device_valid, enqueue_command, gzip_bytes, now_ms, rpc_key, session_is_published, AuthQuery,
     RemoteCommand, RemoteShared, Shared, MAX_RESPONSES,
 };
 
@@ -43,6 +43,10 @@ pub(super) fn encode_ws_pty_frame(id: &str, bytes: &[u8]) -> WsMessage {
     out.extend_from_slice(&id_b[..id_len]);
     out.extend_from_slice(bytes);
     WsMessage::Binary(Bytes::from(out))
+}
+
+fn term_event(kind: &str, id: &str) -> WsMessage {
+    WsMessage::Text(serde_json::json!({ "type": kind, "id": id }).to_string().into())
 }
 
 pub(super) fn encode_ws_json_frame(json: String, use_gzip: bool) -> WsMessage {
@@ -134,13 +138,18 @@ async fn handle_ws(
     }
 
     let mut term_sub: Option<(String, BroadcastStream<Vec<u8>>)> = None;
+    // A terminal waiting to be (re)attached: set on `term_sub`, on a full
+    // outbox and on a lagged broadcast. It attaches only once the outbox has
+    // room for the reset + backlog pair, so neither frame is silently dropped
+    // and the reader never blocks on a slow link.
+    let mut resync: Option<String> = None;
     let mut pending_rpcs: HashSet<String> = HashSet::new();
     let mut ping_iv = tokio::time::interval(WS_PING_EVERY);
     ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping_iv.reset();
     let mut missed_pongs: u8 = 0;
 
-    loop {
+    'conn: loop {
         let next_term = async {
             match term_sub.as_mut() {
                 Some((_, rx)) => Some(rx.next().await),
@@ -186,7 +195,7 @@ async fn handle_ws(
                     {
                         let mut map = s.responses.lock().unwrap();
                         pending_rpcs.retain(|id| {
-                            if let Some((_, json)) = map.remove(id) {
+                            if let Some((_, json)) = map.remove(&rpc_key(&dev_id, id)) {
                                 ready.push((id.clone(), json));
                                 false
                             } else {
@@ -198,55 +207,47 @@ async fn handle_ws(
                         let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".into());
                         let msg = format!("{{\"type\":\"rpc_res\",\"id\":{id_json},\"json\":{json}}}");
                         if out_tx.send(encode_ws_json_frame(msg, use_gzip)).await.is_err() {
-                            writer.abort();
-                            return;
+                            break 'conn;
                         }
                     }
                 }
             }
+            permits = out_tx.reserve_many(2), if resync.is_some() => {
+                let Ok(mut permits) = permits else { break };
+                let Some(id) = resync.take() else { continue };
+                let (Some(first), Some(second)) = (permits.next(), permits.next()) else { continue };
+                match crate::domains::session::tap_subscribe(&id) {
+                    Some((backlog, rx)) => {
+                        first.send(term_event("term_reset", &id));
+                        if !backlog.is_empty() {
+                            second.send(encode_ws_pty_frame(&id, &backlog));
+                        }
+                        term_sub = Some((id, BroadcastStream::new(rx)));
+                    }
+                    None => first.send(term_event("term_closed", &id)),
+                }
+            }
             Some(item) = next_term => {
-                let term_id = term_sub.as_ref().map(|(id, _)| id.clone()).unwrap_or_default();
                 match item {
                     Some(Ok(bytes)) => {
-                        match out_tx.try_send(encode_ws_pty_frame(&term_id, &bytes)) {
+                        let Some((term_id, _)) = term_sub.as_ref() else { continue };
+                        match out_tx.try_send(encode_ws_pty_frame(term_id, &bytes)) {
                             Ok(()) => {}
+                            // Slow link: pause the stream and resync onto a fresh
+                            // ring backlog once the outbox drains, instead of
+                            // blocking ws_rx or skipping mid-escape-sequence bytes.
                             Err(mpsc::error::TrySendError::Full(_)) => {
-                                // Slow link: resync onto a fresh ring backlog instead of
-                                // blocking ws_rx or skipping mid-escape-sequence bytes.
-                                if let Some((backlog, rx)) = crate::domains::session::tap_subscribe(&term_id) {
-                                    let reset = serde_json::json!({ "type": "term_reset", "id": term_id }).to_string();
-                                    let _ = out_tx.try_send(WsMessage::Text(reset.into()));
-                                    if !backlog.is_empty() {
-                                        let _ = out_tx.try_send(encode_ws_pty_frame(&term_id, &backlog));
-                                    }
-                                    term_sub = Some((term_id, BroadcastStream::new(rx)));
-                                }
+                                resync = term_sub.take().map(|(id, _)| id);
                             }
                             Err(mpsc::error::TrySendError::Closed(_)) => break,
                         }
                     }
-                    Some(Err(_)) => {
-                        // Broadcast lagged: transparently re-subscribe onto a
-                        // fresh ring backlog instead of dropping the WebSocket.
-                        if let Some((backlog, rx)) = crate::domains::session::tap_subscribe(&term_id) {
-                            let reset = serde_json::json!({ "type": "term_reset", "id": term_id }).to_string();
-                            if out_tx.send(WsMessage::Text(reset.into())).await.is_err() {
-                                break;
-                            }
-                            if !backlog.is_empty() && out_tx.send(encode_ws_pty_frame(&term_id, &backlog)).await.is_err() {
-                                break;
-                            }
-                            term_sub = Some((term_id, BroadcastStream::new(rx)));
-                        } else {
-                            let closed = serde_json::json!({ "type": "term_closed", "id": term_id }).to_string();
-                            let _ = out_tx.try_send(WsMessage::Text(closed.into()));
-                            term_sub = None;
-                        }
-                    }
+                    // Lagged broadcast: the same resync, never a dropped socket.
+                    Some(Err(_)) => resync = term_sub.take().map(|(id, _)| id),
                     None => {
-                        let closed = serde_json::json!({ "type": "term_closed", "id": term_id }).to_string();
-                        let _ = out_tx.try_send(WsMessage::Text(closed.into()));
-                        term_sub = None;
+                        if let Some((id, _)) = term_sub.take() {
+                            let _ = out_tx.try_send(term_event("term_closed", &id));
+                        }
                     }
                 }
             }
@@ -257,88 +258,73 @@ async fn handle_ws(
                     break;
                 }
                 missed_pongs = missed_pongs.saturating_add(1);
-                if out_tx.try_send(WsMessage::Ping(Bytes::new())).is_err() {
+                // A full outbox is a slow link, not a dead one: skip this beat
+                // (the writer's own timeout catches a stalled socket).
+                if let Err(mpsc::error::TrySendError::Closed(_)) = out_tx.try_send(WsMessage::Ping(Bytes::new())) {
                     break;
                 }
+                // Browsers do not surface protocol pings: this is the phone's heartbeat.
                 let _ = out_tx.try_send(WsMessage::Text("{\"type\":\"pong\"}".into()));
             }
             incoming = futures_util::StreamExt::next(&mut ws_rx) => {
-                match incoming {
-                    Some(Ok(WsMessage::Text(txt))) => {
+                let txt = match incoming {
+                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(msg)) => {
                         missed_pongs = 0;
                         s.last_seen.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-                        let Ok(msg) = serde_json::from_str::<WsClientMsg>(&txt) else { continue };
-                        match msg {
-                            WsClientMsg::Cmd { req_id, cmd } => {
-                                let is_rpc = cmd.kind.starts_with("rpc_");
-                                let rpc_id = cmd.id.clone();
-                                let ack = match enqueue_command(&s, &dev_id, cmd) {
-                                    Ok(dup) => {
-                                        if is_rpc && !rpc_id.is_empty() {
-                                            if pending_rpcs.len() >= MAX_RESPONSES {
-                                                pending_rpcs.clear();
-                                            }
-                                            pending_rpcs.insert(rpc_id);
-                                        }
-                                        serde_json::json!({ "type": "cmd_ack", "reqId": req_id, "ok": true, "duplicate": dup })
+                        // tungstenite answers protocol pings itself
+                        let WsMessage::Text(txt) = msg else { continue };
+                        txt
+                    }
+                };
+                let Ok(msg) = serde_json::from_str::<WsClientMsg>(&txt) else { continue };
+                match msg {
+                    WsClientMsg::Cmd { req_id, cmd } => {
+                        let is_rpc = cmd.kind.starts_with("rpc_");
+                        let rpc_id = cmd.id.clone();
+                        let ack = match enqueue_command(&s, &dev_id, cmd) {
+                            Ok(dup) => {
+                                if is_rpc && !rpc_id.is_empty() {
+                                    if pending_rpcs.len() >= MAX_RESPONSES {
+                                        pending_rpcs.clear();
                                     }
-                                    Err((code, err)) => {
-                                        serde_json::json!({ "type": "cmd_ack", "reqId": req_id, "ok": false, "status": code.as_u16(), "error": err })
-                                    }
-                                };
-                                if !req_id.is_empty() && out_tx.send(WsMessage::Text(ack.to_string().into())).await.is_err() {
-                                    break;
+                                    pending_rpcs.insert(rpc_id);
                                 }
+                                serde_json::json!({ "type": "cmd_ack", "reqId": req_id, "ok": true, "duplicate": dup })
                             }
-                            WsClientMsg::TermSub { id } => {
-                                if !id.is_empty() && session_is_published(&s, &id) {
-                                    if let Some((backlog, rx)) = crate::domains::session::tap_subscribe(&id) {
-                                        let reset = serde_json::json!({ "type": "term_reset", "id": id }).to_string();
-                                        if out_tx.send(WsMessage::Text(reset.into())).await.is_err() {
-                                            break;
-                                        }
-                                        if !backlog.is_empty() && out_tx.send(encode_ws_pty_frame(&id, &backlog)).await.is_err() {
-                                            break;
-                                        }
-                                        term_sub = Some((id, BroadcastStream::new(rx)));
-                                        continue;
-                                    }
-                                }
-                                term_sub = None;
-                                let closed = serde_json::json!({ "type": "term_closed", "id": id }).to_string();
-                                if out_tx.send(WsMessage::Text(closed.into())).await.is_err() {
-                                    break;
-                                }
+                            Err((code, err)) => {
+                                serde_json::json!({ "type": "cmd_ack", "reqId": req_id, "ok": false, "status": code.as_u16(), "error": err })
                             }
-                            WsClientMsg::TermUnsub => {
-                                term_sub = None;
-                            }
-                            WsClientMsg::Presence { v } => {
-                                let mut seen = s.visible_at.lock().unwrap();
-                                if v == 1 { seen.insert(dev_id.clone(), now_ms()); }
-                                else { seen.remove(&dev_id); }
-                            }
-                            WsClientMsg::Ping => {
-                                if out_tx.send(WsMessage::Text("{\"type\":\"pong\"}".into())).await.is_err() {
-                                    break;
-                                }
+                        };
+                        if !req_id.is_empty() && out_tx.send(WsMessage::Text(ack.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    WsClientMsg::TermSub { id } => {
+                        term_sub = None;
+                        if !id.is_empty() && session_is_published(&s, &id) {
+                            resync = Some(id);
+                        } else {
+                            resync = None;
+                            if out_tx.send(term_event("term_closed", &id)).await.is_err() {
+                                break;
                             }
                         }
                     }
-                    Some(Ok(WsMessage::Ping(p))) => {
-                        missed_pongs = 0;
-                        s.last_seen.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-                        if out_tx.try_send(WsMessage::Pong(p)).is_err() { break; }
+                    WsClientMsg::TermUnsub => {
+                        term_sub = None;
+                        resync = None;
                     }
-                    Some(Ok(WsMessage::Pong(_))) => {
-                        missed_pongs = 0;
-                        s.last_seen.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+                    WsClientMsg::Presence { v } => {
+                        let mut seen = s.visible_at.lock().unwrap();
+                        if v == 1 { seen.insert(dev_id.clone(), now_ms()); }
+                        else { seen.remove(&dev_id); }
                     }
-                    Some(Ok(WsMessage::Binary(_))) => {
-                        missed_pongs = 0;
-                        s.last_seen.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+                    WsClientMsg::Ping => {
+                        if out_tx.send(WsMessage::Text("{\"type\":\"pong\"}".into())).await.is_err() {
+                            break;
+                        }
                     }
-                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
                 }
             }
         }

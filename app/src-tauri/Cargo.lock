@@ -117,6 +117,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "tokio-stream",
+ "tokio-tungstenite",
  "tower",
 ]
 
