@@ -294,6 +294,7 @@ fn reader_loop(
     generation: i64,
     cwd: String,
     mut servers: Vec<Value>,
+    approval: Option<String>,
 ) {
     let emit = |connection: &str, payload: Value| emit_event(&app, &agent, connection, payload);
     let mgr = app.state::<AcpManager>();
@@ -398,7 +399,7 @@ fn reader_loop(
                     let _ = writer.send(rpc("initialized", None, json!({})));
                     let _ = writer.send(rpc("model/list", Some(ID_MODELS), json!({})));
                     let _ = writer.send(codex::skills_request(ID_SKILLS, &cwd));
-                    let _ = writer.send(codex::thread(&cwd, handle.resume.as_deref()));
+                    let _ = writer.send(codex::thread(&cwd, handle.resume.as_deref(), approval.as_deref()));
                     handle.can_resume = handle.resume.is_some();
                     continue;
                 }
@@ -1159,7 +1160,9 @@ pub fn acp_start(
     resume: Option<String>,
     codex: Option<bool>,
     mcp_servers: Option<Vec<Value>>,
+    approval: Option<String>,
 ) -> Result<(), String> {
+    let approval = approval.filter(|a| matches!(a.as_str(), "safe" | "edits" | "full"));
     let codex = codex.unwrap_or(false);
     let servers = mcp_servers.unwrap_or_default();
     if codex && !servers.is_empty() {
@@ -1272,7 +1275,7 @@ pub fn acp_start(
     {
         let app = app.clone();
         let agent = agent.clone();
-        std::thread::spawn(move || reader_loop(app, agent, stdout, generation, cwd, servers));
+        std::thread::spawn(move || reader_loop(app, agent, stdout, generation, cwd, servers, approval));
     }
     // reaper: the frontend's whole exit pipeline listens for session-exit
     std::thread::spawn(move || {

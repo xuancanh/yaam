@@ -20,5 +20,6 @@ export async function startGuiAgent(port: SessionProcessPort, agent: Agent, cwd:
   if (codex && mcpServers?.length) throw new Error('Direct Codex uses its own MCP configuration.')
   await port.acpStart(agent.id, launch, cwd, shell, {
     connection, ...(codex && { codex }), ...(resume && { resume }), ...(mcpServers?.length && { mcpServers }),
+    ...(codex && agent.acpLive?.bootApproval && { approval: agent.acpLive.bootApproval }),
   })
 }

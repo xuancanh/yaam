@@ -45,7 +45,7 @@ export async function guiInstall(executable: string, shell: string): Promise<voi
 }
 
 /** Spawn an ACP agent for a session and run the handshake. */
-export async function acpStart(agent: string, command: string, cwd: string, shell?: string, options?: { connection: string; resume?: string; codex?: boolean; mcpServers?: GuiMcpServer[] }): Promise<void> {
+export async function acpStart(agent: string, command: string, cwd: string, shell?: string, options?: { connection: string; resume?: string; codex?: boolean; mcpServers?: GuiMcpServer[]; approval?: 'safe' | 'edits' | 'full' }): Promise<void> {
   if (!isTauri) throw new Error('ACP sessions require the desktop app')
   await invoke('acp_start', { agent, command, cwd, shell: shell || null, ...options })
 }

@@ -32,10 +32,11 @@ function templatePrompt(tpl: AgentTemplate, task?: string, contract?: string): s
 
 /** How to launch a template. A GUI agent type starts its protocol command and
  * takes the prompt as its first message; approvals then come from the GUI. */
-export function templateLaunch(tpl: AgentTemplate, type: AgentType | undefined, task?: string, contract?: string): { command: string; guiPrompt?: string } {
+export function templateLaunch(tpl: AgentTemplate, type: AgentType | undefined, task?: string, contract?: string): { command: string; guiPrompt?: string; guiModel?: string; guiApproval?: AgentTemplate['approval'] } {
   if (!type?.acp) return { command: buildTemplateCommand(tpl, type, task, contract) }
   const prompt = templatePrompt(tpl, task, contract)
-  return { command: type.model.trim(), guiPrompt: [tpl.systemPrompt.trim(), prompt].filter(Boolean).join('\n\n') }
+  return { command: type.model.trim(), guiPrompt: [tpl.systemPrompt.trim(), prompt].filter(Boolean).join('\n\n'),
+    ...(tpl.model?.trim() && { guiModel: tpl.model.trim() }), ...(tpl.approval && { guiApproval: tpl.approval }) }
 }
 
 export function buildTemplateCommand(tpl: AgentTemplate, type: AgentType | undefined, task?: string, contract?: string): string {

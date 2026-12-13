@@ -70,13 +70,13 @@ function TemplateEditor({ tpl, onClose }: { tpl: AgentTemplate; onClose: () => v
               <option value="interactive">Interactive — stays open</option>
             </select>
           </DialogField>
-          {!gui && <DialogField label="APPROVALS" hint={APPROVALS.find(a => a.id === tpl.approval)?.hint}>
+          {<DialogField label="APPROVALS" hint={gui ? 'set through the agent’s mode once it connects' : APPROVALS.find(a => a.id === tpl.approval)?.hint}>
             <select value={tpl.approval} onChange={e => upd({ approval: e.target.value as TemplateApproval })} className="select-field" style={FIELD_STYLE}>
               {APPROVALS.map(a => <option key={a.id} value={a.id} title={a.hint}>{a.label}</option>)}
             </select>
           </DialogField>}
-          {!gui && <DialogField label="MODEL" hint="passed as --model / -m">
-            <input value={tpl.model} onChange={e => upd({ model: e.target.value })} placeholder="CLI default" style={FIELD_STYLE} />
+          {<DialogField label="MODEL" hint={gui ? 'matched against the agent’s models once it connects' : 'passed as --model / -m'}>
+            <input value={tpl.model} onChange={e => upd({ model: e.target.value })} placeholder={gui ? 'Agent default' : 'CLI default'} style={FIELD_STYLE} />
           </DialogField>}
         </DialogGrid>
 
@@ -221,7 +221,7 @@ function TemplateCard({ tpl, onEdit }: { tpl: AgentTemplate; onEdit: () => void 
         <span className="mono">{type?.name ?? tpl.typeId}</span>
         {tpl.model && !type?.acp && <><span style={{ color: 'var(--faint)' }}>·</span><span className="mono">{tpl.model}</span></>}
         <span style={{ color: 'var(--faint)' }}>·</span>
-        <span>{type?.acp ? 'GUI · approvals in the pane' : APPROVALS.find(a => a.id === tpl.approval)?.label}</span>
+        <span>{(type?.acp ? 'GUI · ' : '') + (APPROVALS.find(a => a.id === tpl.approval)?.label ?? '')}</span>
         {tpl.sandbox && <><span style={{ color: 'var(--faint)' }}>·</span><span title={`OS write sandbox${tpl.sandbox.denyNetwork ? ' · network denied' : ''}`}>sandboxed{tpl.sandbox.denyNetwork ? ' · no net' : ''}</span></>}
       </div>
       {promptPreview && (

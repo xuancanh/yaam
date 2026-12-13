@@ -13,6 +13,8 @@ describe('templateLaunch', () => {
     expect(templateLaunch(tpl, type, 'the build', 'Criteria: green')).toEqual({
       command: 'codex app-server',
       guiPrompt: 'Be brief\n\nDo the build\n\nCriteria: green',
+      guiModel: 'o3',
+      guiApproval: 'full',
     })
   })
 

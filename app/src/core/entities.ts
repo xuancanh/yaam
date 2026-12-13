@@ -137,6 +137,9 @@ export interface SessionRuntimeState {
     usage?: { used: number; size: number; lastRequest: boolean }
     /** Background shells, monitors and tasks the agent reported (Claude Code). */
     tasks?: GuiTask[]
+    /** template settings applied when the agent connects, then cleared */
+    bootModel?: string
+    bootApproval?: 'safe' | 'edits' | 'full'
     /** Questions the agent is waiting on (Claude's AskUserQuestion, Codex request_user_input). */
     questions?: GuiQuestion[]
     /** Codex goal mode: the objective it works toward across turns. */

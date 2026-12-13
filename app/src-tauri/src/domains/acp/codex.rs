@@ -41,8 +41,15 @@ pub(super) fn initialize() -> String {
     )
 }
 
-pub(super) fn thread(cwd: &str, resume: Option<&str>) -> String {
-    let mut params = json!({"cwd":cwd,"approvalPolicy":"on-request","sandbox":"workspace-write"});
+/// A template's approval level as Codex policy: safe reads only, edits asks
+/// before leaving the workspace (the default), full never asks.
+pub(super) fn thread(cwd: &str, resume: Option<&str>, approval: Option<&str>) -> String {
+    let (policy, sandbox) = match approval {
+        Some("safe") => ("on-request", "read-only"),
+        Some("full") => ("never", "danger-full-access"),
+        _ => ("on-request", "workspace-write"),
+    };
+    let mut params = json!({"cwd":cwd,"approvalPolicy":policy,"sandbox":sandbox});
     let method = match resume {
         Some(id) => {
             params["threadId"] = json!(id);

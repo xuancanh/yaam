@@ -244,7 +244,7 @@ export function createLaunchRuntime(ctx: LaunchRuntimeCtx): LaunchRuntime {
       }
       const tpl = forceEphemeral && stored.mode !== 'ephemeral' ? { ...stored, mode: 'ephemeral' as const } : stored
       const type = st.agentTypes.find(t => t.id === tpl.typeId)
-      const { command, guiPrompt } = templateLaunch(tpl, type, task, contract)
+      const { command, guiPrompt, guiModel, guiApproval } = templateLaunch(tpl, type, task, contract)
       const machineId = machineIdOverride ?? tpl.machineId
       const machine = findMachine(st.settings?.machines, machineId)
       const cwd = cwdOverride || tpl.cwd || machine?.remoteDir || (!machine ? st.settings.defaultCwd : '') || ''
@@ -253,7 +253,7 @@ export function createLaunchRuntime(ctx: LaunchRuntimeCtx): LaunchRuntime {
         machineId,
         // false = explicitly off (dialog unchecked); undefined = inherit template
         sandbox: sandboxOverride === false ? undefined : (sandboxOverride ?? tpl.sandbox),
-        guiPrompt,
+        guiPrompt, guiModel, guiApproval,
       })
       if (id) logEvent('route', id, `Launched template “${tpl.name}”${task ? ` · ${task.slice(0, 48)}` : ''}`)
       return id
@@ -298,8 +298,8 @@ export function createLaunchRuntime(ctx: LaunchRuntimeCtx): LaunchRuntime {
           id: '', name: task.title.slice(0, 18), typeId: type.id, mode: interactive ? 'interactive' : 'ephemeral',
           prompt: '{task}', systemPrompt: '', model: '', approval: 'edits', cwd: '', extraArgs: '', autoArchive: false,
         }
-        const { command, guiPrompt } = templateLaunch(synth, type, work, contract)
-        id = launchSession(command, runCwd || st.settings.defaultCwd || '', task.title.slice(0, 18), type.id, workspaceId, { ephemeral: !interactive, isolate, machineId: task.machineId, guiPrompt })
+        const { command, guiPrompt, guiModel, guiApproval } = templateLaunch(synth, type, work, contract)
+        id = launchSession(command, runCwd || st.settings.defaultCwd || '', task.title.slice(0, 18), type.id, workspaceId, { ephemeral: !interactive, isolate, machineId: task.machineId, guiPrompt, guiModel, guiApproval })
       }
       if (!id) return null
       if (prior) {

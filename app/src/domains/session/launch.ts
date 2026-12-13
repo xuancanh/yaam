@@ -20,6 +20,9 @@ export interface LaunchOpts {
   guiMcp?: string[]
   /** GUI sessions: the first prompt, sent when the agent is ready */
   guiPrompt?: string
+  /** template model and approval for a GUI agent, applied once it connects */
+  guiModel?: string
+  guiApproval?: 'safe' | 'edits' | 'full'
 }
 
 export interface LaunchInput {
@@ -76,7 +79,7 @@ export function buildLaunch(input: LaunchInput, agentTypes: AgentType[], activeW
     status: 'running', model: trimmed, kind: 'real', cmd: trimmed, cwd: dir, launchedAt: Date.now(),
     cliSessionId: knownSessionId,
     acp: launchType?.acp || undefined,
-    ...(launchType?.acp ? { acpLive: { connection: crypto.randomUUID(), ...(opts?.guiPrompt?.trim() && { boot: opts.guiPrompt.trim() }) } } : {}),
+    ...(launchType?.acp ? { acpLive: { connection: crypto.randomUUID(), ...(opts?.guiPrompt?.trim() && { boot: opts.guiPrompt.trim() }), ...(opts?.guiModel && { bootModel: opts.guiModel }), ...(opts?.guiApproval && { bootApproval: opts.guiApproval }) } } : {}),
     typeId: typeId ?? typeForCommand(trimmed, agentTypes)?.id,
     workspaceId: workspaceId ?? activeWorkspace,
     machineId: machine?.id,

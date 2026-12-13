@@ -5,7 +5,8 @@ import { readQuestion } from './gui-question'
 import type { AcpDecision, AcpItem, Agent, AppState, EscOption, GuiAttachment, GuiOption, GuiPromptContext, GuiTask } from '../../core/types'
 import { dispatch, useAppStore } from '../../core/store'
 import { isDetachedAgent } from '../workspace/state'
-import { acpRespondPermission, onAcpEvent } from '../../core/native'
+import { acpModel, acpRespondPermission, onAcpEvent } from '../../core/native'
+import { pickMode, pickModel } from './gui-template'
 import type { AcpEvent } from '../../core/native'
 import { checkAttachments, prepareGuiPrompt } from './gui-context'
 import { mkId } from '../../shared/id'
@@ -301,11 +302,21 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
     case 'ready': {
       // A template or task launch carries its first prompt until the agent is ready.
       const boot = e.resumed ? undefined : agent.acpLive?.boot
+      const model = modelConfig(e.params)
+      const controls = sessionControls(e.params)
+      // A template's model and approval land before its first message.
+      const settings = e.resumed ? [] : [
+        ...(() => { const v = pickModel(model, agent.acpLive?.bootModel); return v && model ? [{ option: model as GuiOption, value: v }] : [] })(),
+        ...(() => { const m = pickMode(controls, agent.acpLive?.bootApproval); return m ? [m] : [] })(),
+      ]
       change(id, a => ({
         ...(a.acpFeed?.length ? append(a, { id: key, kind: 'notice', text: e.resumed ? 'Conversation resumed' : 'New session · Previous messages are history only' }) : a),
-        cliSessionId: e.sessionId, acpCanResume: !!e.canResume, acpWasOpen: true, acpLive: { ready: true, interruptedQueue: a.acpLive?.interruptedQueue, connection: e.connection ?? key, protocol: e.protocol, model: modelConfig(e.params), controls: sessionControls(e.params), images: !!e.images, mcp: e.mcp },
+        cliSessionId: e.sessionId, acpCanResume: !!e.canResume, acpWasOpen: true, acpLive: { ready: true, interruptedQueue: a.acpLive?.interruptedQueue, connection: e.connection ?? key, protocol: e.protocol, model, controls, images: !!e.images, mcp: e.mcp },
       }))
-      if (boot && deps.sendQueued) void deps.sendQueued(id, boot).catch(err => guiError(id, err))
+      void (async () => {
+        for (const { option, value } of settings) await acpModel(id, option.id, value, option.boolean).catch(err => guiError(id, err))
+        if (boot && deps.sendQueued) await deps.sendQueued(id, boot)
+      })().catch(err => guiError(id, err))
       break
     }
     case 'warning':
