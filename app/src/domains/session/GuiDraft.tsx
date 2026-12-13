@@ -65,7 +65,13 @@ export function GuiDraft({ agent: initial }: { agent: Agent }) {
     el.style.height = 'auto'
     el.style.height = Math.min(el.scrollHeight + 2, 240) + 'px'
   }, [draft])
-  useEffect(() => { field.current?.focus({ preventScroll: true }) }, [])
+  useEffect(() => {
+    const el = field.current
+    if (!el) return
+    el.focus({ preventScroll: true })
+    el.setSelectionRange(el.value.length, el.value.length)
+    el.scrollTop = el.scrollHeight
+  }, [])
   const blocked = draftBlocker(agent)
   const startError = agent.log.at(-1)?.t === 'err' ? agent.log.at(-1)!.x : undefined
   const send = () => {

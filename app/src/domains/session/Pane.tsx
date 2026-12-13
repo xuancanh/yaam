@@ -21,6 +21,8 @@ import { SuggestionChips } from './SuggestionChips'
 import { GuiPane } from './GuiPane'
 import { GuiDraft } from './GuiDraft'
 import { ChangedButton, useRepoStatus } from './GuiTools'
+import { onTurnChanges, requestTurnReview } from './turn-diff'
+import { useAppStore } from '../../core/store'
 import { TerminalPane } from './TerminalPane'
 import { QuickShell, disposeQuickShell, onQuickShellToggle } from './QuickShell'
 import { WorktreeMergeBar } from './WorktreeMergeBar'
@@ -34,6 +36,12 @@ import type { AddonViewContext } from '../../core/entities'
 // explorer/changes visibility survives tab switches (panes remount freely)
 const filesOpenCache = new Map<string, boolean>()
 const gitOpenCache = new Map<string, boolean>()
+/** when the user last opened or closed Changes by hand, per session */
+const gitTouched = new Map<string, number>()
+/** Changes opened by a finished turn, not by the user */
+const gitAutoOpened = new Set<string>()
+/** sessions whose user closed an auto-opened Changes: stop offering it */
+const gitDeclined = new Set<string>()
 // where each panel docks — left/right (beside) or bottom (below, full width
 // for split layouts where a side dock is too cramped)
 type PanelDock = 'left' | 'right' | 'bottom'
@@ -156,6 +164,25 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
   // a task waiting on review lands with its changes open (snapshot at mount —
   // live task updates must not fight the user's toggle)
   const [gitOpen, setGitOpen] = useState(() => gitOpenCache.get(agent.id) ?? task?.col === 'review')
+  // Every hand toggle of Changes is the user's call; auto-open defers to it.
+  const toggleGit = () => setGitOpen(v => {
+    gitOpenCache.set(agent.id, !v)
+    gitTouched.set(agent.id, Date.now())
+    if (v && gitAutoOpened.has(agent.id)) gitDeclined.add(agent.id)
+    gitAutoOpened.delete(agent.id)
+    if (!v) gitDeclined.delete(agent.id)
+    return !v
+  })
+  const autoReview = useConductorSelector(x => x.settings.guiAutoReview) ?? true
+  useEffect(() => !agent.acp || !autoReview ? undefined : onTurnChanges(agent.id, () => {
+    const now = useAppStore.getState().agents.find(a => a.id === agent.id)
+    const started = now?.acpFeed?.findLast(i => i.kind === 'user')?.at ?? 0
+    if (gitDeclined.has(agent.id) || (gitTouched.get(agent.id) ?? 0) > started) return
+    requestTurnReview(agent.id)
+    gitAutoOpened.add(agent.id)
+    gitOpenCache.set(agent.id, true)
+    setGitOpen(true)
+  }), [agent.id, agent.acp, autoReview])
   const repo = useRepoStatus(agent)
   const [gitDock, setGitDock] = useState<PanelDock>(gitDockCache.get(agent.id) ?? 'right')
   const [filesDock, setFilesDock] = useState<PanelDock>(filesDockCache.get(agent.id) ?? 'right')
@@ -256,7 +283,7 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
         <div style={{ marginLeft: 6 }}>
           <StatusPill agent={agent} />
         </div>
-        {agent.acp && !!repo?.changed && <ChangedButton changed={repo.changed} open={gitOpen} onToggle={() => setGitOpen(v => { gitOpenCache.set(agent.id, !v); return !v })} />}
+        {agent.acp && !!repo?.changed && <ChangedButton changed={repo.changed} open={gitOpen} onToggle={toggleGit} />}
         <div style={{ flex: 1 }} />
         <button
           className="icon-btn"
@@ -271,7 +298,7 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
             className="icon-btn"
             title={gitOpen ? 'Hide the changes panel' : task?.col === 'review' ? 'Changes — review the task: diff, approve & merge, or request changes' : agent.worktree ? 'Changes — diff, stage, commit & merge the worktree back' : 'Changes — live diff, stage & commit beside the session'}
             style={{ width: 27, height: 27, borderRadius: 7, color: gitOpen ? 'var(--accent)' : task?.col === 'review' || agent.worktree ? 'var(--amber)' : undefined }}
-            onClick={e => { e.stopPropagation(); setGitOpen(v => { gitOpenCache.set(agent.id, !v); return !v }) }}
+            onClick={e => { e.stopPropagation(); toggleGit() }}
           >
             <Icon paths={['M6 3v12', 'M6 15a3 3 0 103 3', 'M18 9a3 3 0 10-3-3', 'M18 9a9 9 0 01-9 9']} size={15} stroke={1.7} />
           </button>
@@ -417,7 +444,7 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
 
       {(() => {
         const closeFiles = () => { filesOpenCache.set(agent.id, false); setFilesOpen(false) }
-        const closeGit = () => { gitOpenCache.set(agent.id, false); setGitOpen(false) }
+        const closeGit = () => { if (gitOpen) toggleGit() }
         const closeWatcher = () => { watcherOpenCache.set(agent.id, false); setWatcherOpen(false) }
         const closeHistory = () => { historyOpenCache.set(agent.id, false); setHistoryOpen(false) }
         const closeShell = () => { shellOpenCache.set(agent.id, false); setShellOpen(false) }
@@ -436,6 +463,8 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
               worktree={agent.worktree}
               fs={fs}
               compact={gitDock === 'right'}
+              turnDiff={agent.acpTurnDiff}
+              turnOwner={agent.id}
               footer={
                 task && task.col === 'review'
                   ? <TaskReviewFooter task={task} onClose={closeGit} />
@@ -557,7 +586,7 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
                       : agent.acp
                         ? <GuiPane key={agent.id} agent={agent} active={active} changesOpen={gitOpen}
                             openShell={shellOpen ? undefined : toggleShell}
-                            toggleChanges={() => setGitOpen(v => { gitOpenCache.set(agent.id, !v); return !v })} />
+                            toggleChanges={toggleGit} />
                         : <TerminalPane agent={agent} active={active} />}
                   </div>
                 )}

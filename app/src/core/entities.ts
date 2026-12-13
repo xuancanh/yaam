@@ -262,6 +262,12 @@ export interface SessionRecord {
   /** A GUI thread that has not started: agent, folder and these choices stay
    *  editable, and the process spawns on the first message. */
   guiDraft?: { isolate?: boolean; sandbox?: boolean; mcp?: string[] }
+  /** What the last finished GUI turn changed on disk, from git snapshots
+   *  taken at its start and end. */
+  acpTurnDiff?: { at: number; diff: string; files: number }
+  /** Watch this session's pull request and wake the agent on failed checks
+   *  or requested changes. */
+  prWatch?: boolean
   acpHistoryClipped?: boolean
   acpCanResume?: boolean
   acpDraft?: string
@@ -829,6 +835,8 @@ export interface OrchestrationSettings {
   guiSteps?: 'summary' | 'all' | 'hidden'
   /** Show the session details rail beside GUI threads (hidden in narrow panes) */
   guiRail?: boolean
+  /** Open Changes on the last turn after a GUI turn that edited files */
+  guiAutoReview?: boolean
   /** Developer mode: in-app debug log (HTTP failures, console errors) and the
    *  Web Inspector button in Settings → General */
   devMode?: boolean

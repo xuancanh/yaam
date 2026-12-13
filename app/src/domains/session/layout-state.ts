@@ -163,3 +163,22 @@ export function focusSessionIn(s: AppState, id: string): AppState {
   const ng = mkGroup([id])
   return { ...s, minimizedIds, groups: s.groups.concat([ng]), activeGroup: ng.id, view: 'workspace' }
 }
+
+/** Show `id` next to `anchor`: an empty slot in the anchor's group, or a
+ *  second column when the anchor is alone, else the usual placement. */
+export function besideIn(s: AppState, anchor: string, id: string): AppState {
+  const g = s.groups.find(x => x.slots.includes(anchor))
+  if (!g) return focusSessionIn(s, id)
+  const empty = g.slots.indexOf(null)
+  const slots = empty >= 0 ? g.slots.map((x, i) => (i === empty ? id : x))
+    : g.slots.length === 1 ? [anchor, id] : null
+  if (!slots) return focusSessionIn(s, id)
+  const pane = slots.indexOf(id)
+  const placed = {
+    ...s, activeGroup: g.id, view: 'workspace' as const,
+    groups: s.groups.map(x => x.id === g.id
+      ? { ...x, slots, activePane: pane, maximizedPane: null, ...(g.slots.length === 1 ? { rows: [2], stacked: false } : {}) }
+      : x),
+  }
+  return focusSessionIn(placed, id)
+}

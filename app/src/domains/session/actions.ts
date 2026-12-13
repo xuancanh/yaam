@@ -10,10 +10,10 @@ import { defaultDetail, mkMemory, mkTools, TAB_COLORS } from '../../core/data'
 import { mkId } from '../../shared/id'
 import { dispatch } from '../../core/store'
 import { interruptedQueue } from './gui-interruption'
-import { focusSessionIn, removeFromGroups } from './layout-state'
+import { besideIn, focusSessionIn, removeFromGroups } from './layout-state'
 import { envPrefix, sendPromptToSession, typeForCommand } from './command'
 import { pausedSession } from '../../core/session-record'
-import { guiError, promptGui } from './acp-events'
+import { guiError, guiTranscript, promptGui } from './acp-events'
 import { guiMcpServers } from './gui-mcp'
 import { draftBlocker, draftThread, threadAgents } from './thread-draft'
 import { startGuiAgent } from './start-gui-agent'
@@ -69,6 +69,9 @@ export interface SessionActions {
   resume: (id: string, fresh?: boolean, guiMcp?: string[], guiCommand?: string) => void
   /** Open a blank GUI thread; nothing runs until its first message. */
   newThread: (cwd?: string, typeId?: string) => string | null
+  /** A side thread next to `id`: same agent and folder, the main thread's
+   *  recap in its draft, and nothing written back to the main thread. */
+  sideThread: (id: string) => string | null
   /** Start a draft thread's agent with `text` as its opening message. */
   startThread: (id: string, text: string) => boolean
   /** user-initiated full terminal reset (modes + scrollback) — the manual fix
@@ -481,6 +484,23 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
       if (!agent) { flash('No GUI agent is enabled. Turn one on in Settings → Agents.'); return null }
       dispatch(s => ({ ...focusSessionIn({ ...s, agents: s.agents.concat([agent]) }, agent.id), newSessionOpen: false }))
       return agent.id
+    },
+
+    sideThread: id => {
+      const st = stateRef.current
+      const main = st.agents.find(a => a.id === id)
+      if (!main?.acp) return null
+      const side = draftThread(st, { cwd: main.cwd, typeId: main.typeId })
+      if (!side) return null
+      const recap = guiTranscript(main, 12)
+      const draft = [
+        'Side question about the thread "' + main.name + '". Answer from the context below and by reading files. Do not edit files or run commands that change anything.',
+        recap ? 'Context:\n' + recap : '',
+        'Question: ',
+      ].filter(Boolean).join('\n\n')
+      const named = { ...side, name: 'Side · ' + main.name, acpDraft: draft }
+      dispatch(s => ({ ...besideIn({ ...s, agents: s.agents.concat([named]) }, id, named.id), newSessionOpen: false }))
+      return named.id
     },
 
     startThread: (id, text) => {

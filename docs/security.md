@@ -496,7 +496,10 @@ origin, connections are limited to Tauri IPC plus HTTPS and local development
 endpoints, and images/frames/objects explicitly allow only the app assets,
 `yaampreview`, and the documented local preview origins. Rich HTML previews use
 the separate `yaampreview` scheme so opting into preview JavaScript or network
-does not weaken the privileged main document. A script-injection vulnerability
+does not weaken the privileged main document. Frames may also load
+`http://localhost:*` and `http://127.0.0.1:*` so a GUI thread can preview the
+dev server its agent started; that frame is sandboxed and cross-origin, so the
+page cannot reach the app or IPC. A script-injection vulnerability
 in first-party UI code would still be high impact; keep untrusted content in
 sandboxed frames or escaped React rendering.
 

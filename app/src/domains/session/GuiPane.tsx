@@ -1,4 +1,4 @@
-import { memo, useId, useLayoutEffect, useEffect, useRef, useState } from 'react'
+import { memo, useId, useLayoutEffect, useEffect, useMemo, useRef, useState } from 'react'
 import type { AcpItem, Agent } from '../../core/types'
 import { useActions, useConductorSelector } from '../../store'
 import { guiSandboxStatus } from './sandbox'
@@ -9,6 +9,10 @@ import { useAppStore } from '../../core/store'
 import { GuiInput, type GuiAction } from './GuiInput'
 import { GuiLookButton } from './GuiLookMenu'
 import { ThreadRail } from './ThreadRail'
+import { PreviewPanel } from './PreviewPanel'
+import { detectServers } from './dev-servers'
+import { offerPreview, usePreview } from './preview-state'
+import { requestTurnReview } from './turn-diff'
 import { guiSurfaceProps, useGuiLook } from './gui-look'
 import { GuiContext } from './GuiContext'
 import { draftLabel, prepareGuiPrompt } from './gui-context'
@@ -145,16 +149,16 @@ function StepsControl({ value, onChange }: { value: Steps; onChange: (v: Steps) 
 const workItem = (i: AcpItem) => i.kind === 'thought' || (i.kind === 'tool' && !i.children?.length)
 
 /** Closes a turn: how long it took, and a way into the diff when it edited files. */
-function TurnEnd({ item, started, edited, onReview }: { item: AcpItem; started?: number; edited: boolean; onReview?: () => void }) {
+function TurnEnd({ item, started, edited, onReview }: { item: AcpItem; started?: number; edited: number; onReview?: () => void }) {
   return <div className="gui-turn-end" style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--dim)', fontSize: 12 }}>
     <span style={{ flex: 1, height: 1, background: 'var(--line)' }} />
     <span>{turnEndLabel(item.text, started, item.at)}</span>
-    {edited && onReview && <button className="link-btn" onClick={onReview} style={{ fontSize: 12, color: 'var(--accent)' }}>Review changes</button>}
+    {edited > 0 && onReview && <button className="link-btn" onClick={onReview} style={{ fontSize: 12, color: 'var(--accent)' }}>Review {edited} changed file{edited > 1 ? 's' : ''}</button>}
     <span style={{ flex: 1, height: 1, background: 'var(--line)' }} />
   </div>
 }
 
-const Transcript = memo(function Transcript({ feed, name, busy, onReview, steps, railPlan }: { feed: AcpItem[]; name: string; busy: boolean; onReview?: () => void; steps: Steps; railPlan: boolean }) {
+const Transcript = memo(function Transcript({ feed, name, busy, onReview, steps, railPlan, lastTurnFiles }: { feed: AcpItem[]; name: string; busy: boolean; onReview?: () => void; steps: Steps; railPlan: boolean; lastTurnFiles: number }) {
   const groups: AcpItem[][] = []
   for (const item of feed) {
     const last = groups.at(-1)
@@ -162,13 +166,13 @@ const Transcript = memo(function Transcript({ feed, name, busy, onReview, steps,
     else groups.push([item])
   }
   let started: number | undefined
-  let edited = false
+  const lastEnd = feed.findLast(i => i.kind === 'notice')?.id
   return groups.map((group, index) => {
     const first = group[0]
-    if (first.kind === 'user') { started = first.at; edited = false }
-    if (group.some(i => i.kind === 'tool' && ['edit', 'delete', 'move'].includes(i.tool ?? ''))) edited = true
+    if (first.kind === 'user') started = first.at
     if (first.kind === 'notice' && started != null && first.at != null) {
-      const end = <TurnEnd key={first.id} item={first} started={started} edited={edited} onReview={onReview} />
+      // Only the latest turn has a snapshot diff to show.
+      const end = <TurnEnd key={first.id} item={first} started={started} edited={first.id === lastEnd && !busy ? lastTurnFiles : 0} onReview={onReview} />
       started = undefined
       return end
     }
@@ -185,7 +189,7 @@ const Transcript = memo(function Transcript({ feed, name, busy, onReview, steps,
 export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, openShell }: {
   agent: Agent; active: boolean; toggleChanges: () => void; changesOpen: boolean; openShell?: () => void
 }) {
-  const { sendPrompt, updateSettings, newThread } = useActions()
+  const { sendPrompt, updateSettings, newThread, sideThread } = useActions()
   const steps = useConductorSelector(s => s.settings.guiSteps) ?? 'summary'
   const look = useGuiLook()
   const rail = useConductorSelector(s => s.settings.guiRail) ?? true
@@ -300,8 +304,14 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
   // The opening message of a new thread waits here until the agent is ready.
   const boot = !feed.length && !stopped ? live?.boot : undefined
   const empty = !feed.length && !stopped && !boot
+  const preview = usePreview(id)
+  // A server the agent started in this turn opens once beside the thread.
+  const fresh = useMemo(() => detectServers(feed.slice(feed.findLastIndex(i => i.kind === 'user') + 1)), [feed])
+  useEffect(() => { if (ready && fresh[0]) offerPreview(id, fresh[0]) }, [id, ready, fresh])
+  const reviewTurn = () => { requestTurnReview(id); if (!changesOpen) toggleChanges() }
   const composerActions: GuiAction[] = [
     { name: 'new', description: 'New thread with this agent in this folder', run: () => { newThread(agent.worktree?.base ?? agent.cwd, agent.typeId) } },
+    { name: 'side', description: 'Ask a side question in a new thread beside this one', run: () => { sideThread(id) } },
     { name: 'diff', description: changesOpen ? 'Hide the changes panel' : 'Review the changes in this folder', run: toggleChanges },
     ...(settings.length ? [{ name: 'model', description: 'Change the model or mode', run: () => document.getElementById(id + '-setting-0')?.focus() }] : []),
   ]
@@ -321,7 +331,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
             <div style={{ ...secondary, marginTop: 4 }}>{agent.name} in {agent.cwd?.split('/').filter(Boolean).at(-1) ?? agent.cwd}</div>
           </div>}
           {agent.acpHistoryClipped && <div style={{ ...secondary, textAlign: 'center' }}>Earlier messages are not kept.</div>}
-          <Transcript feed={feed} name={agent.name} busy={busy} onReview={changesOpen ? undefined : toggleChanges} steps={steps} railPlan={rail} />
+          <Transcript feed={feed} name={agent.name} busy={busy} onReview={reviewTurn} steps={steps} railPlan={rail} lastTurnFiles={agent.acpTurnDiff?.files ?? 0} />
           {boot && <>
             <UserBubble text={boot} />
             <span role="status" style={{ ...secondary, color: 'var(--accent)' }}>Starting {agent.name}…</span>
@@ -444,8 +454,9 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
         </div>
       </div>
     </div>
+    {preview && <PreviewPanel id={id} url={preview} />}
     {rail
-      ? <ThreadRail agent={agent} onReview={toggleChanges} onHide={() => updateSettings({ guiRail: false })} />
+      ? <ThreadRail agent={agent} onSide={() => sideThread(id)} onReview={() => { if (!changesOpen) toggleChanges() }} onReviewTurn={reviewTurn} onHide={() => updateSettings({ guiRail: false })} />
       : <button className="icon-btn gui-rail-toggle" aria-label="Show session details" title="Show session details"
           onClick={() => updateSettings({ guiRail: true })}
           style={{ position: 'absolute', top: 8, right: 10, width: 26, height: 26, borderRadius: 7 }}>

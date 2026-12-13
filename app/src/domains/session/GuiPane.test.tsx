@@ -11,7 +11,7 @@ import { buildLaunch } from './launch'
 import { applyAcpEvent } from './acp-events'
 import { acpCancel } from '../../core/native'
 
-vi.mock('../../core/native', () => ({ isTauri: true, guiInstalled: async () => true, gitStatus: async () => ({ files: [] }), gitDiff: async () => '', listDir: async () => [], pickFolder: async () => null, acpCancel: vi.fn(async () => {}), acpRespondPermission: vi.fn(async () => {}) }))
+vi.mock('../../core/native', () => ({ isTauri: true, guiInstalled: async () => true, gitStatus: async () => ({ files: [] }), gitDiff: async () => '', githubPr: async () => null, githubPrCreate: async () => '', openExternal: async () => {}, listDir: async () => [], pickFolder: async () => null, acpCancel: vi.fn(async () => {}), acpRespondPermission: vi.fn(async () => {}) }))
 afterEach(() => { cleanup(); useAppStore.setState({ agents: [] }) })
 
 describe('Work session interface', () => {

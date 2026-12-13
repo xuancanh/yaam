@@ -2,6 +2,9 @@ import { useEffect, useState, type ReactNode } from 'react'
 import type { AcpItem, Agent } from '../../core/types'
 import { gitDiff, gitStatus } from '../../core/native'
 import { Icon } from '../../components/ui'
+import { PrCard } from './PrCard'
+import { detectServers } from './dev-servers'
+import { setPreview } from './preview-state'
 
 /** Added and removed lines across a unified diff. */
 export function diffStats(diff: string) {
@@ -25,12 +28,12 @@ export function latestPlan(feed: AcpItem[]) {
 }
 
 function useChanges(cwd: string | undefined, busy: boolean) {
-  const [state, setState] = useState<{ cwd: string; files: { path: string; status: string }[]; add: number; del: number }>()
+  const [state, setState] = useState<{ cwd: string; branch: string; files: { path: string; status: string }[]; add: number; del: number }>()
   useEffect(() => {
     if (!cwd || busy) return
     let live = true
     Promise.all([gitStatus(cwd), gitDiff(cwd).catch(() => '')]).then(([status, diff]) => {
-      if (live) setState({ cwd, files: status.files.map(f => ({ path: f.path, status: f.status })), ...diffStats(diff) })
+      if (live) setState({ cwd, branch: status.branch, files: status.files.map(f => ({ path: f.path, status: f.status })), ...diffStats(diff) })
     }).catch(() => { if (live) setState(undefined) })
     return () => { live = false }
   }, [cwd, busy])
@@ -49,9 +52,34 @@ function Card({ title, aside, children }: { title: string; aside?: ReactNode; ch
 const row = { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, fontSize: 12.5, color: 'var(--text2)' } as const
 const ellipsis = { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 } as const
 
+/** Servers the agent mentioned, with whether they answer right now. */
+function ServersCard({ id, feed }: { id: string; feed: AcpItem[] }) {
+  const servers = detectServers(feed, 200)
+  const key = servers.join(' ')
+  const [up, setUp] = useState<Record<string, boolean>>({})
+  useEffect(() => {
+    let live = true
+    for (const url of key ? key.split(' ') : []) {
+      fetch(url, { mode: 'no-cors', signal: AbortSignal.timeout(2500) })
+        .then(() => true, () => false)
+        .then(ok => { if (live) setUp(cur => ({ ...cur, [url]: ok })) })
+    }
+    return () => { live = false }
+  }, [key])
+  if (!servers.length) return null
+  return <Card title="PREVIEW">
+    {servers.map(url => <div key={url} style={row}>
+      <span style={{ width: 7, height: 7, borderRadius: 4, flex: 'none', background: up[url] ? 'var(--green)' : up[url] === false ? 'var(--faint)' : 'var(--line3)' }}
+        title={up[url] ? 'Answering' : up[url] === false ? 'Not answering' : 'Checking'} />
+      <span className="mono" style={{ ...ellipsis, fontSize: 11.5, flex: 1 }}>{url.replace('http://', '')}</span>
+      <button className="open-btn" style={{ padding: '2px 9px', fontSize: 11.5 }} onClick={() => setPreview(id, url)}>Open</button>
+    </div>)}
+  </Card>
+}
+
 /** What a person checks while an agent works, in one glance: where it runs,
  * what it changed, where it is in its plan, and how much context is left. */
-export function ThreadRail({ agent, onReview, onHide }: { agent: Agent; onReview: () => void; onHide: () => void }) {
+export function ThreadRail({ agent, onReview, onReviewTurn, onHide, onSide }: { agent: Agent; onReview: () => void; onReviewTurn: () => void; onHide: () => void; onSide: () => void }) {
   const live = agent.acpLive
   const feed = agent.acpFeed ?? []
   const changes = useChanges(agent.cwd, !!live?.busy)
@@ -82,6 +110,8 @@ export function ThreadRail({ agent, onReview, onHide }: { agent: Agent; onReview
         {agent.sandbox && <span className="gui-badge">sandbox</span>}
         {!!live?.mcp?.length && <span className="gui-badge" title={live.mcp.join(', ')}>{live.mcp.length} MCP</span>}
       </div>}
+      <button className="link-btn" onClick={onSide} title="Open a new thread beside this one with a recap, for questions that shouldn't interrupt it (/side)"
+        style={{ fontSize: 12, color: 'var(--accent)', textAlign: 'left' }}>Ask on the side ›</button>
     </Card>
 
     {plan && <Card title="PLAN" aside={<span className="mono">{done}/{plan.length}</span>}>
@@ -114,6 +144,10 @@ export function ThreadRail({ agent, onReview, onHide }: { agent: Agent; onReview
           <span className="mono"><span style={{ color: 'var(--green)' }}>+{changes.add}</span> <span style={{ color: 'var(--red-soft)' }}>−{changes.del}</span></span>
           <span>Review</span>
         </button>
+        {!!agent.acpTurnDiff?.files && !live?.busy && <button className="link-btn" onClick={onReviewTurn}
+          style={{ fontSize: 12, color: 'var(--accent)', textAlign: 'left' }}>
+          Last turn changed {agent.acpTurnDiff.files} file{agent.acpTurnDiff.files > 1 ? 's' : ''} ›
+        </button>}
         <div style={{ display: 'grid', gap: 4 }}>
           {changes.files.slice(0, 8).map(f => <button key={f.path} className="link-btn mono" title={f.path} onClick={onReview}
             style={{ ...row, fontSize: 11.5, textAlign: 'left' }}>
@@ -124,6 +158,10 @@ export function ThreadRail({ agent, onReview, onHide }: { agent: Agent; onReview
         </div>
       </> : <span style={{ fontSize: 12.5, color: 'var(--dim)' }}>No uncommitted changes</span>}
     </Card>}
+
+    <ServersCard id={agent.id} feed={feed} />
+
+    {agent.cwd && !agent.machine && <PrCard agent={agent} branch={changes?.branch} />}
 
     {pct != null && <Card title="CONTEXT" aside={<span className="mono" style={{ color: pct >= 90 ? 'var(--amber)' : undefined }}>{pct}%</span>}>
       <div title={usage!.used.toLocaleString() + ' / ' + usage!.size.toLocaleString() + ' tokens'} style={{ height: 5, borderRadius: 3, background: 'var(--line)' }}>

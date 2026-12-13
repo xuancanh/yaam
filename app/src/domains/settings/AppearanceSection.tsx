@@ -51,6 +51,7 @@ export function AppearanceSection() {
   const s = useConductorSelector(x => ({ appearance: x.settings.appearance }), shallowEqual)
   const { updateSettings } = useActions()
   const a = { ...APPEARANCE_DEFAULTS, ...s.appearance }
+  const autoReview = useConductorSelector(x => x.settings.guiAutoReview) ?? true
   const patch = (p: AppearanceSettings) => updateSettings({ appearance: { ...s.appearance, ...p } })
   return (
     <>
@@ -97,6 +98,9 @@ export function AppearanceSection() {
           <select value={a.guiTheme} onChange={e => patch({ guiTheme: e.target.value as AppearanceSettings['guiTheme'] })} style={{ ...FIELD_STYLE, width: 160 }}>
             {GUI_THEMES.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
           </select>
+        </AppearanceRow>
+        <AppearanceRow label="Open Changes after a turn" detail="When a GUI turn edits files, show what it changed. Skipped if you opened or closed Changes during the turn; closing it once stops it for that thread.">
+          <Switch on={autoReview} onToggle={() => updateSettings({ guiAutoReview: !autoReview })} />
         </AppearanceRow>
         <AppearanceRow label="File viewer syntax" detail="Syntax-highlight palette for code in the file viewer and editor. Auto follows the theme; the named palettes look best on dark themes.">
           <select value={a.viewerTheme} onChange={e => patch({ viewerTheme: e.target.value as AppearanceSettings['viewerTheme'] })} style={{ ...FIELD_STYLE, width: 160 }}>

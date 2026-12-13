@@ -4,6 +4,7 @@ pub mod acp;
 pub mod bedrock;
 pub mod fs;
 pub mod git;
+pub mod github;
 pub mod hooks;
 pub mod mcp;
 pub mod open;

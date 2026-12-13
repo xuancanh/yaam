@@ -460,3 +460,21 @@ describe('draft threads', () => {
     expect(get(id)!.guiDraft).toEqual({})
   })
 })
+
+describe('side threads', () => {
+  it('opens beside the main thread with its recap, same agent and folder', () => {
+    seed([], { agentTypes: [], settings: { shell: 'zsh' }, notifications: [], mcpServers: [] } as unknown as Partial<AppState>)
+    const actions = createSessionActions(ctx(fakePort()))
+    const main = actions.newThread('/work/shop', 'claude-acp')!
+    useAppStore.setState(s => ({ agents: s.agents.map(a => a.id === main ? { ...a, guiDraft: undefined, status: 'running' as const, acpFeed: [{ id: 'u', kind: 'user' as const, text: 'Fix checkout' }] } : a) }))
+    const side = actions.sideThread(main)!
+    const { groups } = useAppStore.getState()
+    expect(groups).toHaveLength(1)
+    expect(groups[0].slots).toEqual([main, side])
+    expect(groups[0].activePane).toBe(1)
+    expect(get(side)).toMatchObject({ cwd: '/work/shop', typeId: 'claude-acp', guiDraft: {} })
+    expect(get(side)!.name).toBe('Side · ' + get(main)!.name)
+    expect(get(side)!.acpDraft).toContain('Fix checkout')
+    expect(get(side)!.acpDraft!.endsWith('Question: ')).toBe(true)
+  })
+})

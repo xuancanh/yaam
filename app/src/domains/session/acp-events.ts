@@ -34,6 +34,9 @@ export interface AcpEventsDeps {
   clearNeeds: (id: string, choice?: string) => void
   armResponseWatch?: (id: string) => void
   onFinish?: (id: string, summary: string) => void
+  /** A turn began or ended: bracket it with working-tree snapshots. */
+  onTurnStart?: (agent: Agent) => void
+  onTurnEnd?: (id: string) => void
   sendQueued?: (id: string, prompt: string, context?: GuiPromptContext) => Promise<void>
   /** close a one-shot session once its turn ends */
   stop?: (id: string, connection?: string) => Promise<void>
@@ -327,6 +330,7 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
     case 'prompt':
       if (e.id != null && e.id === agent.acpLive?.turnId) return
       deps.armResponseWatch?.(id)
+      deps.onTurnStart?.(agent)
       change(id, a => ({
         ...append(a, { id: key, kind: 'user', text: clip(e.text ?? ''), hadContext: e.hadContext, draftLength: e.draftLength ?? undefined }),
         responding: true, attention: false,
@@ -450,6 +454,7 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
         log: [...a.log.slice(-199), { t: failed ? 'err' : 'out', x: clip(summary + '\n' + text, 4000) }],
       }))
       if (e.kind === 'response') deps.onFinish?.(id, clip(summary + '\n' + text, 8000))
+      deps.onTurnEnd?.(id)
       // A one-shot session ends with its turn, like `codex exec`. The exit
       // handler reads `finished` as the outcome instead of a user stop.
       if (e.kind === 'response' && agent.ephemeral && e.result?.stopReason !== 'cancelled' && !e.retainPermissions && !queued.length && deps.stop) {

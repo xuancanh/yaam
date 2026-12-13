@@ -5,6 +5,8 @@
 // monitor/watcher/spawn cycle-refs; returns the handles the rest of the runtime
 // needs. A plain factory with a start/dispose lifecycle (settle TUI scan + the
 // native exit subscription) — composed by createAppRuntime.
+import { startPrWatch } from '../../domains/session/pr-watch'
+import { beginTurnDiff, endTurnDiff } from '../../domains/session/turn-diff'
 import type { EscOption, SandboxConfig, TaskChatMsg } from '../../core/types'
 import { dispatch } from '../../core/store'
 import { browserClock, type StatePort } from '../../core/ports'
@@ -16,7 +18,7 @@ import { createSessionSettle } from '../../domains/session/use-settle'
 import { attachHookEvents } from '../../domains/session/hook-events'
 import { attachTranscriptEvents } from '../../domains/session/transcript-events'
 import { attachOpencodeEvents } from '../../domains/session/opencode-events'
-import { attachAcpEvents } from '../../domains/session/acp-events'
+import { attachAcpEvents, promptGui } from '../../domains/session/acp-events'
 import { attachMcpServe } from '../../domains/session/mcp-serve'
 import { sendLineToSession, typeForCommand } from '../../domains/session/command'
 import { adapterFor } from '../../core/agent-adapters'
@@ -199,6 +201,7 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
   let offTranscript: (() => void) | undefined
   let offOpencode: (() => void) | undefined
   let offAcp: (() => void) | undefined
+  let offPrWatch: (() => void) | undefined
   let offMcpServe: (() => void) | undefined
   let offPeerSetting: (() => void) | undefined
   // A session still running after an app restart (a reattached PTY or a
@@ -237,7 +240,10 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
         handoff, terminals: handoff?.terminals,
         stateRef, setNeedsInput, clearNeeds, armResponseWatch,
         sendQueued: realSessionProcessPort.acpPrompt, stop: realSessionProcessPort.acpStop, onFinish: settle.finishGuiTurn,
+        onTurnStart: beginTurnDiff, onTurnEnd: id => { void endTurnDiff(id) },
       })
+      // Only the main window wakes agents, so a PR never gets two nudges.
+      if (isMain) offPrWatch ??= startPrWatch((id, text) => promptGui(id, text, realSessionProcessPort.acpPrompt))
       offMcpServe ??= attachMcpServe({
         stateRef, applyAgentStatus, taskForSession,
         peer: isMain ? {
@@ -263,6 +269,7 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
       offTranscript?.(); offTranscript = undefined
       offOpencode?.(); offOpencode = undefined
       offAcp?.(); offAcp = undefined
+      offPrWatch?.(); offPrWatch = undefined
       offMcpServe?.(); offMcpServe = undefined
       offPeerSetting?.(); offPeerSetting = undefined
     },
