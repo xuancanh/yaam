@@ -17,7 +17,8 @@ export interface AcpEvent {
   protocol?: string
   workspace?: string
   closing?: boolean
-  kind: 'window' | 'ready' | 'activity' | 'steered' | 'cancelling' | 'written' | 'prompt' | 'answered' | 'update' | 'permission' | 'response' | 'error' | 'config' | 'warning'
+  kind: 'window' | 'ready' | 'activity' | 'steered' | 'cancelling' | 'written' | 'prompt' | 'answered' | 'update' | 'permission' | 'question' | 'response' | 'error' | 'config' | 'warning'
+  source?: string
   option?: string
   images?: boolean
   mcp?: string[]
@@ -102,4 +103,14 @@ export function onAcpEvent(cb: (e: AcpEvent) => void, listening?: () => void): (
 /** Stop one background task the agent reported. */
 export async function acpTaskStop(agent: string, task: string): Promise<void> {
   await invoke('acp_task_stop', { agent, task })
+}
+
+/** Answer a question the agent asked; null declines. */
+export async function acpAnswerQuestion(agent: string, request: number, answer: Record<string, unknown> | null): Promise<void> {
+  await invoke('acp_answer_question', { agent, request, answer })
+}
+
+/** Drop the conversation from one earlier message on (files stay as they are). */
+export async function acpRewind(agent: string, target: string): Promise<void> {
+  await invoke('acp_rewind', { agent, target })
 }

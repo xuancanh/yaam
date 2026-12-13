@@ -9,6 +9,8 @@ import { useAppStore } from '../../core/store'
 import { GuiInput, type GuiAction } from './GuiInput'
 import { GuiLookButton } from './GuiLookMenu'
 import { ThreadRail } from './ThreadRail'
+import { QuestionCard } from './QuestionCard'
+import { ThreadFind } from './ThreadFind'
 import { PreviewPanel } from './PreviewPanel'
 import { detectServers } from './dev-servers'
 import { offerPreview, usePreview } from './preview-state'
@@ -16,7 +18,7 @@ import { requestTurnReview } from './turn-diff'
 import { guiSurfaceProps, useGuiLook } from './gui-look'
 import { GuiContext } from './GuiContext'
 import { draftLabel, prepareGuiPrompt } from './gui-context'
-import { acpCancel, acpModel, acpSteer } from '../../core/native'
+import { acpCancel, acpModel, acpRewind, acpSteer } from '../../core/native'
 import { setGuiSelection } from '../../core/terminals'
 import { ProposedChanges } from '../../components/ProposedChanges'
 import { Markdown } from '../../components/Markdown'
@@ -41,16 +43,19 @@ function ToolTitle({ item }: { item: AcpItem }) {
   </>
 }
 
-function UserBubble({ text }: { text: string }) {
-  return <div className="gui-user" style={{ alignSelf: 'flex-end', maxWidth: '85%', whiteSpace: 'pre-wrap', marginTop: 10, padding: '10px 15px',
-    background: 'var(--panel2)', border: '1px solid var(--line2)', borderRadius: 18, borderBottomRightRadius: 6, color: 'var(--text)' }}>{text}</div>
+function UserBubble({ text, onEdit }: { text: string; onEdit?: () => void }) {
+  return <div className="gui-user" style={{ position: 'relative', alignSelf: 'flex-end', maxWidth: '85%', whiteSpace: 'pre-wrap', marginTop: 10, padding: '10px 15px',
+    background: 'var(--panel2)', border: '1px solid var(--line2)', borderRadius: 18, borderBottomRightRadius: 6, color: 'var(--text)' }}>{text}
+    {onEdit && <button className="link-btn gui-edit" onClick={onEdit} title="Edit this message and continue from here"
+      style={{ position: 'absolute', left: -44, bottom: 6, fontSize: 11.5, color: 'var(--mut)' }}>Edit</button>}
+  </div>
 }
 
-const Item = memo(function Item({ item, name, compact }: { item: AcpItem; name: string; compact?: boolean }) {
+const Item = memo(function Item({ item, name, compact, onEdit }: { item: AcpItem; name: string; compact?: boolean; onEdit?: (item: AcpItem) => void }) {
   switch (item.kind) {
     case 'correction':
     case 'user':
-      return <UserBubble text={item.text} />
+      return <UserBubble text={item.text} onEdit={onEdit && item.rewind ? () => onEdit(item) : undefined} />
     case 'assistant':
       return <div className="gui-prose" aria-label={name}><Markdown text={item.text} /></div>
     case 'thought':
@@ -180,7 +185,7 @@ const Subagent = memo(function Subagent({ item, steps, name }: { item: AcpItem; 
   </details>
 })
 
-const Transcript = memo(function Transcript({ feed: all, name, busy, onReview, steps, railPlan, lastTurnFiles }: { feed: AcpItem[]; name: string; busy: boolean; onReview?: () => void; steps: Steps; railPlan: boolean; lastTurnFiles: number }) {
+const Transcript = memo(function Transcript({ feed: all, name, busy, onReview, steps, railPlan, lastTurnFiles, onEdit }: { feed: AcpItem[]; name: string; busy: boolean; onReview?: () => void; steps: Steps; railPlan: boolean; lastTurnFiles: number; onEdit?: (item: AcpItem) => void }) {
   // Calls a subagent made render inside it, not in the main flow.
   const calls = new Set(all.filter(i => i.kind === 'tool').map(i => i.callId))
   const nested = new Map<string, AcpItem[]>()
@@ -209,7 +214,7 @@ const Transcript = memo(function Transcript({ feed: all, name, busy, onReview, s
     if (work(first) && steps === 'hidden') return null
     if (work(first) && steps === 'all') return group.map(item => <Item key={item.id} item={item} name={name} />)
     return group.length < 2 || !work(first)
-      ? <Item key={first.id} item={first} name={name} compact={railPlan && first.kind === 'plan'} />
+      ? <Item key={first.id} item={first} name={name} compact={railPlan && first.kind === 'plan'} onEdit={busy ? undefined : onEdit} />
       : <Work key={first.id} items={group} live={busy && index === groups.length - 1} name={name} open={false} />
   })
 })
@@ -305,6 +310,13 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
     setSending(true)
     follow.current = true
     try {
+      // Editing an earlier message: drop it and everything after, then send.
+      if (editing?.rewind && !steer) {
+        await acpRewind(id, editing.rewind)
+        const cut = (useAppStore.getState().agents.find(a => a.id === id)?.acpFeed ?? []).findIndex(i => i.id === editing.id)
+        if (cut >= 0) useAppStore.setState(st => ({ agents: st.agents.map(a => a.id === id ? { ...a, acpFeed: (a.acpFeed ?? []).slice(0, cut) } : a) }))
+        setEditing(undefined)
+      }
       const prepared = attachments.length ? await prepareGuiPrompt(agent, pendingDraft, useAppStore.getState) : undefined
       if (!unchanged()) throw new Error('The draft changed. Review it before sending.')
       if (steer) {
@@ -342,6 +354,14 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
   useEffect(() => {
     if (ready && fresh[0] && (busy || (endedAt != null && Date.now() - endedAt < 60_000))) offerPreview(id, fresh[0])
   }, [id, ready, busy, endedAt, fresh])
+  const [editing, setEditing] = useState<AcpItem>()
+  const [finding, setFinding] = useState(false)
+  const startEdit = (item: AcpItem) => {
+    if (draft.trim() && draft !== item.text) { guiError(id, 'Clear the current draft first.'); return }
+    setEditing(item)
+    setGuiDraft(id, item.text)
+    text.current?.focus()
+  }
   const reviewTurn = () => { requestTurnReview(id); if (!changesOpen) toggleChanges() }
   const composerActions: GuiAction[] = [
     { name: 'new', description: 'New thread with this agent in this folder', run: () => { newThread(agent.worktree?.base ?? agent.cwd, agent.typeId) } },
@@ -352,8 +372,12 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
   const [away, setAway] = useState(false)
   return (
     <div {...guiSurfaceProps(agent.paneTheme ? { ...look, theme: agent.paneTheme } : look)} role="region" aria-label={agent.name + ' in ' + agent.cwd}
-      onKeyDown={e => { if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'o') { e.preventDefault(); cycleSteps() } }}>
-    <div style={{ display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: 0, flex: 1, overflowWrap: 'anywhere' }}>
+      onKeyDown={e => {
+        if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'o') { e.preventDefault(); cycleSteps() }
+        if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') { e.preventDefault(); setFinding(true) }
+      }}>
+    <div style={{ position: 'relative', display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: 0, flex: 1, overflowWrap: 'anywhere' }}>
+      {finding && <ThreadFind root={scroller} onClose={() => { setFinding(false); text.current?.focus() }} />}
       <div ref={scroller} onMouseUp={() => setGuiSelection(id, window.getSelection()?.toString().trim() ?? '')} onScroll={e => {
         const el = e.currentTarget
         follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 50
@@ -365,7 +389,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
             <div style={{ ...secondary, marginTop: 4 }}>{agent.name} in {agent.cwd?.split('/').filter(Boolean).at(-1) ?? agent.cwd}</div>
           </div>}
           {agent.acpHistoryClipped && <div style={{ ...secondary, textAlign: 'center' }}>Earlier messages are not kept.</div>}
-          <Transcript feed={feed} name={agent.name} busy={busy} onReview={reviewTurn} steps={steps} railPlan={rail} lastTurnFiles={agent.acpTurnDiff?.files ?? 0} />
+          <Transcript feed={feed} name={agent.name} busy={busy} onReview={reviewTurn} steps={steps} railPlan={rail} onEdit={startEdit} lastTurnFiles={agent.acpTurnDiff?.files ?? 0} />
           {boot && <>
             <UserBubble text={boot} />
             <span role="status" style={{ ...secondary, color: 'var(--accent)' }}>Starting {agent.name}…</span>
@@ -402,6 +426,8 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
           <InterruptedQueue agent={agent} onRestore={() => text.current?.focus()} />
           {busy && live?.cancelling && <WaitingForStop key={JSON.stringify([live.connection, live.turnId])} agent={agent} />}
           {stopped ? <GuiRecovery key={id} agent={agent} /> : <>
+            {!decision && live?.questions?.[0] && <QuestionCard key={live.questions[0].requestId} agentId={id} question={live.questions[0]}
+              onDone={() => text.current?.focus()} />}
             {decision && <div ref={permission} role="group" tabIndex={-1} aria-label="Permission request" aria-describedby={requestDescription}
               onKeyDown={e => {
                 if (e.key === 'Escape') { e.stopPropagation(); text.current?.focus(); return }
@@ -438,6 +464,10 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
                 }}>Edit</button>
                 <button className="open-btn" style={button} aria-label="Remove queued message" disabled={live?.sendingQueued} onClick={() => removeQueued(index)}>×</button>
               </div>)}
+            </div>}
+            {editing && <div role="status" style={{ ...row, ...secondary, padding: '0 4px' }}>
+              <span style={{ flex: 1, color: 'var(--accent)' }}>Editing an earlier message. Sending drops it and everything after; files stay as they are.</span>
+              <button className="link-btn" style={{ fontSize: 12, color: 'var(--mut)' }} onClick={() => { setEditing(undefined); setGuiDraft(id, '') }}>Cancel</button>
             </div>}
             <div className="gui-composer" style={{ ...card, padding: '6px 8px 8px', borderRadius: 16, minWidth: 0 }}>
               <GuiContext agent={agent} open={contextOpen} disabled={sending || !ready} />

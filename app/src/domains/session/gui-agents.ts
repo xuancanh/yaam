@@ -9,6 +9,8 @@ const presets = [
   ['gemini', 'Gemini CLI', 'gemini --acp'],
   ['agy', 'Antigravity', 'agy acp'],
   ['kiro', 'Kiro', 'kiro-cli acp'],
+  ['omp', 'Oh My Pi', 'omp acp'],
+  ['pi', 'Pi', 'pi-acp', 'pi-acp'],
   ['dsh', 'DeepSeek Harness', 'dsh --profile acp'],
 ] as const
 

@@ -137,6 +137,8 @@ export interface SessionRuntimeState {
     usage?: { used: number; size: number; lastRequest: boolean }
     /** Background shells, monitors and tasks the agent reported (Claude Code). */
     tasks?: GuiTask[]
+    /** Questions the agent is waiting on (Claude's AskUserQuestion, Codex request_user_input). */
+    questions?: GuiQuestion[]
     images?: boolean
     mcp?: string[]
     context?: GuiAttachment[]
@@ -216,8 +218,25 @@ export interface AcpItem {
   at?: number
   /** The subagent task call this tool call ran inside. */
   parent?: string
+  /** For a user message: the agent's point to rewind to before it (Claude
+   *  cursor or Codex turn id), when the agent supports rewinding. */
+  rewind?: string
 }
 
+/** A question an agent asked mid-turn, in one shape for every protocol. */
+export interface QuestionOption { value: string; label: string; description?: string }
+export interface QuestionField {
+  id: string
+  title: string
+  description?: string
+  kind: 'single' | 'multi' | 'text' | 'boolean' | 'number'
+  options?: QuestionOption[]
+  required: boolean
+  /** Codex: an "Other" free-text answer is allowed */
+  other?: boolean
+  secret?: boolean
+}
+export interface GuiQuestion { requestId: number; source: 'acp' | 'codex'; message: string; fields: QuestionField[] }
 /** One piece of background work an agent reported. */
 export interface GuiTask {
   id: string

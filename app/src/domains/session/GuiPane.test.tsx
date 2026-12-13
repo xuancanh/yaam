@@ -9,9 +9,10 @@ import { GuiPane } from './GuiPane'
 import { GuiDraft } from './GuiDraft'
 import { buildLaunch } from './launch'
 import { applyAcpEvent } from './acp-events'
-import { acpCancel } from '../../core/native'
+import { acpCancel, acpRewind } from '../../core/native'
+import { findRanges } from './ThreadFind'
 
-vi.mock('../../core/native', () => ({ isTauri: true, guiInstalled: async () => true, gitStatus: async () => ({ files: [] }), gitDiff: async () => '', githubPr: async () => null, githubPrCreate: async () => '', openExternal: async () => {}, listDir: async () => [], pickFolder: async () => null, acpCancel: vi.fn(async () => {}), acpRespondPermission: vi.fn(async () => {}) }))
+vi.mock('../../core/native', () => ({ isTauri: true, guiInstalled: async () => true, gitStatus: async () => ({ files: [] }), gitDiff: async () => '', githubPr: async () => null, githubPrCreate: async () => '', openExternal: async () => {}, listDir: async () => [], pickFolder: async () => null, acpCancel: vi.fn(async () => {}), acpRespondPermission: vi.fn(async () => {}), acpRewind: vi.fn(async () => {}) }))
 afterEach(() => { cleanup(); useAppStore.setState({ agents: [] }) })
 
 describe('Work session interface', () => {
@@ -244,4 +245,36 @@ it('nests a subagent’s calls under its task with the live step', () => {
   const summary = view.container.querySelector('.gui-subagent > summary')!
   expect(summary.textContent).toBe('Explore checkout · 2 steps · Grep coupon')
   expect(view.container.querySelectorAll('.gui-subagent .gui-subagent').length).toBe(0)
+})
+
+it('edits an earlier message: rewinds the agent, drops the rest, then sends', async () => {
+  const sendPrompt = vi.fn(async () => true)
+  const { agent } = buildLaunch({ command: 'codex app-server', typeId: 'codex-app-server', cwd: '/repo' }, [], 'ws')!
+  agent.acpLive = { connection: 'live', ready: true }
+  agent.status = 'running'
+  agent.acpFeed = [
+    { id: 'u1', kind: 'user', text: 'Fix checkout', rewind: 'turn-1' },
+    { id: 'a1', kind: 'assistant', text: 'Done.' },
+    { id: 'u2', kind: 'user', text: 'Now add tests', rewind: 'turn-2' },
+    { id: 'a2', kind: 'assistant', text: 'Added.' },
+  ]
+  useAppStore.setState({ agents: [agent] })
+  const view = render(<ActionsCtx.Provider value={{ sendPrompt } as unknown as ConductorActions}>
+    <GuiPane agent={agent} active changesOpen={false} toggleChanges={() => {}} />
+  </ActionsCtx.Provider>)
+  fireEvent.click(view.getAllByRole('button', { name: 'Edit' })[1])
+  const field = view.getByLabelText('Message Codex') as HTMLTextAreaElement
+  expect(field.value).toBe('Now add tests')
+  expect(view.getByText(/Editing an earlier message/)).toBeTruthy()
+  fireEvent.change(field, { target: { value: 'Now add e2e tests' } })
+  await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Send' })) })
+  expect(acpRewind).toHaveBeenCalledWith(agent.id, 'turn-2')
+  expect(useAppStore.getState().agents[0].acpFeed!.map(i => i.id)).toEqual(['u1', 'a1'])
+  expect(sendPrompt).toHaveBeenCalledWith(agent.id, 'Now add e2e tests')
+})
+
+it('finds text across the thread, including folded work', () => {
+  document.body.innerHTML = '<div id="r"><p>alpha beta</p><details><summary>x</summary><span>beta gamma</span></details></div>'
+  const ranges = findRanges(document.getElementById('r')!, 'BETA')
+  expect(ranges.map(r => r.toString())).toEqual(['beta', 'beta'])
 })

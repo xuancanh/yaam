@@ -63,6 +63,11 @@ struct AcpHandle {
     cancelling: bool,
     initialized: bool,
     permissions: HashMap<i64, (Value, Vec<String>)>,
+    /// Open questions (ACP form elicitations, Codex request_user_input):
+    /// our token -> (the agent's request id, from Codex).
+    questions: HashMap<i64, (Value, bool)>,
+    /// Requests whose reply a command awaits (rewind), by our token.
+    waiters: HashMap<i64, tokio::sync::oneshot::Sender<Result<Value, Value>>>,
     resume: Option<String>,
     can_resume: bool,
     codex: Option<codex::Codex>,
@@ -98,7 +103,7 @@ fn rpc(method: &str, id: Option<i64>, params: serde_json::Value) -> String {
 /// Extensions YAAM renders. `asyncTasks` makes Claude Code report its
 /// background shells and tasks so the session rail can list and stop them.
 fn client_capabilities() -> Value {
-    json!({"_meta":{"jetbrains":{"air":{"version":1,"capabilities":["asyncTasks"]}}}})
+    json!({"elicitation":{"form":{}},"_meta":{"jetbrains":{"air":{"version":1,"capabilities":["asyncTasks","sessionRewind"]}}}})
 }
 
 fn initialize_line() -> String {
@@ -360,6 +365,15 @@ fn reader_loop(
                 _ => {}
             }
         }
+        if let Inbound::Response { id, result, error } = &incoming {
+            if let Some(waiter) = handle.waiters.remove(id) {
+                let _ = waiter.send(match error {
+                    Some(e) => Err(e.clone()),
+                    None => Ok(result.clone().unwrap_or_default()),
+                });
+                continue;
+            }
+        }
         // Duplicated handshake replies must never create or replace a live thread.
         match &incoming {
             Inbound::Response {
@@ -438,6 +452,12 @@ fn reader_loop(
                 }
                 Inbound::Notification { method, params } => {
                     peer.notification(&method, &params, sid, handle.turn)
+                }
+                Inbound::Request { id, method, params } if method == "item/tool/requestUserInput" && params["threadId"] == sid => {
+                    let request = token();
+                    handle.questions.insert(request, (id, true));
+                    emit(&handle.connection, json!({"kind":"question","requestId":request,"source":"codex","params":params}));
+                    continue;
                 }
                 Inbound::Request { id, method, params } => {
                     match codex::approval(&method, &params, sid).filter(|_| {
@@ -539,6 +559,16 @@ fn reader_loop(
                         continue;
                     }
                     Inbound::Request { id, method, params }
+                }
+                Inbound::Notification { method, params } if method == "$/cancel_request"
+                    && handle.questions.values().any(|(native, _)| *native == params["id"]) =>
+                {
+                    let gone: Vec<i64> = handle.questions.iter().filter(|(_, (n, _))| *n == params["id"]).map(|(k, _)| *k).collect();
+                    for request in gone {
+                        handle.questions.remove(&request);
+                        emit(&handle.connection, json!({"kind":"answered","requestId":request}));
+                    }
+                    continue;
                 }
                 Inbound::Notification { method, params } if method == "$/cancel_request" => {
                     let expired = handle
@@ -742,6 +772,14 @@ fn reader_loop(
                 mut params,
             } => {
                 let sid = handle.session_id.as_deref().or(handle.resume.as_deref());
+                if method == "elicitation/create" && params["mode"] == "form" && handle.session_id.is_some()
+                    && (params["sessionId"].as_str() == sid || params["requestId"].is_number() || params["requestId"].is_string())
+                {
+                    let request = token();
+                    handle.questions.insert(request, (id, false));
+                    emit(&handle.connection, json!({"kind":"question","requestId":request,"source":"acp","params":params}));
+                    continue;
+                }
                 let addressed = method == "session/request_permission"
                     && (handle.session_id.is_some() || handle.v2.is_some())
                     && sid.is_some()
@@ -860,9 +898,10 @@ pub async fn gui_installed(executable: String, shell: String) -> Result<bool, St
 
 /// Adapter packages YAAM offers to install. The webview names an executable,
 /// never a package, so it cannot install anything outside this list.
-const ADAPTER_PACKAGES: [(&str, &str); 2] = [
+const ADAPTER_PACKAGES: [(&str, &str); 3] = [
     ("claude-agent-acp", "@agentclientprotocol/claude-agent-acp"),
     ("codex-acp", "@agentclientprotocol/codex-acp"),
+    ("pi-acp", "pi-acp"),
 ];
 
 fn adapter_package(executable: &str) -> Option<&'static str> {
@@ -905,6 +944,97 @@ pub async fn gui_install(executable: String, shell: String) -> Result<(), String
 
 /// Spawn an ACP agent for one YAAM session and run the handshake. `command`
 /// runs through the user's shell (login + -c) so PATH matches their terminal.
+/// The reply to a question: ACP takes {action, content}, Codex takes
+/// {answers: {questionId: {answers: [..]}}}. None declines.
+fn question_reply(id: &Value, codex: bool, answer: Option<&Value>) -> String {
+    let result = match (codex, answer) {
+        (false, Some(content)) => json!({"action":"accept","content":content}),
+        (false, None) => json!({"action":"decline"}),
+        (true, answer) => {
+            let mut answers = serde_json::Map::new();
+            for (key, value) in answer.and_then(Value::as_object).into_iter().flatten() {
+                let list: Vec<Value> = match value {
+                    Value::Array(items) => items.iter().map(|v| json!(v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()))).collect(),
+                    Value::String(text) => vec![json!(text)],
+                    other => vec![json!(other.to_string())],
+                };
+                answers.insert(key.clone(), json!({"answers":list}));
+            }
+            json!({"answers":answers})
+        }
+    };
+    json!({"jsonrpc":"2.0","id":id,"result":result}).to_string()
+}
+
+/// Answer an open question; `answer` maps field ids to values, None declines.
+#[tauri::command]
+pub fn acp_answer_question(app: AppHandle, state: State<AcpManager>, agent: String, request: i64, answer: Option<Value>) -> Result<(), String> {
+    let mut sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "acp lock poisoned".to_string())?;
+    let handle = sessions.get_mut(&agent).ok_or("no acp session")?;
+    let (id, codex) = handle.questions.remove(&request).ok_or("This question is no longer open")?;
+    handle
+        .writer
+        .send(question_reply(&id, codex, answer.as_ref()))
+        .map_err(|_| "acp writer closed".to_string())?;
+    emit_event(&app, &agent, &handle.connection, json!({"kind":"answered","requestId":request}));
+    Ok(())
+}
+
+/// Drop the conversation from one earlier message on, in the same session:
+/// Claude via `_session/rewind` at the cursor before that message, Codex via
+/// `thread/revert` before that turn. Files on disk are not touched.
+#[tauri::command]
+pub async fn acp_rewind(state: State<'_, AcpManager>, agent: String, target: String) -> Result<(), String> {
+    if target.is_empty() || target.len() > 200 {
+        return Err("Expected a rewind point".into());
+    }
+    let reply = {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "acp lock poisoned".to_string())?;
+        let handle = sessions.get_mut(&agent).ok_or("no acp session")?;
+        if handle.turn.is_some() || !handle.permissions.is_empty() {
+            return Err("Wait for the current turn to finish.".into());
+        }
+        let sid = handle
+            .session_id
+            .clone()
+            .ok_or("ACP session is still starting")?;
+        let id = token();
+        let line = if handle.codex.is_some() {
+            rpc("thread/revert", Some(id), json!({"threadId":sid,"beforeTurnId":target}))
+        } else {
+            rpc("_session/rewind", Some(id), json!({"sessionId":sid,"cursorId":target}))
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        handle.waiters.insert(id, tx);
+        handle
+            .writer
+            .send(line)
+            .map_err(|_| "acp writer closed".to_string())?;
+        rx
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), reply)
+        .await
+        .map_err(|_| "The agent did not answer the rewind".to_string())?
+        .map_err(|_| "The agent closed".to_string())?
+        .map_err(|e| e["message"].as_str().unwrap_or("The agent refused the rewind").to_string())?;
+    if result["rewound"] == false {
+        let reason = match result["reason"].as_str() {
+            Some("busy") => "the agent is busy",
+            Some("backgroundWork") => "background work is still running",
+            Some("beforeCompaction") => "that message is before the last compaction",
+            _ => "the agent refused",
+        };
+        return Err(format!("Could not rewind: {reason}."));
+    }
+    Ok(())
+}
+
 /// Stop one background task the agent reported (Claude Code's async tasks).
 #[tauri::command]
 pub fn acp_task_stop(state: State<AcpManager>, agent: String, task: String) -> Result<(), String> {
@@ -1030,6 +1160,8 @@ pub fn acp_start(
         cancelling: false,
         initialized: false,
         permissions: HashMap::new(),
+        questions: HashMap::new(),
+        waiters: HashMap::new(),
         resume,
         can_resume: false,
         config: None,
@@ -1513,6 +1645,9 @@ pub fn acp_cancel(
         .send(line)
         .map_err(|_| "acp writer closed".to_string())?;
     handle.cancelling = true;
+    for (_, (id, codex)) in handle.questions.drain() {
+        let _ = handle.writer.send(question_reply(&id, codex, None));
+    }
     for (_, (id, _)) in handle.permissions.drain() {
         let _ = handle
             .writer
@@ -1658,6 +1793,16 @@ pub async fn acp_stop(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn question_replies_match_each_protocol() {
+        let acp: Value = serde_json::from_str(&question_reply(&json!(4), false, Some(&json!({"q":"Yes"})))).unwrap();
+        assert_eq!(acp["result"], json!({"action":"accept","content":{"q":"Yes"}}));
+        let declined: Value = serde_json::from_str(&question_reply(&json!("r"), false, None)).unwrap();
+        assert_eq!(declined["result"], json!({"action":"decline"}));
+        let codex: Value = serde_json::from_str(&question_reply(&json!(9), true, Some(&json!({"db":"Postgres","envs":["dev","prod"]})))).unwrap();
+        assert_eq!(codex["result"], json!({"answers":{"db":{"answers":["Postgres"]},"envs":{"answers":["dev","prod"]}}}));
+    }
     use super::*;
 
     #[test]

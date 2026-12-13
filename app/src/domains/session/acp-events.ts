@@ -1,6 +1,7 @@
 // Native ACP events belong to the session even when no pane is mounted.
 // Conversation history and the composer draft persist. Pending decisions
 // and readiness belong to the live process.
+import { readQuestion } from './gui-question'
 import type { AcpDecision, AcpItem, Agent, AppState, EscOption, GuiAttachment, GuiOption, GuiPromptContext, GuiTask } from '../../core/types'
 import { dispatch, useAppStore } from '../../core/store'
 import { isDetachedAgent } from '../workspace/state'
@@ -368,6 +369,23 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
         }
         break
       }
+      // A point before a user message that the agent can rewind to: it belongs
+      // to the newest message that has none yet.
+      if (update.sessionUpdate === 'cursor_update') {
+        const anchor = record(update.anchor)
+        const cursor = clip(str(update.cursorId), 200)
+        if (!cursor || anchor.type !== 'user_message' || anchor.position !== 'before' || !record(update.capabilities).rewind) break
+        change(id, a => {
+          const feed = a.acpFeed ?? []
+          if (feed.some(i => i.rewind === cursor)) return a
+          const at = feed.findLastIndex(i => i.kind === 'user')
+          if (at < 0 || feed[at].rewind) return a
+          const next = feed.slice()
+          next[at] = { ...feed[at], rewind: cursor }
+          return { ...a, acpFeed: next }
+        })
+        break
+      }
       if (typeof update.sessionUpdate === 'string' && update.sessionUpdate.startsWith('async_task_')) {
         patchGui(id, { tasks: applyTask(agent.acpLive?.tasks ?? [], update) })
         break
@@ -439,7 +457,21 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
       if (!pending.length) showDecision(deps, id, decision)
       break
     }
+    case 'question': {
+      const question = readQuestion(Number(e.requestId), str(e.source), record(e.params))
+      if (!question || !Number.isSafeInteger(question.requestId)) return
+      patchGui(id, { questions: [...(agent.acpLive?.questions ?? []).filter(q => q.requestId !== question.requestId), question] })
+      deps.setNeedsInput(id, question.message || question.fields[0]?.title || 'The agent has a question')
+      break
+    }
     case 'answered': {
+      const open = agent.acpLive?.questions ?? []
+      if (open.some(q => q.requestId === e.requestId)) {
+        const rest = open.filter(q => q.requestId !== e.requestId)
+        patchGui(id, { questions: rest.length ? rest : undefined })
+        if (!rest.length && !pending.length) deps.clearNeeds(id, 'Answered')
+        return
+      }
       const decision = pending.find(d => d.requestId === e.requestId)
       if (!decision) return
       const rest = pending.filter(d => d !== decision)
@@ -475,7 +507,7 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
         ...append(a, { id: key, retryOf, authRequired: auth || undefined, kind: failed ? 'error' : 'notice', text: text === 'end turn' ? 'Turn finished' : text }),
         responding: false,
         acpCanResume: a.typeId === 'codex-app-server' && e.kind === 'response' && !failed ? true : a.acpCanResume,
-        acpLive: { ...a.acpLive, busy: false, cancelling: false, pending: e.retainPermissions ? pending : [], sendingQueued: sendNext, queuePaused: !!queued.length && !sendNext, ...(e.kind === 'error' ? { ready: false, error: text } : {}) },
+        acpLive: { ...a.acpLive, busy: false, cancelling: false, pending: e.retainPermissions ? pending : [], ...(!e.retainPermissions && { questions: undefined }), sendingQueued: sendNext, queuePaused: !!queued.length && !sendNext, ...(e.kind === 'error' ? { ready: false, error: text } : {}) },
         log: [...a.log.slice(-199), { t: failed ? 'err' : 'out', x: clip(summary + '\n' + text, 4000) }],
       }))
       if (e.kind === 'response') deps.onFinish?.(id, clip(summary + '\n' + text, 8000))

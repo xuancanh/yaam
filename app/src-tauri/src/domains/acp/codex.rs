@@ -231,7 +231,8 @@ impl Codex {
         let update = match method {
             "turn/started" => {
                 self.turn = native_turn.map(str::to_owned);
-                return Inbound::Ignored;
+                // The UI keeps this to rewind to before the turn (thread/revert).
+                json!({"sessionUpdate":"cursor_update","cursorId":native_turn,"anchor":{"type":"user_message","position":"before"},"capabilities":{"rewind":{}}})
             }
             "turn/completed" => {
                 self.turn = None;
