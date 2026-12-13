@@ -5,7 +5,6 @@ import { guiSandboxStatus } from './sandbox'
 import { failedPrompt } from './gui-retry'
 import { InterruptedQueue, WaitingForStop } from './GuiInterruption'
 import { GuiRecovery } from './GuiRecovery'
-import { GuiTools } from './GuiTools'
 import { useAppStore } from '../../core/store'
 import { GuiInput } from './GuiInput'
 import { GuiContext } from './GuiContext'
@@ -16,7 +15,7 @@ import { ProposedChanges } from '../../components/ProposedChanges'
 import { Markdown } from '../../components/Markdown'
 import { Icon } from '../../components/ui'
 import { deliverAcpAnswer, guiError, patchGui, setGuiDraft } from './acp-events'
-import { failedItem, workSummary } from './gui-work'
+import { failedItem, turnEndLabel, workSummary } from './gui-work'
 
 const row = { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } as const
 const card = { background: 'var(--panel)', border: '1px solid var(--line2)', borderRadius: 12, padding: '10px 12px' }
@@ -35,13 +34,18 @@ function ToolTitle({ item }: { item: AcpItem }) {
   </>
 }
 
+function UserBubble({ text }: { text: string }) {
+  return <div className="gui-user" style={{ alignSelf: 'flex-end', maxWidth: '85%', whiteSpace: 'pre-wrap', marginTop: 10, padding: '10px 15px',
+    background: 'var(--panel2)', border: '1px solid var(--line2)', borderRadius: 18, borderBottomRightRadius: 6, color: 'var(--text)' }}>{text}</div>
+}
+
 const Item = memo(function Item({ item, name }: { item: AcpItem; name: string }) {
   switch (item.kind) {
     case 'correction':
     case 'user':
-      return <div style={{ ...card, alignSelf: 'flex-end', maxWidth: '88%', whiteSpace: 'pre-wrap', background: 'var(--panel2)', borderBottomRightRadius: 3 }}>{item.text}</div>
+      return <UserBubble text={item.text} />
     case 'assistant':
-      return <div aria-label={name}><Markdown text={item.text} /></div>
+      return <div className="gui-prose" aria-label={name}><Markdown text={item.text} /></div>
     case 'thought':
       return <details style={secondary}><summary style={{ cursor: 'pointer' }}>Thinking</summary><Markdown text={item.text} /></details>
     case 'tool': {
@@ -100,10 +104,10 @@ function liveStep(item: AcpItem) {
 
 /** One turn's tool calls and thinking, folded to a recap. The answer, plans,
  * delegation, approvals and errors stay outside it. */
-const Work = memo(function Work({ items, live, name }: { items: AcpItem[]; live: boolean; name: string }) {
+const Work = memo(function Work({ items, live, name, open }: { items: AcpItem[]; live: boolean; name: string; open: boolean }) {
   const failed = items.filter(failedItem).length
   const step = live ? liveStep(items.at(-1)!) : undefined
-  return <details className="gui-work" style={secondary}>
+  return <details className="gui-work" style={secondary} open={open}>
     <summary style={{ cursor: 'pointer', color: step ? 'var(--text2)' : undefined }}>
       {step ? <span className="mono">{step}</span> : workSummary(items)}
       {failed > 0 && <span style={{ color: 'var(--red-soft)' }}> · {failed} failed</span>}
@@ -114,18 +118,55 @@ const Work = memo(function Work({ items, live, name }: { items: AcpItem[]; live:
   </details>
 })
 
+type Steps = 'summary' | 'all' | 'hidden'
+const STEPS: [Steps, string][] = [['summary', 'Summary'], ['all', 'All steps'], ['hidden', 'Answers only']]
+
+/** How much tool work the transcript shows. Ctrl+O cycles it, as in Claude Code. */
+function StepsControl({ value, onChange }: { value: Steps; onChange: (v: Steps) => void }) {
+  return <div role="radiogroup" aria-label="Show steps" style={{ display: 'flex', gap: 2, background: 'var(--bg)', border: '1px solid var(--line)', borderRadius: 8, padding: 2 }}>
+    {STEPS.map(([v, label]) => <button key={v} role="radio" aria-checked={value === v} title={'Show ' + label.toLowerCase() + ' · Ctrl+O cycles'}
+      onClick={() => onChange(v)}
+      style={{ border: 'none', borderRadius: 6, padding: '2px 8px', fontSize: 11, cursor: 'pointer',
+        background: value === v ? 'var(--panel3)' : 'transparent', color: value === v ? 'var(--text2)' : 'var(--mut)' }}>{label}</button>)}
+  </div>
+}
+
 const workItem = (i: AcpItem) => i.kind === 'thought' || (i.kind === 'tool' && !i.children?.length)
 
-const Transcript = memo(function Transcript({ feed, name, busy }: { feed: AcpItem[]; name: string; busy: boolean }) {
+/** Closes a turn: how long it took, and a way into the diff when it edited files. */
+function TurnEnd({ item, started, edited, onReview }: { item: AcpItem; started?: number; edited: boolean; onReview?: () => void }) {
+  return <div className="gui-turn-end" style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--dim)', fontSize: 12 }}>
+    <span style={{ flex: 1, height: 1, background: 'var(--line)' }} />
+    <span>{turnEndLabel(item.text, started, item.at)}</span>
+    {edited && onReview && <button className="link-btn" onClick={onReview} style={{ fontSize: 12, color: 'var(--accent)' }}>Review changes</button>}
+    <span style={{ flex: 1, height: 1, background: 'var(--line)' }} />
+  </div>
+}
+
+const Transcript = memo(function Transcript({ feed, name, busy, onReview, steps }: { feed: AcpItem[]; name: string; busy: boolean; onReview?: () => void; steps: Steps }) {
   const groups: AcpItem[][] = []
   for (const item of feed) {
     const last = groups.at(-1)
     if (last && workItem(item) && workItem(last[0])) last.push(item)
     else groups.push([item])
   }
-  return groups.map((group, index) => group.length < 2 || !workItem(group[0])
-    ? <Item key={group[0].id} item={group[0]} name={name} />
-    : <Work key={group[0].id} items={group} live={busy && index === groups.length - 1} name={name} />)
+  let started: number | undefined
+  let edited = false
+  return groups.map((group, index) => {
+    const first = group[0]
+    if (first.kind === 'user') { started = first.at; edited = false }
+    if (group.some(i => i.kind === 'tool' && ['edit', 'delete', 'move'].includes(i.tool ?? ''))) edited = true
+    if (first.kind === 'notice' && started != null && first.at != null) {
+      const end = <TurnEnd key={first.id} item={first} started={started} edited={edited} onReview={onReview} />
+      started = undefined
+      return end
+    }
+    if (workItem(first) && steps === 'hidden') return null
+    if (workItem(first) && steps === 'all') return group.map(item => <Item key={item.id} item={item} name={name} />)
+    return group.length < 2 || !workItem(first)
+      ? <Item key={first.id} item={first} name={name} />
+      : <Work key={first.id} items={group} live={busy && index === groups.length - 1} name={name} open={false} />
+  })
 })
 
 /** A local coding thread in the regular Work pane. File review and a separate
@@ -133,7 +174,9 @@ const Transcript = memo(function Transcript({ feed, name, busy }: { feed: AcpIte
 export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, openShell }: {
   agent: Agent; active: boolean; toggleChanges: () => void; changesOpen: boolean; openShell?: () => void
 }) {
-  const { sendPrompt } = useActions()
+  const { sendPrompt, updateSettings } = useActions()
+  const steps = useConductorSelector(s => s.settings.guiSteps) ?? 'summary'
+  const cycleSteps = () => updateSettings({ guiSteps: STEPS[(STEPS.findIndex(([v]) => v === steps) + 1) % STEPS.length][0] })
   const agent = useConductorSelector(s => s.agents.find(a => a.id === initial.id)) ?? initial
   const { id, acpLive: live, status } = agent
   const feed = agent.acpFeed ?? []
@@ -241,26 +284,42 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
   const state = decision || busy ? '' : auth ? 'Sign-in required' : ready ? '' : error ? 'Not connected' : 'Connecting…'
   // A new thread reads like a blank page: greeting and composer centered
   // together, docking to the bottom after the first message.
-  const empty = !feed.length && !stopped
+  // The opening message of a new thread waits here until the agent is ready.
+  const boot = !feed.length && !stopped ? live?.boot : undefined
+  const empty = !feed.length && !stopped && !boot
+  const [away, setAway] = useState(false)
   return (
-    <div className="gui-surface" role="region" aria-label={agent.name + ' in ' + agent.cwd}>
+    <div className="gui-surface" role="region" aria-label={agent.name + ' in ' + agent.cwd}
+      onKeyDown={e => { if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'o') { e.preventDefault(); cycleSteps() } }}>
     <div style={{ display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: 0, flex: 1, overflowWrap: 'anywhere' }}>
-      <GuiTools agent={agent} changesOpen={changesOpen} toggleChanges={toggleChanges} />
       <div ref={scroller} onMouseUp={() => setGuiSelection(id, window.getSelection()?.toString().trim() ?? '')} onScroll={e => {
         const el = e.currentTarget
         follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 50
+        if (away === follow.current) setAway(!follow.current)
       }} style={{ ...(empty ? { flex: 'none', marginTop: 'auto' } : { flex: 1 }), minHeight: 0, overflow: 'auto', padding: '20px clamp(12px, 3%, 30px)', display: 'flex', flexDirection: 'column' }}>
-        <div style={{ ...column, display: 'flex', flexDirection: 'column', gap: 12, fontSize: 14, lineHeight: 1.6, marginBlock: feed.length ? 0 : 'auto' }}>
-          {!feed.length && <div style={{ textAlign: 'center' }}>
-            <div className="grotesk" style={{ fontSize: 22, fontWeight: 600 }}>{stopped ? 'Session ended' : 'What should we build?'}</div>
+        <div style={{ ...column, display: 'flex', flexDirection: 'column', gap: 14, fontSize: 15, lineHeight: 1.65, marginBlock: feed.length || boot ? 0 : 'auto' }}>
+          {!feed.length && !boot && <div style={{ textAlign: 'center' }}>
+            <div className="grotesk" style={{ fontSize: 22, fontWeight: 600 }}>{status === 'error' ? 'The agent stopped' : stopped ? 'Session ended' : 'What should we build?'}</div>
             <div style={{ ...secondary, marginTop: 4 }}>{agent.name} in {agent.cwd?.split('/').filter(Boolean).at(-1) ?? agent.cwd}</div>
           </div>}
           {agent.acpHistoryClipped && <div style={{ ...secondary, textAlign: 'center' }}>Earlier messages are not kept.</div>}
-          <Transcript feed={feed} name={agent.name} busy={busy} />
+          <Transcript feed={feed} name={agent.name} busy={busy} onReview={changesOpen ? undefined : toggleChanges} steps={steps} />
+          {boot && <>
+            <UserBubble text={boot} />
+            <span role="status" style={{ ...secondary, color: 'var(--accent)' }}>Starting {agent.name}…</span>
+          </>}
           {busy && !decision && (live?.cancelling
             ? <span role="status" style={{ ...secondary, color: 'var(--accent)' }}>Stopping…</span>
             : <BusyLine key={live?.turnId} turn={id + ':' + live?.connection + ':' + live?.turnId} label={live?.delivery === 'queued' ? 'Sending' : 'Working'} />)}
         </div>
+        {away && <button className="open-btn gui-latest" onClick={() => {
+          const el = scroller.current
+          if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+          follow.current = true
+          setAway(false)
+        }} style={{ position: 'sticky', bottom: 4, alignSelf: 'center', marginTop: 8, padding: '5px 14px', borderRadius: 16, fontSize: 12, boxShadow: '0 4px 16px rgba(0,0,0,.3)', display: 'flex', alignItems: 'center', gap: 6 }}>
+          <Icon size={13} stroke={2} paths={['M12 5v14', 'M19 12l-7 7-7-7']} /> Latest
+        </button>}
       </div>
       <div style={{ padding: '6px clamp(12px, 3%, 30px) 12px', maxHeight: '70%', overflow: 'auto', marginBottom: empty ? 'auto' : undefined }}>
         <div style={{ ...column, containerType: 'inline-size', containerName: 'gui-composer', display: 'grid', gap: 8 }}>
@@ -353,7 +412,8 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
                     disabled={disabled} onClick={() => void submit()}><Icon size={15} stroke={2.2} paths={['M12 19V5', 'M5 12l7-7 7 7']} /></button>}
               </div>
             </div>
-            {(sandbox.active || live?.usage) && <div style={{ ...row, ...secondary, gap: 10, padding: '0 8px', fontSize: 11.5 }}>
+            {<div style={{ ...row, ...secondary, gap: 10, padding: '0 4px', fontSize: 11.5 }}>
+              {feed.length > 0 && <StepsControl value={steps} onChange={v => updateSettings({ guiSteps: v })} />}
               <span style={{ flex: 1 }} />
               {sandbox.active && <span>{sandbox.label}</span>}
               {live?.usage && <span title={live.usage.used.toLocaleString() + ' / ' + live.usage.size.toLocaleString() + ' tokens'}

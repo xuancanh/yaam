@@ -984,7 +984,15 @@ button {
 .gui-composer { transition: border-color .12s; }
 .gui-composer:focus-within { border-color: var(--line3); }
 .gui-chip:not(:disabled):hover { background: var(--panel3) !important; border-color: var(--line2) !important; }
-.gui-work > summary { list-style: none; }
+.gui-work > summary { list-style: none; display: inline-block; padding: 3px 8px 3px 4px; margin-left: -4px; border-radius: 6px; transition: background .12s, color .12s; }
+.gui-work > summary:hover { background: var(--panel2); color: var(--text2); }
+/* Reply text reads as prose: real paragraph spacing. Markdown sets tight
+   inline margins for dense surfaces, so this scoped override wins on purpose. */
+.gui-prose { color: var(--text); }
+.gui-prose > * { margin-block: 0 !important; }
+.gui-prose > * + * { margin-top: .75em !important; }
+.link-btn { background: none; border: none; padding: 0; cursor: pointer; font: inherit; }
+.link-btn:hover { text-decoration: underline; }
 .gui-work > summary::-webkit-details-marker { display: none; }
 .gui-work > summary::before { content: '›'; display: inline-block; width: 12px; transition: transform .12s; }
 .gui-work[open] > summary::before { transform: rotate(90deg); }

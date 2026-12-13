@@ -32,7 +32,7 @@ const selectionFor = (sid: string | null | undefined): string =>
 
 const IS_MAC = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform)
 
-export function useGlobalEffects(actions?: Pick<ConductorActions, 'jumpToAttention' | 'runAddonContribution'>): void {
+export function useGlobalEffects(actions?: Pick<ConductorActions, 'jumpToAttention' | 'runAddonContribution' | 'newThread'>): void {
   // appearance: stamp theme/density/typography onto <html> now and on every
   // settings change; re-resolve the 'system' theme when the OS scheme flips
   useEffect(() => {
@@ -173,8 +173,11 @@ export function useGlobalEffects(actions?: Pick<ConductorActions, 'jumpToAttenti
         zoom(-1) // ⌘/Ctrl − — zoom out
       } else if (mod && !e.altKey && e.key === '0') {
         zoom(0) // ⌘/Ctrl 0 — reset zoom
-      } else if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 't') {
-        e.preventDefault() // ⌘T — new agent session (in the Work view)
+      } else if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 't' && actions) {
+        e.preventDefault() // ⌘T: new GUI thread
+        actions.newThread()
+      } else if (mod && !e.altKey && e.shiftKey && e.key.toLowerCase() === 't') {
+        e.preventDefault() // ⌘⇧T: new terminal session
         dispatch(s => ({ ...s, view: 'workspace', newSessionOpen: true, newSessionCwd: undefined }))
       } else if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'n') {
         e.preventDefault() // ⌘N — new board task

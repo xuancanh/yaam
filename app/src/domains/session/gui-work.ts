@@ -32,3 +32,18 @@ export function workSummary(items: AcpItem[]) {
   ].filter(Boolean) as string[]
   return parts.length ? parts.join(' · ') : 'Thought'
 }
+
+/** "12s", "1m 12s", "1h 3m". */
+export function duration(ms: number) {
+  const s = Math.max(0, Math.round(ms / 1000))
+  if (s < 60) return s + 's'
+  if (s < 3600) return Math.floor(s / 60) + 'm ' + (s % 60) + 's'
+  return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm'
+}
+
+/** The line that closes a turn: how long it worked, or why it stopped. */
+export function turnEndLabel(text: string, started?: number, ended?: number) {
+  const took = started != null && ended != null && ended >= started ? duration(ended - started) : undefined
+  if (text === 'Turn finished') return took ? 'Worked for ' + took : 'Done'
+  return took ? text[0].toUpperCase() + text.slice(1) + ' after ' + took : text
+}

@@ -66,7 +66,8 @@ function PaletteBody() {
     const cmds: Command[] = [
       // the master composer can only refuse without a brain — route to Settings
       ...(master ? [{ id: 'route', label: 'Route a task…', hint: 'compose', icon: 'route', run: a.focusComposer }] : []),
-      { id: 'new', label: 'New agent session', hint: '⌘T', icon: 'plus', run: a.openNewSession },
+      { id: 'thread', label: 'New thread', hint: '⌘T', icon: 'plus', run: () => { a.newThread() } },
+      { id: 'new', label: 'New terminal session', hint: '⌘⇧T', icon: 'plus', run: a.openNewSession },
       { id: 'newtask', label: 'New board task', hint: '⌘N', icon: 'plus', run: a.openNewTask },
       { id: 'attention', label: 'Jump to next session needing you', hint: '⌘⇧A', icon: 'go', run: a.jumpToAttention },
       { id: 'layout-1', label: 'Layout: single pane', hint: 'layout', icon: 'split', run: () => a.setPaneLayout([1]) },

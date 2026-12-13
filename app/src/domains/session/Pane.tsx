@@ -19,6 +19,8 @@ import { onEnsureFilesPanel } from './open-file-bus'
 import { sessionFs } from './remote-native'
 import { SuggestionChips } from './SuggestionChips'
 import { GuiPane } from './GuiPane'
+import { GuiDraft } from './GuiDraft'
+import { ChangedButton, useRepoStatus } from './GuiTools'
 import { TerminalPane } from './TerminalPane'
 import { QuickShell, disposeQuickShell, onQuickShellToggle } from './QuickShell'
 import { WorktreeMergeBar } from './WorktreeMergeBar'
@@ -141,7 +143,7 @@ function DockStrip({ label, dock, onDock, onPopup, onClose, full, onToggleFull, 
 // Memoized: Workspace re-renders on layout and status changes, and every pane's
 // docked panels (diffs, file tree) re-rendered with it.
 export const Pane = memo(function Pane({ agent, index, active, showRing, maximized, standalone }: { agent: Agent; index: number; active: boolean; showRing: boolean; maximized: boolean; standalone?: boolean }) {
-  const { setActivePane, openPanel, resume, stopSession, toggleMaximize, minimizePane, renameSession, refreshTerminal, archiveSession } = useActions()
+  const { setActivePane, openPanel, resume, stopSession, toggleMaximize, minimizePane, renameSession, refreshTerminal, archiveSession, deleteSession } = useActions()
   // the board task this session is working (drives the review footer in Changes)
   const task = useConductorSelector(x => x.tasks.find(t =>
     !t.archived && (t.agentId === agent.id || (t.agentIds ?? []).includes(agent.id))))
@@ -154,6 +156,7 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
   // a task waiting on review lands with its changes open (snapshot at mount —
   // live task updates must not fight the user's toggle)
   const [gitOpen, setGitOpen] = useState(() => gitOpenCache.get(agent.id) ?? task?.col === 'review')
+  const repo = useRepoStatus(agent)
   const [gitDock, setGitDock] = useState<PanelDock>(gitDockCache.get(agent.id) ?? 'right')
   const [filesDock, setFilesDock] = useState<PanelDock>(filesDockCache.get(agent.id) ?? 'right')
   const [gitPopup, setGitPopup] = useState(false)
@@ -247,12 +250,13 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
         <div style={{ minWidth: 0, overflow: 'hidden' }}>
           <EditableName name={agent.name} onRename={name => renameSession(agent.id, name)} fontSize={12.5} />
           <div className="mono" style={{ fontSize: 10, color: 'var(--dim)', marginTop: 1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-            {agent.repo} · {agent.branch}{machineLabel ? <span style={{ color: 'var(--accent)' }}> · {machineLabel}</span> : null}{agent.worktree ? <span style={{ color: 'var(--amber)' }}> · isolated</span> : null}{agent.detached ? <span style={{ color: 'var(--green)' }}> · detached</span> : null}
+            {agent.repo}{agent.acp ? (repo ? ' · ' + repo.branch : '') : ' · ' + agent.branch}{machineLabel ? <span style={{ color: 'var(--accent)' }}> · {machineLabel}</span> : null}{agent.worktree ? <span style={{ color: 'var(--amber)' }}> · isolated</span> : null}{agent.detached ? <span style={{ color: 'var(--green)' }}> · detached</span> : null}
           </div>
         </div>
         <div style={{ marginLeft: 6 }}>
           <StatusPill agent={agent} />
         </div>
+        {agent.acp && !!repo?.changed && <ChangedButton changed={repo.changed} open={gitOpen} onToggle={() => setGitOpen(v => { gitOpenCache.set(agent.id, !v); return !v })} />}
         <div style={{ flex: 1 }} />
         <button
           className="icon-btn"
@@ -362,7 +366,7 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
           </ContextMenu>
         )}
         <div style={SEP} />
-        {agent.kind !== 'chat' && (agent.status === 'idle' || agent.status === 'error') && (
+        {agent.kind !== 'chat' && !agent.guiDraft && (agent.status === 'idle' || agent.status === 'error') && (
           <button className="icon-btn" title={agent.acp && !agent.acpCanResume ? "Start a fresh GUI session" : "Resume session"} style={{ width: 27, height: 27, borderRadius: 7, color: 'var(--green)' }} onClick={e => { e.stopPropagation(); resume(agent.id) }}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5l11 7-11 7z" /></svg>
           </button>
@@ -390,6 +394,12 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
           style={{ width: 27, height: 27, borderRadius: 7 }}
           onClick={e => {
             e.stopPropagation()
+            if (agent.guiDraft) {
+              if (!agent.acpDraft?.trim()) { deleteSession(agent.id); return }
+              void confirmAction({ title: 'Discard this draft?', detail: 'The unsent message is lost.', confirmLabel: 'Discard', danger: true })
+                .then(ok => { if (ok) deleteSession(agent.id) })
+              return
+            }
             const running = agent.status === 'running' || agent.status === 'needs'
             void confirmAction({
               title: `Close “${agent.name}”?`,
@@ -542,6 +552,8 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
                   <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
                     {agent.kind === 'chat'
                       ? <ChatPane agent={agent} active={active} />
+                      : agent.guiDraft
+                        ? <GuiDraft key={agent.id} agent={agent} />
                       : agent.acp
                         ? <GuiPane key={agent.id} agent={agent} active={active} changesOpen={gitOpen}
                             openShell={shellOpen ? undefined : toggleShell}

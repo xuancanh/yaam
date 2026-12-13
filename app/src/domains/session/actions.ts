@@ -15,6 +15,7 @@ import { envPrefix, sendPromptToSession, typeForCommand } from './command'
 import { pausedSession } from '../../core/session-record'
 import { guiError, promptGui } from './acp-events'
 import { guiMcpServers } from './gui-mcp'
+import { draftBlocker, draftThread, threadAgents } from './thread-draft'
 import { startGuiAgent } from './start-gui-agent'
 import { adapterFor } from '../../core/agent-adapters'
 import { withSensingFlags } from './sensing-flags'
@@ -66,6 +67,10 @@ export interface SessionActions {
   unarchiveSession: (id: string) => void
   deleteSession: (id: string) => void
   resume: (id: string, fresh?: boolean, guiMcp?: string[], guiCommand?: string) => void
+  /** Open a blank GUI thread; nothing runs until its first message. */
+  newThread: (cwd?: string, typeId?: string) => string | null
+  /** Start a draft thread's agent with `text` as its opening message. */
+  startThread: (id: string, text: string) => boolean
   /** user-initiated full terminal reset (modes + scrollback) — the manual fix
    *  for a corrupted pane; never triggered automatically */
   refreshTerminal: (id: string) => void
@@ -250,6 +255,7 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
       }
       const agent = stateRef.current.agents.find(a => a.id === id)
       if (agent?.kind === 'chat') return // chat agents have no process; just send a message
+      if (agent?.guiDraft) return // a draft starts from its first message, not from resume
       // Keep the old ID until the replacement confirms its identity.
       if (agent?.acp && agent.cmd) {
         if (agent.status === 'running' || agent.status === 'needs') return
@@ -468,6 +474,70 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
       port.restoreTerminalModes(id)
       port.resetTerminal(id)
       flash('Terminal cleared')
+    },
+
+    newThread: (cwd, typeId) => {
+      const agent = draftThread(stateRef.current, { cwd, typeId })
+      if (!agent) { flash('No GUI agent is enabled. Turn one on in Settings → Agents.'); return null }
+      dispatch(s => ({ ...focusSessionIn({ ...s, agents: s.agents.concat([agent]) }, agent.id), newSessionOpen: false }))
+      return agent.id
+    },
+
+    startThread: (id, text) => {
+      const st = stateRef.current
+      const draft = st.agents.find(a => a.id === id)
+      const prompt = text.trim()
+      if (!draft?.guiDraft || !draft.acp || !prompt) return false
+      const blocked = draftBlocker(draft)
+      if (blocked) { flash(blocked); return false }
+      const { isolate, sandbox, mcp } = draft.guiDraft
+      const acpLive = { connection: crypto.randomUUID(), boot: prompt }
+      const started: Agent = {
+        ...draft, guiDraft: undefined, status: 'running', launchedAt: Date.now(), acpLive,
+        sandbox: sandbox ? {} : undefined,
+        log: [{ t: 'sys', x: `spawning · ${draft.cmd} @ ${draft.cwd}` }],
+      }
+      dispatch(s => ({
+        ...s,
+        agents: s.agents.map(a => a.id === id ? started : a),
+        settings: {
+          ...s.settings,
+          recentCwds: rememberCwd(s.settings.recentCwds, draft.cwd ?? '', undefined),
+          ...(draft.typeId ? { agentTypeUsage: recordTypeUse(s.settings.agentTypeUsage, draft.typeId) } : {}),
+        },
+      }))
+      // A thread that never started goes back to being a draft, text intact,
+      // so the fix (install, sign in, another folder) is one Enter away.
+      const fail = (err: unknown) => dispatch(s => ({
+        ...s,
+        agents: s.agents.map(a => a.id === id && a.acpLive?.connection === acpLive.connection && !a.acpFeed?.length
+          ? { ...a, guiDraft: draft.guiDraft, status: 'idle' as const, acpLive: undefined, cwd: draft.cwd, worktree: undefined, sandbox: undefined,
+              acpDraft: a.acpDraft?.trim() ? a.acpDraft : prompt, launchedAt: undefined, log: [{ t: 'err' as const, x: String(err).replace(/^Error: /, '') }] }
+          : a.id === id && a.acpLive?.connection === acpLive.connection
+            ? { ...a, status: 'error' as const, log: a.log.concat([{ t: 'err' as const, x: String(err) }]) } : a),
+      }))
+      const type = threadAgents(st.agentTypes).find(t => t.id === draft.typeId)
+      const servers = guiMcpServers(mcp ?? [], st.mcpServers ?? [])
+      const shell = st.settings?.shell || 'zsh'
+      const spawn = (dir: string) => {
+        const current = stateRef.current.agents.find(a => a.id === id)
+        if (current?.acpLive?.connection !== acpLive.connection) return Promise.resolve()
+        return startGuiAgent(port, current, dir, shell, type?.env, undefined, servers)
+      }
+      if (isolate) {
+        port.createWorktree(draft.cwd!, id).then(wt => {
+          dispatch(s => ({
+            ...s,
+            agents: s.agents.map(a => a.id === id
+              ? { ...a, cwd: wt.workdir, worktree: { root: wt.root, base: wt.base, workdir: wt.workdir },
+                  log: a.log.concat([{ t: 'sys' as const, x: `isolated in worktree ${wt.root}` }]) }
+              : a),
+          }))
+          return spawn(wt.workdir)
+        }).catch(fail)
+      } else spawn(draft.cwd!).catch(fail)
+      logEvent('route', id, 'Started thread · ' + draft.name)
+      return true
     },
 
     newRealSession: (command, cwd, terminalShell, isolate, detached, machineId, sandbox, typeId, draft, guiMcp) => {

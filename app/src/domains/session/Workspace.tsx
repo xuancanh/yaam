@@ -3,7 +3,7 @@ import { terminalSelection } from '../../core/terminals'
 import { useCallback, useState } from 'react'
 import type { MouseEvent } from 'react'
 import { useActions, useConductorSelector, shallowEqual, shallowEqualIgnoringOutput } from '../../store'
-import { ACCENT, hexToRgba, indicatorColor, RESPONDING_COLOR, TAB_COLORS, uiTint } from '../../core/data'
+import { ACCENT, hexToRgba, indicatorColor, TAB_COLORS, uiTint } from '../../core/data'
 import type { Agent, BoardTask, TabGroup } from '../../core/types'
 import { IC, Icon } from '../../components/ui'
 import { ContextMenu } from '../../components/ContextMenu'
@@ -15,6 +15,7 @@ import { groupRows, LAYOUT_VARIANTS } from './layout-state'
 import { Pane } from './Pane'
 import { SessionHoverPreview } from './SessionHoverPreview'
 import { brainOn } from '../../llm/client'
+import { sessionState } from '../../core/session-state'
 
 /** Draw a compact visual preview of a row partition (panes per row). */
 function LayoutGlyph({ rows, color }: { rows: number[]; color: string }) {
@@ -245,7 +246,7 @@ function LayoutMenu({ group }: { group: TabGroup | undefined }) {
 /** empty grid section: click to pick which session lives here */
 function EmptySlot({ index }: { index: number }) {
   const s = useConductorSelector(x => ({ agents: x.agents, activeWorkspace: x.activeWorkspace, groups: x.groups, activeGroup: x.activeGroup }), shallowEqualIgnoringOutput)
-  const { assignPane, openNewSession, setActivePane } = useActions()
+  const { assignPane, openNewSession, setActivePane, newThread } = useActions()
   const [picking, setPicking] = useState(false)
   // assignable: loose sessions, plus sessions sitting alone in a single-pane
   // group (assigning pulls them over and dissolves the emptied group) —
@@ -318,7 +319,18 @@ function EmptySlot({ index }: { index: number }) {
             }}
           >
             <Icon paths={IC.plus} size={13} stroke={2} />
-            New session…
+            New terminal session…
+          </button>
+          <button
+            className="palette-item"
+            onClick={() => { setActivePane(index); newThread(); setPicking(false) }}
+            style={{
+              width: '100%', display: 'flex', alignItems: 'center', gap: 8, padding: '8px 10px',
+              background: 'transparent', border: 'none', color: 'var(--accent)', fontSize: 12.5, fontWeight: 600, borderRadius: 8,
+            }}
+          >
+            <Icon paths={IC.plus} size={13} stroke={2} />
+            New thread
           </button>
         </div>
       )}
@@ -330,7 +342,7 @@ function EmptySlot({ index }: { index: number }) {
  *  and the dock — or, in Runs mode, the triage rail + session pane. */
 export function Workspace() {
   const s = useConductorSelector(x => ({ agents: x.agents, tasks: x.tasks, activeWorkspace: x.activeWorkspace, groups: x.groups, activeGroup: x.activeGroup, minimizedIds: x.minimizedIds, newSessionOpen: x.newSessionOpen, newSessionCwd: x.newSessionCwd, workMode: x.settings.workMode ?? 'tabs', brainConfigured: brainOn(x.settings) }), shallowEqualIgnoringOutput)
-  const { focusTab, activateGroup, closeGroup, openNewSession, closeNewSession, restoreSession, setRowSplit, setColSplit, updateSettings, dismissNeeds } = useActions()
+  const { focusTab, activateGroup, closeGroup, openNewSession, newThread, closeNewSession, restoreSession, setRowSplit, setColSplit, updateSettings, dismissNeeds } = useActions()
   const runsMode = s.workMode === 'runs'
   const [tabMenu, setTabMenu] = useState<TabMenuState | null>(null)
   const closeTabMenu = useCallback(() => setTabMenu(null), [])
@@ -415,11 +427,11 @@ export function Workspace() {
   }
   const tabDot = (a: Agent) => {
     const flash = a.status === 'needs' || a.attention
-    const responding = !flash && a.status === 'running' && !!a.responding
-    const active = flash || responding
-    const color = uiTint(responding ? RESPONDING_COLOR : indicatorColor(a))
+    const state = sessionState(a)
+    const active = state.pulse
+    const color = uiTint(state.color)
     const dot = (
-      <span style={{
+      <span title={state.label} style={{
         width: active ? 9 : 8, height: active ? 9 : 8, borderRadius: '50%',
         background: color, flexShrink: 0,
         animation: active ? 'cpulse 1.1s ease-in-out infinite' : 'none',
@@ -431,7 +443,7 @@ export function Workspace() {
       <span
         role="button"
         className="tab-dot-dismiss"
-        title={a.status === 'needs' ? 'Needs action. Click to dismiss' : 'Needs a look. Click to dismiss'}
+        title={state.label + '. Click to dismiss'}
         aria-label={`Dismiss ${a.name}'s alert`}
         onClick={dismissDot(a)}
         onMouseDown={e => e.stopPropagation()}
@@ -568,8 +580,11 @@ export function Workspace() {
           </>}
         </div>
         {!runsMode && <LayoutMenu group={ag} />}
-        <button className="icon-btn" title="New agent session" onClick={() => openNewSession()} style={{ width: 30, height: 30, flexShrink: 0, color: 'var(--mut2)' }}>
-          <Icon paths={IC.plus} size={17} stroke={1.8} />
+        <button className="icon-btn" title="New terminal session (⌘⇧T)" aria-label="New terminal session" onClick={() => openNewSession()} style={{ width: 30, height: 30, flexShrink: 0, color: 'var(--mut2)' }}>
+          <Icon paths={['M4 5h16v14H4z', 'M7.5 9.5l3 2.5-3 2.5', 'M12.5 15h4']} size={16} stroke={1.6} />
+        </button>
+        <button className="open-btn" title="New thread (⌘T)" onClick={() => newThread()} style={{ height: 30, flex: 'none', width: 'auto', display: 'flex', alignItems: 'center', gap: 6, padding: '0 11px', fontSize: 12.5, fontWeight: 600 }}>
+          <Icon paths={IC.plus} size={14} stroke={2} /> New thread
         </button>
       </div>
 
@@ -577,13 +592,14 @@ export function Workspace() {
       <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', background: 'var(--line)' }}>
         {wsAgents.length === 0 && s.groups.length === 0 ? (
           <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 14, background: 'var(--bg2)' }}>
-            <div className="grotesk" style={{ fontSize: 17, fontWeight: 600, color: 'var(--mut)' }}>No sessions yet</div>
-            <div style={{ fontSize: 12.5, color: 'var(--dim)', maxWidth: 320, textAlign: 'center', lineHeight: 1.6 }}>
-              Launch any CLI as a live session — Claude Code, Codex, Aider, a REPL, or a plain shell.
+            <div className="grotesk" style={{ fontSize: 22, fontWeight: 600 }}>Start something</div>
+            <div style={{ fontSize: 13, color: 'var(--mut)', maxWidth: 380, textAlign: 'center', lineHeight: 1.6 }}>
+              A thread is a chat with a coding agent, with approvals and diffs. A terminal session runs any CLI as is: Claude Code, Codex, a REPL or a shell.
             </div>
-            <button className="approve-btn" style={{ padding: '9px 22px', fontSize: 13 }} onClick={() => openNewSession()}>
-              New agent session
-            </button>
+            <div style={{ display: 'flex', gap: 10 }}>
+              <button className="approve-btn" style={{ padding: '9px 20px', fontSize: 13 }} onClick={() => newThread()}>New thread <span className="mono" style={{ opacity: .6, marginLeft: 6 }}>⌘T</span></button>
+              <button className="open-btn" style={{ padding: '9px 18px', fontSize: 13 }} onClick={() => openNewSession()}>Terminal session <span className="mono" style={{ opacity: .6, marginLeft: 6 }}>⌘⇧T</span></button>
+            </div>
             {!s.brainConfigured && (
               <div style={{ fontSize: 11.5, color: 'var(--faint)', maxWidth: 340, textAlign: 'center', lineHeight: 1.55 }}>
                 Optional: add a Master Brain in Settings for task routing, watchers, and live status briefs.

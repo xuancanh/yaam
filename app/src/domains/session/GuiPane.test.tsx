@@ -6,31 +6,28 @@ import { useAppStore } from '../../core/store'
 import type { ConductorActions } from '../../app/actions'
 import { NewSessionDialog } from './NewSessionDialog'
 import { GuiPane } from './GuiPane'
+import { GuiDraft } from './GuiDraft'
 import { buildLaunch } from './launch'
 import { applyAcpEvent } from './acp-events'
 import { acpCancel } from '../../core/native'
 
-vi.mock('../../core/native', () => ({ isTauri: true, guiInstalled: async () => true, gitStatus: async () => ({ files: [] }), listDir: async () => [], acpCancel: vi.fn(async () => {}), acpRespondPermission: vi.fn(async () => {}) }))
+vi.mock('../../core/native', () => ({ isTauri: true, guiInstalled: async () => true, gitStatus: async () => ({ files: [] }), listDir: async () => [], pickFolder: async () => null, acpCancel: vi.fn(async () => {}), acpRespondPermission: vi.fn(async () => {}) }))
 afterEach(() => { cleanup(); useAppStore.setState({ agents: [] }) })
 
 describe('Work session interface', () => {
-  it('defaults to the original CLI and switches the selected agent to a local GUI peer', () => {
-    const newRealSession = vi.fn()
-    const view = render(<ActionsCtx.Provider value={{ newRealSession } as unknown as ConductorActions}>
-      <NewSessionDialog onClose={() => {}} initialCwd="/repo" />
+  it('keeps the dialog for terminals and opens a GUI thread from the YAAM GUI choice', () => {
+    const newThread = vi.fn()
+    const onClose = vi.fn()
+    const view = render(<ActionsCtx.Provider value={{ newThread } as unknown as ConductorActions}>
+      <NewSessionDialog onClose={onClose} initialCwd="/repo" />
     </ActionsCtx.Provider>)
     const button = (name: string) => view.getByRole('button', { name })
     expect(button('Native CLI').getAttribute('aria-pressed')).toBe('true')
     fireEvent.click(button('Codex'))
-    fireEvent.click(button('YAAM GUI'))
-    expect((view.getByLabelText('Command') as HTMLInputElement).value).toBe('codex app-server')
-    expect(view.queryByText('Keep running after quit')).toBeNull()
-    fireEvent.click(button('Native CLI'))
     expect((view.getByLabelText('Command') as HTMLInputElement).value).toBe('codex')
     fireEvent.click(button('YAAM GUI'))
-    expect(view.queryByLabelText('First prompt')).toBeNull()
-    fireEvent.click(button('Start GUI session'))
-    expect(newRealSession).toHaveBeenCalledWith('codex app-server', '/repo', undefined, undefined, undefined, undefined, undefined, 'codex-app-server', undefined)
+    expect(newThread).toHaveBeenCalledWith('/repo', 'codex-app-server')
+    expect(onClose).toHaveBeenCalled()
   })
 
   it('blocks submission before ready, retains failed drafts, and renders streamed work and decisions', async () => {
@@ -182,4 +179,27 @@ it('folds a turn of work into a recap and answers approvals with number keys', (
   expect(useAppStore.getState().agents[0].acpLive?.pending?.[0]?.sending).toBeFalsy()
   fireEvent.keyDown(group, { key: '2' })
   expect(useAppStore.getState().agents[0].acpLive?.pending?.[0]?.sending).toBe(true)
+})
+
+it('starts a draft thread from its composer and switches agents in place', () => {
+  const startThread = vi.fn(() => true)
+  const { agent } = buildLaunch({ command: 'claude-agent-acp', typeId: 'claude-acp', cwd: '/repo/shop' }, [], 'ws')!
+  const draft = { ...agent, status: 'idle' as const, acpLive: undefined, guiDraft: {} }
+  useAppStore.setState({ agents: [draft], agentTypes: [], settings: { shell: 'zsh' } } as never)
+  const view = render(<ActionsCtx.Provider value={{ startThread } as unknown as ConductorActions}>
+    <GuiDraft agent={draft} />
+  </ActionsCtx.Provider>)
+  expect(view.getByText('shop', { selector: 'span.mono' })).toBeTruthy()
+  fireEvent.click(view.getByRole('button', { name: 'Claude Code' }))
+  fireEvent.click(view.getByRole('menuitem', { name: 'OpenCode' }))
+  expect(useAppStore.getState().agents[0]).toMatchObject({ typeId: 'opencode-acp', cmd: 'opencode acp', name: 'OpenCode' })
+  fireEvent.click(view.getByRole('button', { name: 'Worktree' }))
+  expect(useAppStore.getState().agents[0].guiDraft).toEqual({ isolate: true })
+  const field = view.getByLabelText('Describe a task')
+  fireEvent.change(field, { target: { value: 'Fix checkout' } })
+  fireEvent.keyDown(field, { key: 'Enter', shiftKey: true })
+  expect(startThread).not.toHaveBeenCalled()
+  fireEvent.keyDown(field, { key: 'Enter' })
+  expect(startThread).toHaveBeenCalledWith(draft.id, 'Fix checkout')
+  expect((field as HTMLTextAreaElement).value).toBe('')
 })

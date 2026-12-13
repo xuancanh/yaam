@@ -23,7 +23,7 @@ Built with [Tauri 2](https://tauri.app) + React + TypeScript.
 
 ## Choose how to work
 
-Open **Work → New agent session** and pick **Native CLI** or **YAAM GUI**. Each session keeps its own interface, so you can put a conversation and a terminal side by side.
+In **Work**, press **⌘T** for a GUI thread or **⌘⇧T** for a terminal session. A thread opens as a blank page: pick the agent and folder in place, type the task, and Enter starts it. You can put a conversation and a terminal side by side.
 
 **YAAM GUI** connects to direct Codex through its app server or to local agents through the Agent Client Protocol. Use the agent’s own sign-in. Attach files with `@`, run agent commands with `/`, and open **Changes** to review the diff. A paired phone can follow the conversation, send messages and answer approvals.
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AcpItem } from '../../core/types'
-import { workSummary } from './gui-work'
+import { duration, turnEndLabel, workSummary } from './gui-work'
 
 const tool = (text: string, tool?: string, extra: Partial<AcpItem> = {}): AcpItem => ({ id: text, kind: 'tool', text, status: 'completed', ...(tool && { tool }), ...extra })
 
@@ -19,5 +19,16 @@ describe('work recap', () => {
 
   it('names a thinking-only stretch', () => {
     expect(workSummary([{ id: 't', kind: 'thought', text: 'hmm' }])).toBe('Thought')
+  })
+})
+
+describe('turn end', () => {
+  it('says how long the agent worked', () => {
+    expect(duration(12_400)).toBe('12s')
+    expect(duration(72_000)).toBe('1m 12s')
+    expect(duration(3_780_000)).toBe('1h 3m')
+    expect(turnEndLabel('Turn finished', 1_000, 73_000)).toBe('Worked for 1m 12s')
+    expect(turnEndLabel('cancelled', 0, 5_000)).toBe('Cancelled after 5s')
+    expect(turnEndLabel('Turn finished')).toBe('Done')
   })
 })

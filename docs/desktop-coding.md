@@ -1,9 +1,9 @@
 # Coding in Work
 
-**Work → New agent session** offers two interfaces:
+Work has two kinds of session:
 
-- **Native CLI** runs the agent's own terminal UI in a PTY, locally or over SSH. Use it for templates, detached sessions and anything that depends on the agent's TUI.
-- **YAAM GUI** runs a local coding agent over a structured protocol and shows the conversation as a chat pane, with tool calls, plans, approvals and proposed diffs. It needs an absolute local folder and stops when YAAM quits.
+- **Thread** (YAAM GUI, **⌘T** or **New thread**) runs a local coding agent over a structured protocol and shows the conversation as a chat pane, with tool calls, plans, approvals and proposed diffs. It needs an absolute local folder and stops when YAAM quits.
+- **Terminal session** (Native CLI, **⌘⇧T** or the terminal icon) runs the agent's own terminal UI in a PTY, locally or over SSH. Use it for templates, detached sessions and anything that depends on the agent's TUI. Its dialog's **YAAM GUI** choice opens a thread in the chosen folder instead.
 
 ## Agents
 
@@ -19,19 +19,22 @@
 | DeepSeek Harness | `dsh --profile acp` | ACP |
 | Custom ACP | your command | ACP over stdio |
 
-The dialog warns when the executable is not on the login shell's PATH. For the Claude and Codex adapters it also offers **Install**, which runs `npm install -g` for that one package in the login shell (Node.js required); a stopped session whose adapter is missing offers the same button. YAAM never installs anything without that click. Sign in with the agent's own CLI first. Session records store the command, so keep credentials out of it.
+A thread warns when the agent's executable is not on the login shell's PATH. For the Claude and Codex adapters it also offers **Install**, which runs `npm install -g` for that one package in the login shell (Node.js required); a stopped session whose adapter is missing offers the same button. YAAM never installs anything without that click. Sign in with the agent's own CLI first. Session records store the command, so keep credentials out of it.
 
-**Advanced** offers an isolated git worktree, the OS write sandbox and, for ACP agents, MCP servers to pass to the agent. Codex has its own sandbox. If the two conflict, Codex asks before retrying outside its sandbox.
+**Worktree** and **Sandbox** on a new thread isolate it in a git worktree or under the OS write sandbox; ACP agents also list MCP servers to pass along. Codex has its own sandbox. If the two conflict, Codex asks before retrying outside its sandbox.
 
 ## The pane
 
-A new session opens on a blank thread: the greeting and the composer sit together in the middle, and the composer docks to the bottom after the first message. There is no first-prompt field in the launch dialog; you type the task in the thread, where `@`, `/`, attachments and the model picker already work.
+A new thread opens as a draft: a blank page with the composer in the middle and chips for the **agent** and **folder** (recent folders, a typed path, or Choose folder…), **Worktree** and **Sandbox**. Nothing runs yet. Enter starts the agent with your message as its opening prompt, which shows at once while the agent connects. If the agent can't start (not installed, not signed in), the thread returns to the draft with your text and the error, so the fix is one Enter away. Closing an empty draft discards it.
 
-- **Transcript.** Each stretch of tool calls and thinking folds into one recap line, such as `Ran 2 commands · 1 edit · Read 3 files`, with failures counted in red. While the agent works, the line shows its current step. Click it for every call. Replies, plans, subagents, approvals and errors always stay visible.
+The pane header shows the folder, the git branch and, when the folder has changes, an **N changed** button that opens the review panel.
+
+- **Transcript.** Each stretch of tool calls and thinking folds into one recap line, such as `Ran 2 commands · 1 edit · Read 3 files`, with failures counted in red. While the agent works, the line shows its current step. Click it for every call. Replies, plans, subagents, approvals and errors always stay visible. A finished turn ends with **Worked for 1m 12s** and, when it edited files, **Review changes**. Under the composer, **Summary / All steps / Answers only** sets how much tool work shows; Ctrl+O cycles it. **Latest** appears when you scroll up.
+- **Status.** Tabs, the pane header and the run list share one reading: Draft, Starting, Working (pulsing blue), Needs you (pulsing amber), Done (pulsing green until you look), Ready, Ended and Failed.
 - **Composer.** Enter sends and Shift+Enter inserts a newline. ↑ in an empty composer recalls your last message. While a turn runs, Enter queues up to five follow-ups, which you can edit or remove. Messages from Master, quick prompts, suggestions and addons join the same queue. A failed or cancelled turn pauses the queue. On Codex, **Steer** sends the draft into the running turn. The round button sends; while a turn runs it becomes **Stop**, and **Queue** appears once you type. Esc also stops. If the agent has not confirmed after ten seconds, **End process** appears.
 - **Context.** Type `@` to attach a project file, or `/` for agent commands and saved skills. Drop project files on the composer or paste an image. **+** opens the file and image pickers and lists recent tool output and replies from other GUI sessions. Click an attached file to narrow its line range. YAAM rechecks attachments before sending, and refuses one that changed since you attached it.
 - **Approvals.** A permission request appears above the composer with the command or path and, for edits, a line diff of what the agent proposes. Number keys pick an option (1 is the first button). Enter never answers, since it may still be held from the composer. Esc returns to the composer without deciding. The diff is the agent's claim. Check **Changes** for what actually landed.
-- **Changes.** The strip above the thread shows the branch and, when the folder has changes, an **N changed** button that opens the Git workbench.
+- **Changes.** **N changed** in the header opens the Git workbench. Click a diff line's gutter to leave a comment; **Send N comments to agent** delivers them as one message.
 - **Settings.** Model, reasoning and mode selectors sit inside the composer, next to **+**, when the agent offers them. The context percentage and sandbox state sit under it.
 
 The pane header works as it does for CLI sessions: Files, Changes, a quick shell (⌘J), quick prompts, activity, addon panels and the task watcher. A `{selection}` quick prompt uses the text selected in the transcript.

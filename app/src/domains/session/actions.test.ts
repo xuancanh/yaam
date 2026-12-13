@@ -409,3 +409,54 @@ it('carries interrupted text through restart without queuing it for the new agen
   expect(get('a1')?.acpLive?.queue).toBeUndefined()
   expect(port.acpPrompt).not.toHaveBeenCalled()
 })
+
+describe('draft threads', () => {
+  const settings = { shell: 'zsh', recentCwds: [{ path: '/work/shop', at: 1 }], agentTypeUsage: { 'claude-acp': { n: 3, at: 2 } } }
+  const types = [{ id: 'claude', name: 'Claude Code', model: 'claude', color: '#d97757', enabled: true, tools: 0 }] as AgentType[]
+  const seedThreads = (agents: Agent[] = []) => seed(agents, { agentTypes: types, settings, notifications: [], mcpServers: [] } as unknown as Partial<AppState>)
+
+  it('opens a blank thread with the most used agent in the most recent folder, without spawning', () => {
+    seedThreads()
+    const port = fakePort()
+    const id = createSessionActions(ctx(port)).newThread()!
+    const draft = get(id)!
+    expect(draft).toMatchObject({ typeId: 'claude-acp', cmd: 'claude-agent-acp', cwd: '/work/shop', status: 'idle', guiDraft: {} })
+    expect(draft.acpLive).toBeUndefined()
+    expect(useAppStore.getState().groups[0].slots).toEqual([id])
+    expect(port.acpStart).not.toHaveBeenCalled()
+  })
+
+  it('starts the agent on the first message, which becomes its opening prompt', async () => {
+    seedThreads()
+    const port = fakePort()
+    const actions = createSessionActions(ctx(port))
+    const id = actions.newThread()!
+    expect(actions.startThread(id, '  Fix checkout  ')).toBe(true)
+    await flush()
+    expect(get(id)).toMatchObject({ status: 'running', guiDraft: undefined, acpLive: { boot: 'Fix checkout' } })
+    expect(port.acpStart).toHaveBeenCalledWith(id, 'claude-agent-acp', '/work/shop', 'zsh', expect.objectContaining({ connection: get(id)!.acpLive!.connection }))
+    expect(useAppStore.getState().settings.agentTypeUsage?.['claude-acp']?.n).toBe(4)
+  })
+
+  it('goes back to a draft with the message intact when the agent cannot start', async () => {
+    seedThreads()
+    const port = fakePort({ acpStart: vi.fn(async () => { throw new Error('claude-agent-acp: command not found') }) })
+    const actions = createSessionActions(ctx(port))
+    const id = actions.newThread()!
+    actions.startThread(id, 'Fix checkout')
+    await flush()
+    expect(get(id)).toMatchObject({ status: 'idle', guiDraft: {}, acpDraft: 'Fix checkout', acpLive: undefined })
+    expect(get(id)!.log.at(-1)).toEqual({ t: 'err', x: 'claude-agent-acp: command not found' })
+  })
+
+  it('refuses to start without an absolute folder', () => {
+    seedThreads()
+    const flash = vi.fn()
+    const actions = createSessionActions(ctx(fakePort(), { flash }))
+    const id = actions.newThread()!
+    useAppStore.setState(s => ({ agents: s.agents.map(a => a.id === id ? { ...a, cwd: 'relative' } : a) }))
+    expect(actions.startThread(id, 'Go')).toBe(false)
+    expect(flash).toHaveBeenCalledWith('Choose a folder')
+    expect(get(id)!.guiDraft).toEqual({})
+  })
+})

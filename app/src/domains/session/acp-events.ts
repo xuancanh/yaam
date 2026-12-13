@@ -57,7 +57,9 @@ export function patchGui(id: string, patch: Agent['acpLive']) {
  * suggestions and addons. A running turn queues the text as the composer does,
  * where a CLI session would take the typed line. */
 export function promptGui(id: string, text: string, send: (id: string, text: string) => Promise<void>): Promise<void> {
-  const live = useAppStore.getState().agents.find(a => a.id === id)?.acpLive
+  const target = useAppStore.getState().agents.find(a => a.id === id)
+  if (target?.guiDraft) return Promise.reject(new Error('This thread has not started. Type its first message in the thread.'))
+  const live = target?.acpLive
   if (!live?.busy) return send(id, text)
   const queue = live.queue ?? []
   if (queue.length >= 5) return Promise.reject(new Error('The message queue is full. Wait for the current turn to finish.'))
@@ -150,7 +152,8 @@ function append(a: Agent, item: AcpItem, replace = false, replaceOutput = false)
       return { ...a, acpFeed: next }
     }
   }
-  return { ...a, acpFeed: [...feed.slice(-199), item], acpHistoryClipped: a.acpHistoryClipped || feed.length >= 200 || undefined }
+  const stamped = item.at == null && ['user', 'notice', 'error'].includes(item.kind) ? { ...item, at: Date.now() } : item
+  return { ...a, acpFeed: [...feed.slice(-199), stamped], acpHistoryClipped: a.acpHistoryClipped || feed.length >= 200 || undefined }
 }
 
 function updateItem(update: Record<string, unknown>, id: string): AcpItem | undefined {

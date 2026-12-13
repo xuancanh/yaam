@@ -210,6 +210,8 @@ export interface AcpItem {
   detail?: string
   /** ACP tool kind: read, edit, delete, move, search, execute, think, fetch, other */
   tool?: string
+  /** Epoch ms for user messages and turn ends, so a finished turn can say how long it took. */
+  at?: number
 }
 
 /** One concrete next action an assistant proposes for a session: clicking it
@@ -257,6 +259,9 @@ export interface SessionRecord {
   /** ACP sessions have a native conversation pane and no PTY. */
   acp?: boolean
   acpFeed?: AcpItem[]
+  /** A GUI thread that has not started: agent, folder and these choices stay
+   *  editable, and the process spawns on the first message. */
+  guiDraft?: { isolate?: boolean; sandbox?: boolean; mcp?: string[] }
   acpHistoryClipped?: boolean
   acpCanResume?: boolean
   acpDraft?: string
@@ -810,6 +815,8 @@ export interface OrchestrationSettings {
   chatListWidth?: number
   /** Work view mode: tab groups & split panes, or the runs triage rail */
   workMode?: 'tabs' | 'runs'
+  /** How much of a GUI turn's tool work to show: folded recaps (default), every step, or none. */
+  guiSteps?: 'summary' | 'all' | 'hidden'
   /** Developer mode: in-app debug log (HTTP failures, console errors) and the
    *  Web Inspector button in Settings → General */
   devMode?: boolean

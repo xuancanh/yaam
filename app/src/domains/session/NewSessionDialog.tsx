@@ -1,12 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useActions, useConductorSelector, shallowEqual } from '../../store'
-import { isTauri, listDir, pickFolder, guiInstalled } from '../../core/native'
+import { isTauri, listDir, pickFolder } from '../../core/native'
 import { SHELLS } from '../../core/data'
 import { filterRecent, recentCwdsFor, splitPath } from './recent-cwds'
-import { GuiMcpPicker } from './GuiMcpPicker'
-import { guiAgents } from './gui-agents'
-import { InstallAdapter } from './InstallAdapter'
 import { sortByUsage } from './type-usage'
 import { folderSuggestions, splitForComplete } from './path-complete'
 
@@ -66,16 +63,12 @@ function Toggle({ checked, onChange, title, detail, tip, disabled }: { checked: 
 /** Launch a terminal or a structured coding agent in the current workspace. */
 export function NewSessionDialog({ onClose, initialCwd }: { onClose: () => void; initialCwd?: string }) {
   const s = useConductorSelector(x => ({ agentTypes: x.agentTypes, settings: x.settings, templates: x.templates, agents: x.agents }), shallowEqual)
-  const { newRealSession, runTemplate } = useActions()
+  const { newRealSession, runTemplate, newThread } = useActions()
 
-  const [gui, setGui] = useState(false)
-  const cliTypes = useMemo(() => s.agentTypes.filter(t => t.enabled && !t.acp), [s.agentTypes])
-  const guiTypes = useMemo(() => guiAgents(s.agentTypes), [s.agentTypes])
-  const enabledTypes = gui ? guiTypes : cliTypes
+  const enabledTypes = useMemo(() => s.agentTypes.filter(t => t.enabled && !t.acp), [s.agentTypes])
   // most-used first; frozen at open so chips don't reshuffle under the cursor
   const [cliOrder] = useState(() => sortByUsage([...enabledTypes.map(t => t.id), 'shell', 'custom'], s.settings, s.agents))
-  const [guiOrder] = useState(() => sortByUsage(guiTypes.map(t => t.id), s.settings, s.agents))
-  const typeOrder = gui ? guiOrder : cliOrder
+  const typeOrder = cliOrder
   const [typeId, setTypeId] = useState(typeOrder[0] ?? 'shell')
   const [showAllTypes, setShowAllTypes] = useState(false)
   const [templateId, setTemplateId] = useState('')
@@ -109,23 +102,9 @@ export function NewSessionDialog({ onClose, initialCwd }: { onClose: () => void;
   const isShell = typeId === 'shell'
   const isCustom = typeId === 'custom'
   const shell = shellOverride || s.settings.shell || 'zsh'
-  const executable = command.trim().split(/\s+/)[0]
-  const [missing, setMissing] = useState('')
-  useEffect(() => {
-    if (!gui || !isTauri || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(executable)) return
-    let live = true
-    const timer = setTimeout(() => {
-      void guiInstalled(executable, shell).then(ok => {
-        if (live) setMissing(ok ? '' : executable)
-      }).catch(() => { if (live) setMissing('') })
-    }, 200)
-    return () => { live = false; clearTimeout(timer) }
-  }, [executable, gui, shell])
   const templates = s.templates ?? []
   const tpl = templateId ? templates.find(t => t.id === templateId) : undefined
   const effectiveCommand = isShell ? `${shell} -i` : command
-  const [guiMcp, setGuiMcp] = useState<string[]>([])
-  useEffect(() => setGuiMcp([]), [cwd, gui, typeId, effectiveCommand])
 
   // Select an agent type and synchronize its default command.
   const selectType = (id: string) => {
@@ -137,20 +116,11 @@ export function NewSessionDialog({ onClose, initialCwd }: { onClose: () => void;
     }
   }
 
-  function switchInterface(next: boolean) {
-    if (next === gui) return
-    const choices = next ? guiTypes : cliTypes
-    const pairing = next ? (typeId === 'codex' ? 'codex-app-server' : typeId + '-acp') : typeId.replace(/-(acp|app-server)$/, '')
-    const id = choices.some(t => t.id === pairing) ? pairing : (next ? guiOrder : cliOrder)[0]
-    setGui(next)
-    setTypeId(id)
-    setCommand(choices.find(t => t.id === id)?.model ?? '')
-    setShowAllTypes(false)
-    if (tpl) { setTemplateId(''); setSandbox(false) }
-    if (next && machineId) {
-      setMachineId('')
-      setCwd(initialCwd || s.settings.defaultCwd || '')
-    }
+  // GUI sessions start as a blank thread, where the agent and folder are chips.
+  function openThread() {
+    const pairing = typeId === 'codex' ? 'codex-app-server' : typeId + '-acp'
+    newThread(machine ? initialCwd : cwd.trim() || initialCwd, pairing)
+    onClose()
   }
 
   useEffect(() => {
@@ -190,7 +160,7 @@ export function NewSessionDialog({ onClose, initialCwd }: { onClose: () => void;
   const needsCwd = !tpl && !cwd.trim()
   // dir is the folder a launch would use: the field, or a double-clicked recent
   const canLaunchIn = (dir: string) => {
-    if (machineIncomplete || (gui && !dir.startsWith('/'))) return false
+    if (machineIncomplete) return false
     if (tpl) return !sandboxNeedsCwd
     return Boolean(effectiveCommand.trim()) && Boolean(dir) && !(sandbox && !isShell && (dir === '~' || dir === '/'))
   }
@@ -212,8 +182,7 @@ export function NewSessionDialog({ onClose, initialCwd }: { onClose: () => void;
       return
     }
     // worktree isolation is local-only; detached = tmux on a machine, setsid host locally
-    const tools = gui && typeId !== 'codex-app-server' && d === cwd.trim() && guiMcp.length ? [guiMcp] : []
-    newRealSession(effectiveCommand, d, isShell ? shell : undefined, machine ? false : (isolate || undefined), (!gui && detached) || undefined, machineId || undefined, sandbox && !isShell ? {} : undefined, isShell || isCustom ? undefined : typeId, undefined, ...tools)
+    newRealSession(effectiveCommand, d, isShell ? shell : undefined, machine ? false : (isolate || undefined), detached || undefined, machineId || undefined, sandbox && !isShell ? {} : undefined, isShell || isCustom ? undefined : typeId)
     onClose()
   }
 
@@ -281,11 +250,11 @@ export function NewSessionDialog({ onClose, initialCwd }: { onClose: () => void;
           <div>
             <FieldLabel>Interface</FieldLabel>
             <div role="group" aria-label="Session interface" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-              <Chip active={!gui} label="Native CLI" color={!gui ? 'var(--accent)' : undefined} onClick={() => switchInterface(false)} />
-              <Chip active={gui} label="YAAM GUI" color={gui ? 'var(--accent)' : undefined} onClick={() => switchInterface(true)} />
+              <Chip active label="Native CLI" color="var(--accent)" onClick={() => {}} />
+              <Chip active={false} label="YAAM GUI" title="Open a blank GUI thread (⌘T)" onClick={openThread} disabled={!isTauri} />
             </div>
             <div style={{ fontSize: 12, marginTop: 7, color: 'var(--mut)' }}>
-              {gui ? 'A chat view of a local coding agent, with approvals and diffs.' : 'The agent’s own terminal UI, locally or over SSH.'}
+              The agent’s own terminal UI, locally or over SSH. YAAM GUI opens a chat thread instead.
             </div>
           </div>
           {tpl ? (
@@ -325,16 +294,7 @@ export function NewSessionDialog({ onClose, initialCwd }: { onClose: () => void;
                 </div>
               </div>
 
-              {gui && <div style={{ fontSize: 12, color: 'var(--mut)', marginTop: -10 }}>
-                {guiTypes.find(t => t.id === typeId)?.desc}
-                {missing && missing === executable && <div role="alert" style={{ color: 'var(--amber)', marginTop: 5 }}>
-                  Couldn’t find {executable} in the login shell. Install it or enter its full path.
-                  <InstallAdapter key={executable} executable={executable} shell={shell} onInstalled={() => setMissing('')} />
-                </div>}
-              </div>}
-              {gui && !isolate && cwd.trim() && s.agents.some(a => !a.archived && !a.machine && a.cwd === cwd.trim() && (a.status === 'running' || a.status === 'needs')) &&
-                <button className="open-btn" style={{ fontSize: 12, justifySelf: 'start' }} onClick={() => setIsolate(true)}>Another session uses this folder · Create an isolated worktree</button>}
-              {!gui && machines.length > 0 && (
+              {machines.length > 0 && (
                 <div>
                   <FieldLabel>Run on</FieldLabel>
                   <select value={machineId} onChange={e => selectMachine(e.target.value)} disabled={!isTauri} className="select-field" style={FIELD_STYLE}>
@@ -353,7 +313,6 @@ export function NewSessionDialog({ onClose, initialCwd }: { onClose: () => void;
               )}
 
               <div>
-                {gui && cwd.trim() && !cwd.trim().startsWith('/') && <div role="alert" style={{ color: 'var(--amber)', fontSize: 12 }}>Choose an absolute folder path for YAAM GUI.</div>}
                 <FieldLabel aside={needsCwd ? <span style={{ color: 'var(--amber)' }}>required</span> : undefined}>{machine ? `Folder on ${machine.label || machine.host}` : 'Folder'}</FieldLabel>
                 <div style={{ display: 'flex', gap: 8, position: 'relative' }}>
                   <input
@@ -383,7 +342,7 @@ export function NewSessionDialog({ onClose, initialCwd }: { onClose: () => void;
                     aria-autocomplete="list"
                     autoComplete="off"
                     spellCheck={false}
-                    placeholder={machine ? '/path/on/remote/host' : gui ? '/path/to/project' : '~/path/to/project'}
+                    placeholder={machine ? '/path/on/remote/host' : '~/path/to/project'}
                     aria-label="Working folder"
                     aria-required
                     disabled={!isTauri}
@@ -487,7 +446,7 @@ export function NewSessionDialog({ onClose, initialCwd }: { onClose: () => void;
             >
               <span style={{ display: 'inline-block', width: 10, transform: showAdvanced || tpl ? 'rotate(90deg)' : 'none', transition: 'transform .12s' }}>›</span>
               Advanced
-              <span style={{ fontWeight: 400, color: 'var(--dim)' }}>{gui ? 'worktree, sandbox' + (typeId === 'codex-app-server' ? '' : ', MCP') : 'template, worktree, sandbox'}</span>
+              <span style={{ fontWeight: 400, color: 'var(--dim)' }}>template, worktree, sandbox</span>
               {advancedOn.length > 0 && (
                 <span style={{ marginLeft: 'auto', display: 'flex', gap: 5 }}>
                   {advancedOn.map(x => <span key={x} style={{ fontSize: 10.5, padding: '2px 7px', borderRadius: 99, background: 'var(--accent-soft)', color: 'var(--accent)', fontWeight: 600 }}>{x}</span>)}
@@ -496,8 +455,7 @@ export function NewSessionDialog({ onClose, initialCwd }: { onClose: () => void;
             </button>
             {(showAdvanced || tpl) && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 12, paddingLeft: 18 }}>
-                {gui && typeId !== 'codex-app-server' && <GuiMcpPicker selected={guiMcp} onChange={setGuiMcp} />}
-                {!gui && templates.length > 0 && (
+                {templates.length > 0 && (
                   <div>
                     <FieldLabel>Template</FieldLabel>
                     <select value={templateId} onChange={e => { setTemplateId(e.target.value); setSandbox(!!templates.find(t => t.id === e.target.value)?.sandbox) }} disabled={!isTauri} className="select-field" style={FIELD_STYLE}>
@@ -529,11 +487,6 @@ export function NewSessionDialog({ onClose, initialCwd }: { onClose: () => void;
                     tip="sandbox-exec on macOS, bwrap on Linux, locally or on the remote host. The agent reads everything; network stays available. Templates can add writable paths or deny network."
                   />
                 )}
-                {gui && typeId === 'codex-app-server' && sandbox && (
-                  <div role="status" style={{ fontSize: 12, color: 'var(--amber)' }}>
-                    Codex has its own sandbox too. If they conflict, Codex asks before retrying outside it.
-                  </div>
-                )}
                 {sandboxNeedsCwd && (
                   <div role="alert" style={{ fontSize: 11, color: 'var(--amber)' }}>
                     Choose a specific working folder (not home or /) before launching a sandboxed session.
@@ -547,13 +500,13 @@ export function NewSessionDialog({ onClose, initialCwd }: { onClose: () => void;
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '12px 20px', borderTop: '1px solid var(--line)', background: 'var(--panel)' }}>
           {/* detached = durable lifecycle: a tmux session on a machine, a setsid
               host process locally. Off = the session ends when you disconnect. */}
-          {gui ? <span style={{ fontSize: 12, color: 'var(--mut)' }}>Local · Ends on quit</span> : <label
+          <label
             style={{ display: 'flex', alignItems: 'center', gap: 7, cursor: 'pointer', userSelect: 'none', fontSize: 12, color: 'var(--mut)', minWidth: 0 }}
             title={machine ? 'Runs the agent in a tmux session on the host; it keeps working after you disconnect or quit YAAM. Press ▶ to reattach; Stop ends the tmux session.' : "Runs in its own host process with its own lifecycle; it keeps working after you quit YAAM. Reopen the app and press ▶ to reattach; Stop ends it for real."}
           >
             <input type="checkbox" checked={detached} onChange={e => setDetached(e.target.checked)} disabled={!isTauri} />
             {machine ? 'Keep running in tmux' : 'Keep running after quit'}
-          </label>}
+          </label>
           <span style={{ flex: 1 }} />
           <span style={{ fontSize: 11, color: 'var(--faint)' }} className="mono">⌘↵</span>
           <button className="deny-btn" style={{ padding: '8px 16px' }} onClick={onClose}>Cancel</button>
@@ -564,7 +517,7 @@ export function NewSessionDialog({ onClose, initialCwd }: { onClose: () => void;
             disabled={!isTauri || !canLaunch}
             title={needsCwd ? 'Choose a folder first' : undefined}
           >
-            {gui ? 'Start GUI session' : 'Launch'}{tpl ? ` · ${tpl.name}` : ''}
+            Launch{tpl ? ` · ${tpl.name}` : ''}
           </button>
         </div>
       </div>
