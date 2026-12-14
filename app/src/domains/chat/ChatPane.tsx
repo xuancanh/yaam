@@ -694,7 +694,7 @@ export function ChatPane({ agent, active }: { agent: Agent; active: boolean }) {
   return (
     <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', background: 'var(--bg2)' }}>
     <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-      <div ref={scrollRef} style={{ flex: 1, minWidth: 0, overflowY: 'auto', overflowX: 'hidden', padding: '22px 40px 10px' }}>
+      <div ref={scrollRef} className="selectable" style={{ flex: 1, minWidth: 0, overflowY: 'auto', overflowX: 'hidden', padding: '22px 40px 10px' }}>
         {/* ChatGPT-style readable column: content centered at a comfortable width */}
         <div style={{ maxWidth: 820, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 'var(--chat-gap)' }}>
           {log.map((m, i) => {

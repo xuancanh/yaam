@@ -483,7 +483,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
         follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 50
         if (away === follow.current) setAway(!follow.current)
       }} style={{ ...(empty ? { flex: 'none', marginTop: 'auto' } : { flex: 1 }), minHeight: 0, overflow: 'auto', padding: '20px clamp(12px, 3%, 30px)', display: 'flex', flexDirection: 'column' }}>
-        <div style={{ ...column, display: 'flex', flexDirection: 'column', gap: 14, fontSize: 'var(--gui-size)', fontFamily: 'var(--gui-font)', lineHeight: 1.65, marginBlock: feed.length || boot ? 0 : 'auto' }}>
+        <div className="selectable" style={{ ...column, display: 'flex', flexDirection: 'column', gap: 14, fontSize: 'var(--gui-size)', fontFamily: 'var(--gui-font)', lineHeight: 1.65, marginBlock: feed.length || boot ? 0 : 'auto' }}>
           {!feed.length && !boot && <div style={{ textAlign: 'center' }}>
             <div className="grotesk" style={{ fontSize: 22, fontWeight: 600 }}>{status === 'error' ? 'The agent stopped' : stopped ? 'Session ended' : 'What should we build?'}</div>
             <div style={{ ...secondary, marginTop: 4 }}>{agent.name} in {agent.cwd?.split('/').filter(Boolean).at(-1) ?? agent.cwd}</div>

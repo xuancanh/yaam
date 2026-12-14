@@ -88,7 +88,7 @@ export function WatcherChat({ task }: { task: BoardTask }) {
 
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-      <div ref={scrollRef} style={{ flex: 1, overflowY: 'auto', padding: '14px 17px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div ref={scrollRef} className="selectable" style={{ flex: 1, overflowY: 'auto', padding: '14px 17px', display: 'flex', flexDirection: 'column', gap: 10 }}>
         {chat.length === 0 && (
           <div style={{ fontSize: 12, color: 'var(--dim)', textAlign: 'center', paddingTop: 20, lineHeight: 1.6 }}>
             {watcherOn

@@ -1,193 +1,214 @@
-import { memo, useMemo } from 'react'
-import type { ReactNode } from 'react'
+import { createContext, memo, useContext, useMemo } from 'react'
+import type { CSSProperties, MouseEvent, ReactNode } from 'react'
+import { Lexer, type Token, type Tokens } from 'marked'
+import { highlight, langForFile } from '../core/highlight'
+import { openExternal, openPath } from '../infrastructure/native/open'
 
-// Minimal dependency-free markdown renderer for chat bubbles: fenced code,
-// headings, bullet/numbered lists, bold/italic/inline code, and links.
-// Everything is emitted as React elements — no HTML injection surface.
+// GitHub-flavored markdown for chat bubbles and agent replies: headings,
+// nested and task lists, tables with alignment, quotes, strikethrough, code
+// with highlighting, autolinks. marked tokenizes; every token becomes a React
+// element, so raw HTML in a reply shows as text and never runs.
 
-const INLINE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\*[^*\n]+\*)|(\[[^\]\n]+\]\(https?:\/\/[^)\s]+\))|(https?:\/\/[^\s<>)"']+)/g
+/** Where a link in a reply points. */
+export type LinkTarget =
+  | { kind: 'url'; url: string }
+  | { kind: 'file'; path: string; line?: number }
+  | null
 
-/** Render inline markdown spans within one line of text. */
-function inline(text: string, keyBase: string): ReactNode[] {
-  const out: ReactNode[] = []
-  let last = 0
-  let k = 0
-  for (const m of text.matchAll(INLINE)) {
-    const i = m.index ?? 0
-    if (i > last) out.push(text.slice(last, i))
-    const tok = m[0]
-    const key = `${keyBase}-${k++}`
-    if (tok.startsWith('`')) {
-      out.push(
-        <code key={key} className="mono" style={{ fontSize: '0.92em', background: 'var(--code-bg)', border: '1px solid var(--line2)', borderRadius: 4, padding: '0 4px' }}>
-          {tok.slice(1, -1)}
-        </code>,
-      )
-    } else if (tok.startsWith('**')) {
-      out.push(<b key={key} style={{ color: 'var(--text)' }}>{tok.slice(2, -2)}</b>)
-    } else if (tok.startsWith('*')) {
-      out.push(<em key={key}>{tok.slice(1, -1)}</em>)
-    } else if (tok.startsWith('[')) {
-      const label = tok.slice(1, tok.indexOf(']'))
-      const href = tok.slice(tok.indexOf('](') + 2, -1)
-      out.push(
-        <a key={key} href={href} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', textDecoration: 'underline' }}>
-          {label}
-        </a>,
-      )
-    } else {
-      // bare URL
-      out.push(
-        <a key={key} href={tok} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', textDecoration: 'underline', overflowWrap: 'anywhere' }}>
-          {tok}
-        </a>,
-      )
-    }
-    last = i + tok.length
+/** Web links open in the browser; paths (absolute, ~, relative, file://,
+ *  with an optional :line or #L line) open as files. Other schemes are
+ *  ignored rather than handed to the OS. */
+export function linkTarget(href: string): LinkTarget {
+  const h = href.trim()
+  if (!h || h.startsWith('#')) return null
+  if (/^https?:\/\//i.test(h)) return { kind: 'url', url: h }
+  if (/^www\./i.test(h)) return { kind: 'url', url: 'https://' + h }
+  let path = h
+  if (/^file:/i.test(h)) {
+    try { path = decodeURIComponent(new URL(h).pathname) } catch { return null }
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(h)) {
+    return null // mailto:, vscode:, javascript: and the rest
+  } else {
+    try { path = decodeURIComponent(h) } catch { /* keep as written */ }
   }
-  if (last < text.length) out.push(text.slice(last))
-  return out
+  let line: number | undefined
+  const m = /^(.*?)(?::(\d+)(?::\d+)?|#L(\d+)(?:-L?\d+)?)$/.exec(path)
+  if (m && m[1]) { path = m[1]; line = Number(m[2] ?? m[3]) }
+  path = path.replace(/[?#].*$/, '')
+  return path ? { kind: 'file', path, ...(line && { line }) } : null
 }
 
-/** Join lines of one paragraph with <br/> separators. */
-function withBreaks(lines: string[], keyBase: string): ReactNode[] {
-  return lines.flatMap((l, i) => (i ? [<br key={`${keyBase}-br${i}`} />, ...inline(l, `${keyBase}-l${i}`)] : inline(l, `${keyBase}-l${i}`)))
+/** A code span that names a file, like `src/app.ts:42`: shown as a link when
+ *  the surrounding view can open files. */
+const PATH_SPAN = /^(?:~|\.{1,2})?\/?(?:[\w.@+-]+\/)+[\w.@+-]+\.[A-Za-z][\w]{0,7}(?::\d+(?::\d+)?)?$|^[\w@+-][\w.@+-]*\.(?:tsx?|jsx?|mjs|cjs|rs|py|go|java|kt|swift|rb|php|c|h|cc|cpp|hpp|cs|md|json|toml|ya?ml|css|scss|html|sh|sql|txt)(?::\d+(?::\d+)?)?$/
+
+export interface MarkdownLinkHandler {
+  /** Open a file named by a reply. Without it, file links reveal absolute
+   *  paths in the file manager on desktop and do nothing elsewhere. */
+  file?: (path: string, line?: number) => void
+  /** Open a web link. Defaults to the system browser. */
+  url?: (url: string) => void
 }
 
-/** Parse markdown text into React blocks. Pure — memoized by the component so a
- *  re-render from unrelated state (e.g. a live snapshot push driving the whole
- *  mobile tree) doesn't re-parse every chat bubble. */
-function parseMarkdown(text: string): ReactNode[] {
-  const blocks: ReactNode[] = []
-  const lines = text.split('\n')
-  let i = 0
-  let k = 0
+/** Provided by the view around a reply (a session pane, the phone) so links
+ *  open in the right place: that session's files, on its own machine. */
+export const MarkdownLinks = createContext<MarkdownLinkHandler | null>(null)
 
-  while (i < lines.length) {
-    const line = lines[i]
+const linkStyle: CSSProperties = { color: 'var(--accent)', textDecoration: 'underline', cursor: 'pointer', overflowWrap: 'anywhere' }
 
-    if (!line.trim()) { i++; continue }
+function Link({ href, title, children }: { href: string; title?: string | null; children: ReactNode }) {
+  const handler = useContext(MarkdownLinks)
+  const target = linkTarget(href)
+  if (!target) return <span title={href}>{children}</span>
+  const open = (e: MouseEvent) => {
+    // A plain anchor would navigate the app's own webview away.
+    e.preventDefault()
+    e.stopPropagation()
+    if (target.kind === 'url') {
+      if (handler?.url) handler.url(target.url)
+      else void openExternal(target.url)
+    } else if (handler?.file) handler.file(target.path, target.line)
+    else if (target.path.startsWith('/') || target.path.startsWith('~')) void openPath(target.path, 'reveal')
+  }
+  const label = target.kind === 'url' ? target.url : target.path + (target.line ? ':' + target.line : '')
+  return <a href={target.kind === 'url' ? target.url : '#'} title={title || label} onClick={open} style={linkStyle}>{children}</a>
+}
 
-    // fenced code block
-    if (/^```/.test(line.trim())) {
-      const buf: string[] = []
-      i++
-      while (i < lines.length && !/^```/.test(lines[i].trim())) buf.push(lines[i++])
-      i++
-      blocks.push(
-        <pre key={`b${k++}`} className="mono" style={{
-          background: 'var(--bg3)', border: '1px solid var(--line)', borderRadius: 8,
-          padding: '8px 11px', fontSize: '0.9em', lineHeight: 1.5, overflowX: 'auto',
-          whiteSpace: 'pre', margin: '6px 0',
-        }}>
-          {buf.join('\n')}
-        </pre>,
-      )
-      continue
+function CodeSpan({ text }: { text: string }) {
+  const handler = useContext(MarkdownLinks)
+  const code = <code className="mono" style={{ fontSize: '0.92em', background: 'var(--code-bg)', border: '1px solid var(--line2)', borderRadius: 4, padding: '0 4px', overflowWrap: 'anywhere' }}>{text}</code>
+  if (!handler?.file || !PATH_SPAN.test(text)) return code
+  return <Link href={text}>{code}</Link>
+}
+
+function inlines(tokens: Token[] | undefined, key: string): ReactNode[] {
+  return (tokens ?? []).map((t, i) => inlineToken(t, `${key}.${i}`))
+}
+
+function inlineToken(t: Token, key: string): ReactNode {
+  switch (t.type) {
+    case 'strong': return <b key={key} style={{ color: 'var(--text)' }}>{inlines((t as Tokens.Strong).tokens, key)}</b>
+    case 'em': return <em key={key}>{inlines((t as Tokens.Em).tokens, key)}</em>
+    case 'del': return <s key={key}>{inlines((t as Tokens.Del).tokens, key)}</s>
+    case 'codespan': return <CodeSpan key={key} text={(t as Tokens.Codespan).text} />
+    case 'br': return <br key={key} />
+    case 'link': {
+      const l = t as Tokens.Link
+      return <Link key={key} href={l.href} title={l.title}>{inlines(l.tokens, key)}</Link>
     }
-
-    // horizontal rule
-    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
-      blocks.push(<div key={`b${k++}`} style={{ borderTop: '1px solid var(--line2)', margin: '8px 0' }} />)
-      i++
-      continue
+    // Remote images would load from wherever a reply points; link them instead.
+    case 'image': {
+      const img = t as Tokens.Image
+      return <Link key={key} href={img.href} title={img.title}>{img.text || img.href}</Link>
     }
-
-    // blockquote
-    if (/^\s*>\s?/.test(line)) {
-      const buf: string[] = []
-      while (i < lines.length && /^\s*>\s?/.test(lines[i])) buf.push(lines[i++].replace(/^\s*>\s?/, ''))
-      blocks.push(
-        <div key={`b${k++}`} style={{ borderLeft: '3px solid var(--line2)', paddingLeft: 10, margin: '4px 0', color: 'var(--mut)' }}>
-          {withBreaks(buf, `q${k}`)}
-        </div>,
-      )
-      continue
+    case 'text': {
+      const tx = t as Tokens.Text
+      return tx.tokens?.length ? <span key={key}>{inlines(tx.tokens, key)}</span> : tx.text
     }
+    case 'escape': return (t as Tokens.Escape).text
+    case 'html': return (t as Tokens.HTML).raw
+    case 'checkbox': return null
+    default: return 'raw' in t ? (t as { raw: string }).raw : null
+  }
+}
 
-    // table: header | --- | rows
-    if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
-      const parseRow = (l: string) => l.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim())
-      const header = parseRow(line)
-      i += 2
-      const rows: string[][] = []
-      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(parseRow(lines[i++]))
-      blocks.push(
-        <div key={`b${k++}`} style={{ overflowX: 'auto', margin: '6px 0' }}>
-          {/* table typography follows Settings → Appearance (size + family) */}
-          <table style={{ borderCollapse: 'collapse', fontSize: 'var(--table-font-size)', fontFamily: 'var(--table-font)' }}>
-            <thead>
-              <tr>
-                {header.map((c, j) => (
-                  <th key={j} style={{ textAlign: 'left', padding: '4px 10px', borderBottom: '1px solid var(--line2)', color: 'var(--text)', fontWeight: 600 }}>
-                    {inline(c, `th${k}-${j}`)}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r, ri) => (
-                <tr key={ri}>
-                  {r.map((c, j) => (
-                    <td key={j} style={{ padding: '4px 10px', borderBottom: '1px solid var(--line)', verticalAlign: 'top' }}>
-                      {inline(c, `td${k}-${ri}-${j}`)}
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>,
-      )
-      continue
-    }
+function CodeBlock({ code, lang }: { code: string; lang?: string }) {
+  const kind = (lang ?? '').trim().split(/\s/)[0].toLowerCase()
+  const pre: CSSProperties = {
+    background: 'var(--bg3)', border: '1px solid var(--line)', borderRadius: 8,
+    padding: '8px 11px', fontSize: '0.9em', lineHeight: 1.5, overflowX: 'auto', whiteSpace: 'pre', margin: '6px 0',
+  }
+  if (kind === 'diff' || kind === 'patch') {
+    return <pre className="mono" style={pre}>{code.split('\n').map((l, i) => (
+      <div key={i} style={{ color: l.startsWith('+') && !l.startsWith('+++') ? 'var(--green)' : l.startsWith('-') && !l.startsWith('---') ? 'var(--red-soft)' : l.startsWith('@@') ? 'var(--accent)' : undefined }}>{l || ' '}</div>
+    ))}</pre>
+  }
+  const hl = kind ? langForFile('x.' + kind) : 'text'
+  // highlight() escapes the source before adding its color spans.
+  if (hl !== 'text') return <pre className="mono" style={pre} dangerouslySetInnerHTML={{ __html: highlight(code, hl) }} />
+  return <pre className="mono" style={pre}>{code}</pre>
+}
 
-    // heading
-    const h = line.match(/^(#{1,4})\s+(.*)$/)
-    if (h) {
-      blocks.push(
-        <div key={`b${k++}`} style={{ fontWeight: 700, color: 'var(--text)', fontSize: h[1].length <= 2 ? '1.05em' : '1em', margin: '8px 0 3px' }}>
-          {inline(h[2], `h${k}`)}
-        </div>,
-      )
-      i++
-      continue
-    }
+function ListBlock({ list, k, depth }: { list: Tokens.List; k: string; depth: number }) {
+  const start = typeof list.start === 'number' ? list.start : 1
+  return (
+    <div style={{ margin: depth ? '2px 0 0' : '4px 0', display: 'flex', flexDirection: 'column', gap: 3 }}>
+      {list.items.map((item, j) => (
+        <div key={j} style={{ display: 'flex', gap: 7 }}>
+          <span style={{ color: 'var(--dim)', flexShrink: 0, minWidth: list.ordered ? '1.2em' : undefined, textAlign: 'right' }}>
+            {item.task
+              ? <input type="checkbox" checked={!!item.checked} readOnly tabIndex={-1} aria-label={item.checked ? 'Done' : 'Not done'} style={{ margin: '0.3em 0 0', accentColor: 'var(--accent)' }} />
+              : list.ordered ? `${start + j}.` : depth % 2 ? '◦' : '•'}
+          </span>
+          <div style={{ minWidth: 0, flex: 1 }}>{blocks(item.tokens.filter(t => t.type !== 'checkbox'), `${k}.${j}`, depth + 1, true)}</div>
+        </div>
+      ))}
+    </div>
+  )
+}
 
-    // bullet / numbered list
-    if (/^\s*([-*•]|\d+[.)])\s+/.test(line)) {
-      const items: { marker: string; text: string }[] = []
-      while (i < lines.length && /^\s*([-*•]|\d+[.)])\s+/.test(lines[i])) {
-        const m = lines[i].match(/^\s*([-*•]|\d+[.)])\s+(.*)$/)!
-        items.push({ marker: /\d/.test(m[1]) ? m[1] : '•', text: m[2] })
-        i++
+const HEADING: Record<number, CSSProperties> = {
+  1: { fontSize: '1.2em' }, 2: { fontSize: '1.1em' }, 3: { fontSize: '1.02em' },
+}
+
+function blocks(tokens: Token[], key: string, depth = 0, tight = false): ReactNode[] {
+  return tokens.map((t, i) => {
+    const k = `${key}.${i}`
+    switch (t.type) {
+      case 'space': return null
+      case 'code': return <CodeBlock key={k} code={(t as Tokens.Code).text} lang={(t as Tokens.Code).lang} />
+      case 'heading': {
+        const h = t as Tokens.Heading
+        return <div key={k} role="heading" aria-level={h.depth} style={{ fontWeight: 700, color: 'var(--text)', margin: '8px 0 3px', ...HEADING[h.depth] }}>{inlines(h.tokens, k)}</div>
       }
-      blocks.push(
-        <div key={`b${k++}`} style={{ margin: '4px 0', display: 'flex', flexDirection: 'column', gap: 3 }}>
-          {items.map((it, j) => (
-            <div key={j} style={{ display: 'flex', gap: 7 }}>
-              <span style={{ color: 'var(--dim)', flexShrink: 0 }}>{it.marker}</span>
-              <span style={{ minWidth: 0 }}>{inline(it.text, `li${k}-${j}`)}</span>
-            </div>
-          ))}
-        </div>,
-      )
-      continue
+      case 'hr': return <div key={k} style={{ borderTop: '1px solid var(--line2)', margin: '8px 0' }} />
+      case 'blockquote':
+        return <div key={k} style={{ borderLeft: '3px solid var(--line2)', paddingLeft: 10, margin: '4px 0', color: 'var(--mut)' }}>{blocks((t as Tokens.Blockquote).tokens, k, depth)}</div>
+      case 'list': return <ListBlock key={k} list={t as Tokens.List} k={k} depth={depth} />
+      case 'table': {
+        const tb = t as Tokens.Table
+        const align = (j: number) => (tb.align[j] ?? 'left') as CSSProperties['textAlign']
+        return (
+          <div key={k} style={{ overflowX: 'auto', margin: '6px 0' }}>
+            {/* table typography follows Settings → Appearance (size + family) */}
+            <table style={{ borderCollapse: 'collapse', fontSize: 'var(--table-font-size)', fontFamily: 'var(--table-font)' }}>
+              <thead><tr>{tb.header.map((c, j) => (
+                <th key={j} style={{ textAlign: align(j), padding: '4px 10px', borderBottom: '1px solid var(--line2)', color: 'var(--text)', fontWeight: 600 }}>{inlines(c.tokens, `${k}.h${j}`)}</th>
+              ))}</tr></thead>
+              <tbody>{tb.rows.map((r, ri) => (
+                <tr key={ri}>{r.map((c, j) => (
+                  <td key={j} style={{ textAlign: align(j), padding: '4px 10px', borderBottom: '1px solid var(--line)', verticalAlign: 'top' }}>{inlines(c.tokens, `${k}.${ri}.${j}`)}</td>
+                ))}</tr>
+              ))}</tbody>
+            </table>
+          </div>
+        )
+      }
+      case 'paragraph': return <div key={k} style={{ margin: tight ? 0 : '3px 0' }}>{inlines((t as Tokens.Paragraph).tokens, k)}</div>
+      case 'text': {
+        const tx = t as Tokens.Text
+        return <div key={k}>{tx.tokens ? inlines(tx.tokens, k) : tx.text}</div>
+      }
+      case 'html': return <div key={k} style={{ margin: '3px 0', whiteSpace: 'pre-wrap' }}>{(t as Tokens.HTML).raw.trimEnd()}</div>
+      case 'def': return null
+      default: return 'raw' in t ? <div key={k}>{(t as { raw: string }).raw}</div> : null
     }
+  })
+}
 
-    // paragraph: consume until blank line or another block start
-    const buf: string[] = [line]
-    i++
-    while (i < lines.length && lines[i].trim() && !/^```|^#{1,4}\s|^\s*([-*•]|\d+[.)])\s+|^\s*>|^\s*\|.*\|\s*$|^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(lines[i])) {
-      buf.push(lines[i++])
-    }
-    blocks.push(<div key={`b${k++}`} style={{ margin: '3px 0' }}>{withBreaks(buf, `p${k}`)}</div>)
+/** Parse markdown into React blocks. Pure, so the component memoizes it: a
+ *  re-render from unrelated state doesn't re-parse every bubble. */
+function parseMarkdown(text: string): ReactNode[] {
+  let tokens: Token[]
+  try {
+    tokens = Lexer.lex(text, { gfm: true, breaks: true })
+  } catch {
+    return [<div key="raw" style={{ whiteSpace: 'pre-wrap' }}>{text}</div>]
   }
-
-  return blocks
+  return blocks(tokens, 'b')
 }
 
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
-  const blocks = useMemo(() => parseMarkdown(text), [text])
-  return <>{blocks}</>
+  const out = useMemo(() => parseMarkdown(text), [text])
+  return <div className="selectable" style={{ display: 'contents' }}>{out}</div>
 })

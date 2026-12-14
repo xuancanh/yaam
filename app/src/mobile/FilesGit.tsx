@@ -147,8 +147,10 @@ function WorkbookView({ office }: { office: OfficeRender }) {
   )
 }
 
-export function FilesBrowser({ root, onAttach }: {
+export function FilesBrowser({ root, open, onAttach }: {
   root: string
+  /** a file to show first (a path a reply linked to); its folder lists behind it */
+  open?: string
   /** when provided, the preview offers "Add to chat" with the loaded content */
   onAttach?: (a: { name: string; path: string; text: string }) => void
 }) {
@@ -159,6 +161,7 @@ export function FilesBrowser({ root, onAttach }: {
   const [busy, setBusy] = useState(false)
 
   const seqRef = useRef(0)
+  const fileSeq = useRef(0)
 
   const load = useCallback((dir: string) => {
     const seq = ++seqRef.current
@@ -171,34 +174,35 @@ export function FilesBrowser({ root, onAttach }: {
       .finally(() => { if (seq === seqRef.current) setBusy(false) })
   }, [])
 
-  useEffect(() => { load(root) }, [root, load])
+  useEffect(() => { load(open ? open.slice(0, open.lastIndexOf('/')) || root : root) }, [root, open, load])
+  useEffect(() => { if (open) openFile(open) }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const openFile = (p: string) => {
-    const seq = ++seqRef.current
+    const seq = ++fileSeq.current
     setBusy(true)
     setErr('')
     const kind = viewKind(p)
     const name = p.slice(p.lastIndexOf('/') + 1)
     let req: Promise<void>
     if (kind === 'image' || kind === 'pdf' || kind === 'video' || kind === 'audio') {
-      req = rpc<{ b64: string }>('rpc_fs_b64', p).then(r => { if (seq === seqRef.current) setFile({ path: p, b64: r.b64, kind }) })
+      req = rpc<{ b64: string }>('rpc_fs_b64', p).then(r => { if (seq === fileSeq.current) setFile({ path: p, b64: r.b64, kind }) })
     } else if (kind === 'office' && isWorkbook(name)) {
       // rich workbook: fetch raw bytes and render sheet tables (dependency-free
       // parser); if that fails, fall back to the extracted-text view
       req = rpc<{ b64: string }>('rpc_fs_b64', p).then(async r => {
         try {
           const office = await renderWorkbook(b64ToBytes(r.b64))
-          if (seq === seqRef.current) setFile({ path: p, office, kind })
+          if (seq === fileSeq.current) setFile({ path: p, office, kind })
         } catch {
           const t = await rpc<{ text: string }>('rpc_fs_read', p)
-          if (seq === seqRef.current) setFile({ path: p, text: t.text, kind })
+          if (seq === fileSeq.current) setFile({ path: p, text: t.text, kind })
         }
       })
     } else {
-      req = rpc<{ text: string }>('rpc_fs_read', p).then(r => { if (seq === seqRef.current) setFile({ path: p, text: r.text, kind }) })
+      req = rpc<{ text: string }>('rpc_fs_read', p).then(r => { if (seq === fileSeq.current) setFile({ path: p, text: r.text, kind }) })
     }
-    req.catch(e => { if (seq === seqRef.current) setErr(e instanceof Error ? e.message : String(e)) })
-      .finally(() => { if (seq === seqRef.current) setBusy(false) })
+    req.catch(e => { if (seq === fileSeq.current) setErr(e instanceof Error ? e.message : String(e)) })
+      .finally(() => { if (seq === fileSeq.current) setBusy(false) })
   }
 
   if (file) {

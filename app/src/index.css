@@ -344,20 +344,26 @@ body {
   font-size: 14px;
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
+  -webkit-user-select: none;
   user-select: none;
   cursor: default;
 }
 
 textarea,
 input {
+  -webkit-user-select: text;
   user-select: text;
 }
 
 /* reading surfaces opt back into selection (the app chrome stays unselectable) */
 .selectable,
 .selectable * {
+  -webkit-user-select: text;
   user-select: text;
   cursor: auto;
+}
+.selectable :is(button, a, summary, [role="button"]) {
+  cursor: pointer;
 }
 
 /* SheetJS-rendered workbook tables (file viewer office mode) */

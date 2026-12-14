@@ -3,7 +3,8 @@
 // free-flowing assistant chat, and a pill composer with file attachments
 // pulled from the working folder via the rpc bridge.
 import { createContext, useContext, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Markdown } from '../components/Markdown'
+import { Markdown, MarkdownLinks } from '../components/Markdown'
+import { resolveTermPath } from '../core/terminal-links'
 import { DecisionBar, loadTermFont, persistTermFont, SessionKeyBar } from './SessionControls'
 import { useTailWindow } from './Windowed'
 import { getMobileState, patchMobileSnap, setMobileOnline, setMobileSnap, useMobileSelector } from './store'
@@ -862,16 +863,21 @@ export const SessionDetail = memo(function SessionDetail({ snap, id }: { snap: R
   const [copyMode, setCopyMode] = useState(false)
   const [fontSize, setFontSize] = useState(loadTermFont)
   const [tasksOpen, setTasksOpen] = useState(false)
+  // A file a reply links to opens in this session's Files tab.
+  const [linked, setLinked] = useState<string>()
   const setView = (v: SessionView) => {
     setViewState(v)
     if (v === 'flow' || v === 'term') { try { localStorage.setItem(VIEW_KEY, v) } catch { /* private mode */ } }
   }
   const bumpFont = (d: number) => setFontSize(cur => persistTermFont(cur + d))
   const s = snap.sessions.find(x => x.id === id)
+  const cwd = s?.cwd ?? ''
+  const links = useMemo(() => ({ file: (path: string) => { setLinked(resolveTermPath(path, cwd)); setView('files') } }), [cwd]) // eslint-disable-line react-hooks/exhaustive-deps
   if (!s) return <div className="empty">This session is gone.</div>
   const live = s.status === 'running' || s.status === 'needs'
   const reading = view === 'term' || view === 'flow'
   return (
+    <MarkdownLinks.Provider value={links}>
     <>
       <div className="subtabs bar">
         {s.gui && <button className={reading ? 'on' : ''} onClick={() => setViewState('term')}>Conversation{s.gui.pending && !reading ? ' •' : ''}</button>}
@@ -943,7 +949,7 @@ export const SessionDetail = memo(function SessionDetail({ snap, id }: { snap: R
           {s.cwd
             ? (
               <Suspense fallback={<div className="empty"><div className="spinner" /></div>}>
-                {view === 'files' ? <FilesBrowser root={s.cwd} /> : <GitReview key={s.id + s.cwd} root={s.cwd} target={s.gui ? { workspace: snap.workspaceId, id: s.id,
+                {view === 'files' ? <FilesBrowser key={linked} root={s.cwd} open={linked} /> : <GitReview key={s.id + s.cwd} root={s.cwd} target={s.gui ? { workspace: snap.workspaceId, id: s.id,
                   connection: s.gui.connection, turnId: s.gui.turnId, ready: s.gui.ready && s.gui.canSend } : undefined} />}
               </Suspense>
               )
@@ -951,6 +957,7 @@ export const SessionDetail = memo(function SessionDetail({ snap, id }: { snap: R
         </div>
       )}
     </>
+    </MarkdownLinks.Provider>
   )
 })
 

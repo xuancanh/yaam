@@ -16,7 +16,9 @@ import { brainOn } from '../../llm/client'
 import { Divider } from './Divider'
 import { FilesPane } from './FilesPane'
 import { GitPopup, GitWorkbench } from './GitPanel'
-import { onEnsureFilesPanel } from './open-file-bus'
+import { onEnsureFilesPanel, requestOpenFile } from './open-file-bus'
+import { resolveTermPath } from '../../core/terminal-links'
+import { MarkdownLinks } from '../../components/Markdown'
 import { sessionFs } from './remote-native'
 import { SuggestionChips } from './SuggestionChips'
 import { GuiPane } from './GuiPane'
@@ -261,12 +263,16 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
   const panelAddon = useConductorSelector(x => (addonPanel ? x.addons.find(a => a.id === addonPanel.addonId && a.enabled) : undefined))
   const openAddonPanelHere = (addonId: string) => setAddonPanel({ addonId, context: { placement: 'panel', sessionId: agent.id, cwd: agent.cwd } })
   useEffect(() => onAddonPanel(agent.id, r => setAddonPanel({ addonId: r.addonId, context: { ...r.context, cwd: agent.cwd } })), [agent.id, agent.cwd]) // eslint-disable-line react-hooks/exhaustive-deps
+  // A path in a reply opens in this session's Files panel, which browses the
+  // session's own machine (over SSH for remote sessions) from its folder.
+  const links = useMemo(() => ({ file: (path: string) => requestOpenFile(agent.id, resolveTermPath(path, agent.cwd || '')) }), [agent.id, agent.cwd])
   // ctrl/cmd+clicking a file path in the terminal opens it in the Files panel
   useEffect(() => onEnsureFilesPanel(agent.id, () => {
     filesOpenCache.set(agent.id, true)
     setFilesOpen(true)
   }), [agent.id])
   return (
+    <MarkdownLinks.Provider value={links}>
     <div
       onClick={() => { if (!standalone) setActivePane(index) }}
       style={{
@@ -639,6 +645,7 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
 
       {gitPopup && agent.cwd && <GitPopup agent={agent} onClose={() => setGitPopup(false)} />}
     </div>
+    </MarkdownLinks.Provider>
   )
 })
 

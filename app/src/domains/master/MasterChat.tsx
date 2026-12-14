@@ -344,7 +344,7 @@ export function MasterChat({ onFocusSession, focusLabel }: {
         </div>
       )}
       <div style={{ flex: 1, minHeight: 0, position: 'relative', display: 'flex' }}>
-        <div ref={scrollRef} onScroll={onScroll} style={{ flex: 1, overflowY: 'auto', padding: '16px 15px', display: 'flex', flexDirection: 'column', gap: 15 }}>
+        <div ref={scrollRef} className="selectable" onScroll={onScroll} style={{ flex: 1, overflowY: 'auto', padding: '16px 15px', display: 'flex', flexDirection: 'column', gap: 15 }}>
           {shown.map(m => <MessageRow key={m.id} msg={m} onFocusSession={onFocusSession} focusLabel={focusLabel} />)}
           {lens === 'decisions' && shown.length === 0 && (
             <div style={{ padding: '24px 0', textAlign: 'center', fontSize: 12, color: 'var(--dim)' }}>No decisions yet — escalations land here.</div>
