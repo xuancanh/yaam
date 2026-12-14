@@ -14,7 +14,8 @@ import { findRanges } from './ThreadFind'
 
 vi.mock('../../core/native', () => ({ isTauri: true, guiInstalled: async () => true, gitStatus: async () => ({ files: [] }), gitDiff: async () => '', githubPr: async () => null, githubPrCreate: async () => '', openExternal: async () => {}, listDir: async () => [], pickFolder: async () => null, acpCancel: vi.fn(async () => {}), acpRespondPermission: vi.fn(async () => {}), acpRewind: vi.fn(async () => {}) }))
 const historyRead = vi.hoisted(() => vi.fn())
-vi.mock('../../infrastructure/native/thread-history', () => ({ threadHistoryRead: historyRead, threadHistoryAppend: async () => {}, threadHistoryClear: async () => {}, threadHistoryPrune: async () => 0 }))
+const historySearch = vi.hoisted(() => vi.fn())
+vi.mock('../../infrastructure/native/thread-history', () => ({ threadHistoryRead: historyRead, threadHistorySearch: historySearch, threadHistoryAppend: async () => {}, threadHistoryClear: async () => {}, threadHistoryPrune: async () => 0 }))
 afterEach(() => { cleanup(); useAppStore.setState({ agents: [] }) })
 
 describe('Work session interface', () => {
@@ -297,4 +298,26 @@ it('pages older messages of a long thread back in from its history', async () =>
   expect(view.getByText('First old ask')).toBeTruthy()
   expect(view.queryByText('Show earlier messages')).toBeNull()
   expect(historyRead.mock.calls.map(c => c[1])).toEqual([undefined, 40])
+})
+
+it('finds matches in history that is not loaded and reveals them', async () => {
+  Element.prototype.scrollIntoView = vi.fn()
+  historyRead.mockReset()
+  historySearch.mockReset()
+  historySearch.mockResolvedValue({ matches: 1, newest: 30 })
+  historyRead.mockResolvedValueOnce({ items: [JSON.stringify({ id: 'o2', kind: 'assistant', text: 'nothing here' })], start: 60 })
+    .mockResolvedValueOnce({ items: [JSON.stringify({ id: 'o1', kind: 'assistant', text: 'the flaky migration' })], start: 30 })
+  const { agent } = buildLaunch({ command: 'demo', typeId: 'opencode-acp', cwd: '/repo' }, [], 'ws')!
+  const long = { ...agent, status: 'idle' as const, acpHistoryClipped: true, acpFeed: [{ id: 'n1', kind: 'assistant' as const, text: 'Latest reply' }] }
+  useAppStore.setState({ agents: [long] })
+  const view = render(<ActionsCtx.Provider value={{} as unknown as ConductorActions}>
+    <GuiPane agent={long} active changesOpen={false} toggleChanges={() => {}} />
+  </ActionsCtx.Provider>)
+  fireEvent.keyDown(view.getByRole('region'), { key: 'f', metaKey: true })
+  fireEvent.change(view.getByLabelText('Find in thread'), { target: { value: 'migration' } })
+  const more = await view.findByText('+1 earlier', {}, { timeout: 2000 })
+  expect(historySearch).toHaveBeenCalledWith(expect.any(String), 'migration', undefined)
+  await act(async () => { fireEvent.click(more) })
+  expect(view.getByText('the flaky migration')).toBeTruthy()
+  expect(historyRead.mock.calls.map(c => c[1])).toEqual([undefined, 60])
 })

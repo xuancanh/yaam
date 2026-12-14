@@ -4,7 +4,7 @@
 // scroll up. Writes per thread run in order on one chain.
 import type { AcpItem, AppState } from '../../core/types'
 import { durableFeedItem } from '../../core/session-record'
-import { threadHistoryAppend, threadHistoryClear, threadHistoryPrune, threadHistoryRead } from '../../infrastructure/native/thread-history'
+import { threadHistoryAppend, threadHistoryClear, threadHistoryPrune, threadHistoryRead, threadHistorySearch, type HistoryFound } from '../../infrastructure/native/thread-history'
 
 export interface ThreadHistoryPort {
   append: (id: string, items: string[]) => Promise<void>
@@ -92,4 +92,10 @@ export async function readThreadHistory(id: string, before: number | undefined, 
     } catch { /* a torn line from a crash mid-write */ }
   }
   return { items, start: page.start }
+}
+
+/** Search the text of a thread's history before byte `before` (all of it when omitted). */
+export async function searchThreadHistory(id: string, query: string, before?: number): Promise<HistoryFound> {
+  await chains.get(id)
+  return threadHistorySearch(id, query, before)
 }

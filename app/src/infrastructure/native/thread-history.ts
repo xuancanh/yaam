@@ -23,3 +23,10 @@ export function threadHistoryClear(id: string): Promise<void> {
 export function threadHistoryPrune(keep: string[]): Promise<number> {
   return isTauri ? invoke('thread_history_prune', { keep }) : Promise.resolve(0)
 }
+
+export interface HistoryFound { matches: number; newest: number | null }
+
+/** Count matches in item text before byte `before`; `newest` is the offset of the newest one. */
+export function threadHistorySearch(id: string, query: string, before?: number): Promise<HistoryFound> {
+  return isTauri ? invoke('thread_history_search', { id, query, before }) : Promise.resolve({ matches: 0, newest: null })
+}

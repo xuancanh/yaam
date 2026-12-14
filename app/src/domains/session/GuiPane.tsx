@@ -27,7 +27,7 @@ import { Markdown } from '../../components/Markdown'
 import { Icon } from '../../components/ui'
 import { deliverAcpAnswer, guiError, interruptGui, patchGui, setGuiDraft } from './acp-events'
 import { failedItem, turnEndLabel, workSummary } from './gui-work'
-import { readThreadHistory } from './thread-history'
+import { readThreadHistory, searchThreadHistory } from './thread-history'
 
 const row = { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } as const
 const card = { background: 'var(--panel)', border: '1px solid var(--line2)', borderRadius: 12, padding: '10px 12px' }
@@ -226,31 +226,59 @@ const Transcript = memo(function Transcript({ feed: all, name, busy, onReview, s
   })
 })
 
+/** What Find needs from the earlier-messages list: how far history is
+ *  loaded, and a way to load it up to a byte offset. */
+export interface EarlierHandle {
+  /** Byte offset of the oldest loaded item: undefined when none are loaded,
+   *  0 when everything is. */
+  loadedFrom: () => number | undefined
+  loadThrough: (offset: number) => Promise<void>
+}
+
 /** Older items of a long thread, paged in from its history file as you
  *  scroll up. They render read-only above the live window. */
-function EarlierMessages({ id, feed, scroller, name, steps, railPlan }: {
+function EarlierMessages({ id, feed, scroller, name, steps, railPlan, handle }: {
   id: string; feed: AcpItem[]; scroller: React.RefObject<HTMLDivElement | null>; name: string; steps: Steps; railPlan: boolean
+  handle: React.RefObject<EarlierHandle | null>
 }) {
   const [older, setOlder] = useState<AcpItem[]>([])
-  const [cursor, setCursor] = useState<number | undefined>()
   const [state, setState] = useState<'more' | 'loading' | 'done' | 'failed'>('more')
+  // Read synchronously by Find and by back-to-back page loads.
+  const cursor = useRef<number | undefined>(undefined)
+  const busy = useRef<Promise<void> | null>(null)
   const anchor = useRef<number | null>(null)
   const sentinel = useRef<HTMLButtonElement>(null)
-  const load = async () => {
-    if (state === 'loading' || state === 'done') return
-    setState('loading')
-    try {
-      const page = await readThreadHistory(id, cursor)
-      const el = scroller.current
-      // Keep what you are reading in place while items land above it.
-      anchor.current = el ? el.scrollHeight - el.scrollTop : null
-      setOlder(o => [...page.items.filter(i => !o.some(x => x.id === i.id)), ...o])
-      setCursor(page.start)
-      setState(page.start > 0 ? 'more' : 'done')
-    } catch {
-      setState('failed')
-    }
+  const page = () => {
+    if (cursor.current === 0) return Promise.resolve()
+    busy.current ??= (async () => {
+      setState('loading')
+      try {
+        const got = await readThreadHistory(id, cursor.current)
+        const el = scroller.current
+        // Keep what you are reading in place while items land above it.
+        anchor.current = el ? el.scrollHeight - el.scrollTop : null
+        cursor.current = got.start
+        setOlder(o => [...got.items.filter(i => !o.some(x => x.id === i.id)), ...o])
+        setState(got.start > 0 ? 'more' : 'done')
+      } catch {
+        setState('failed')
+        throw new Error('history')
+      } finally {
+        busy.current = null
+      }
+    })()
+    return busy.current
   }
+  const load = () => { void page().catch(() => {}) }
+  useEffect(() => {
+    handle.current = {
+      loadedFrom: () => cursor.current,
+      loadThrough: async offset => {
+        while (cursor.current === undefined || cursor.current > offset) await page()
+      },
+    }
+    return () => { handle.current = null }
+  })
   useLayoutEffect(() => {
     const el = scroller.current
     if (el && anchor.current != null) el.scrollTop = el.scrollHeight - anchor.current
@@ -262,12 +290,12 @@ function EarlierMessages({ id, feed, scroller, name, steps, railPlan }: {
   useEffect(() => {
     if (!older.length || !head) return
     let live = true
-    void readThreadHistory(id, undefined, 500).then(page => {
+    void readThreadHistory(id, undefined, 500).then(got => {
       if (!live) return
       setOlder(o => {
         const last = o.at(-1)?.id
-        const at = page.items.findIndex(i => i.id === last)
-        const fresh = (at >= 0 ? page.items.slice(at + 1) : page.items).filter(i => !o.some(x => x.id === i.id))
+        const at = got.items.findIndex(i => i.id === last)
+        const fresh = (at >= 0 ? got.items.slice(at + 1) : got.items).filter(i => !o.some(x => x.id === i.id))
         return fresh.length ? [...o, ...fresh] : o
       })
     }, () => {})
@@ -276,7 +304,7 @@ function EarlierMessages({ id, feed, scroller, name, steps, railPlan }: {
   useEffect(() => {
     const el = sentinel.current
     if (!el || state !== 'more' || typeof IntersectionObserver === 'undefined') return
-    const seen = new IntersectionObserver(entries => { if (entries.some(e => e.isIntersecting)) void load() }, { root: scroller.current, rootMargin: '200px 0px 0px 0px' })
+    const seen = new IntersectionObserver(entries => { if (entries.some(e => e.isIntersecting)) load() }, { root: scroller.current, rootMargin: '200px 0px 0px 0px' })
     seen.observe(el)
     return () => seen.disconnect()
   })
@@ -284,7 +312,7 @@ function EarlierMessages({ id, feed, scroller, name, steps, railPlan }: {
   const shown = older.filter(i => !live.has(i.id))
   return <>
     {state === 'done' && !shown.length && <div style={{ ...secondary, textAlign: 'center' }}>Earlier messages from before YAAM kept thread history are not available.</div>}
-    {(state === 'more' || state === 'loading') && <button ref={sentinel} className="open-btn" disabled={state === 'loading'} onClick={() => void load()}
+    {(state === 'more' || state === 'loading') && <button ref={sentinel} className="open-btn" disabled={state === 'loading'} onClick={load}
       style={{ alignSelf: 'center', padding: '4px 12px', borderRadius: 14, fontSize: 12 }}>
       {state === 'loading' ? 'Loading earlier messages…' : 'Show earlier messages'}
     </button>}
@@ -327,6 +355,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
   const detail = decision?.detail?.split('\n').filter(l => !decision.proposal?.some(c => c.path === l || l.endsWith('/' + c.path))).join('\n')
   const text = useRef<HTMLTextAreaElement>(null)
   const scroller = useRef<HTMLDivElement>(null)
+  const earlier = useRef<EarlierHandle | null>(null)
   const requestDescription = useId()
   const permission = useRef<HTMLDivElement>(null)
   const requestId = decision?.requestId
@@ -477,7 +506,13 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
       }}>
     <div style={{ position: 'relative', display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: 0, flex: 1, overflowWrap: 'anywhere' }}>
       {past && <PastConversations agent={agent} onClose={() => { setPast(false); text.current?.focus() }} />}
-      {finding && <ThreadFind root={scroller} onClose={() => { setFinding(false); text.current?.focus() }} />}
+      {finding && <ThreadFind root={scroller} onClose={() => { setFinding(false); text.current?.focus() }} earlier={agent.acpHistoryClipped ? {
+        search: async query => {
+          const from = earlier.current?.loadedFrom()
+          return from === 0 ? { matches: 0, newest: null } : searchThreadHistory(id, query, from)
+        },
+        reveal: async offset => { await earlier.current?.loadThrough(offset) },
+      } : undefined} />}
       <div ref={scroller} onMouseUp={() => setGuiSelection(id, window.getSelection()?.toString().trim() ?? '')} onScroll={e => {
         const el = e.currentTarget
         follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 50
@@ -488,7 +523,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
             <div className="grotesk" style={{ fontSize: 22, fontWeight: 600 }}>{status === 'error' ? 'The agent stopped' : stopped ? 'Session ended' : 'What should we build?'}</div>
             <div style={{ ...secondary, marginTop: 4 }}>{agent.name} in {agent.cwd?.split('/').filter(Boolean).at(-1) ?? agent.cwd}</div>
           </div>}
-          {agent.acpHistoryClipped && <EarlierMessages key={id + ':' + (agent.cliSessionId ?? '')} id={id} feed={feed} scroller={scroller} name={agent.name} steps={steps} railPlan={rail} />}
+          {agent.acpHistoryClipped && <EarlierMessages key={id + ':' + (agent.cliSessionId ?? '')} id={id} feed={feed} scroller={scroller} name={agent.name} steps={steps} railPlan={rail} handle={earlier} />}
           <Transcript feed={feed} name={agent.name} busy={busy} onReview={reviewTurn} steps={steps} railPlan={rail} onEdit={startEdit} lastTurnFiles={agent.acpTurnDiff?.files ?? 0} />
           {boot && <>
             <UserBubble text={boot} />

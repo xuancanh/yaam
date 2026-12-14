@@ -103,6 +103,7 @@ pub fn run() {
             domains::thread_history::thread_history_append,
             domains::thread_history::thread_history_read,
             domains::thread_history::thread_history_clear,
+            domains::thread_history::thread_history_search,
             domains::thread_history::thread_history_prune,
             domains::worktree::worktree_create,
             domains::worktree::worktree_diff,

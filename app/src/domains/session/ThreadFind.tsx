@@ -26,25 +26,65 @@ export function findRanges(root: HTMLElement, query: string): Range[] {
 
 /** ⌘F for a GUI thread: highlight every match, Enter and Shift+Enter step
  * through them, opening any folded block that holds the current one. */
-export function ThreadFind({ root, onClose }: { root: RefObject<HTMLElement | null>; onClose: () => void }) {
+export interface FindEarlier {
+  /** Matches in history not loaded yet; `newest` is where the newest one is. */
+  search: (query: string) => Promise<{ matches: number; newest: number | null }>
+  /** Load history up to `offset` so its matches are in the thread. */
+  reveal: (offset: number) => Promise<void>
+}
+
+export function ThreadFind({ root, onClose, earlier }: { root: RefObject<HTMLElement | null>; onClose: () => void; earlier?: FindEarlier }) {
   const [query, setQuery] = useState('')
   const [index, setIndex] = useState(0)
   const [count, setCount] = useState(0)
+  const [version, setVersion] = useState(0)
+  const [hidden, setHidden] = useState<{ query: string; matches: number; newest: number | null }>()
+  const [revealing, setRevealing] = useState(false)
+  // After loading history, land on the newest of the matches it revealed.
+  const landOn = useRef<number | null>(null)
+  // The pane rebuilds `earlier` on every render; searches key off its presence.
+  const earlierRef = useRef(earlier)
+  earlierRef.current = earlier
   const ranges = useRef<Range[]>([])
   const input = useRef<HTMLInputElement>(null)
   useEffect(() => { input.current?.focus(); input.current?.select() }, [])
   useEffect(() => () => { api()?.highlights.delete('gui-find'); api()?.highlights.delete('gui-find-current') }, [])
   useEffect(() => {
     const el = root.current
+    const before = ranges.current.length
     ranges.current = el ? findRanges(el, query) : []
     setCount(ranges.current.length)
-    setIndex(0)
+    const revealed = landOn.current != null ? ranges.current.length - before : 0
+    landOn.current = null
+    setIndex(revealed > 0 ? revealed - 1 : 0)
     const h = api()
     if (h && Highlight) {
       if (ranges.current.length) h.highlights.set('gui-find', new Highlight(...ranges.current))
       else h.highlights.delete('gui-find')
     }
-  }, [query, root])
+  }, [query, root, version])
+  useEffect(() => {
+    const source = earlierRef.current
+    if (!source || !query) { setHidden(undefined); return }
+    let live = true
+    const timer = setTimeout(() => {
+      void source.search(query).then(r => { if (live) setHidden({ query, ...r }) }, () => {})
+    }, 250)
+    return () => { live = false; clearTimeout(timer) }
+  }, [query, !!earlier, version]) // eslint-disable-line react-hooks/exhaustive-deps
+  const reveal = async () => {
+    const source = earlierRef.current
+    if (!source || hidden?.newest == null || revealing) return
+    setRevealing(true)
+    try {
+      await source.reveal(hidden.newest)
+      landOn.current = 1
+      setVersion(v => v + 1)
+    } finally {
+      setRevealing(false)
+    }
+  }
+  const more = hidden && hidden.query === query && hidden.matches > 0 ? hidden.matches : 0
   useEffect(() => {
     const r = ranges.current[index]
     const h = api()
@@ -65,6 +105,8 @@ export function ThreadFind({ root, onClose }: { root: RefObject<HTMLElement | nu
       }}
       style={{ width: 200, fontSize: 12.5, padding: '4px 6px', background: 'transparent', border: 'none', outline: 'none', color: 'var(--text)' }} />
     <span className="mono" style={{ fontSize: 11, color: 'var(--dim)', minWidth: 46, textAlign: 'right' }}>{query ? (count ? `${index + 1}/${count}` : '0/0') : ''}</span>
+    {more > 0 && <button className="open-btn" onClick={() => void reveal()} disabled={revealing} title="Load earlier messages up to the newest of these matches"
+      style={{ fontSize: 11, padding: '2px 8px', borderRadius: 7, whiteSpace: 'nowrap' }}>{revealing ? 'Loading…' : `+${more} earlier`}</button>}
     <button className="icon-btn" aria-label="Previous match" onClick={() => step(-1)} style={{ width: 22, height: 22, borderRadius: 6 }}><Icon size={12} paths={['M18 15l-6-6-6 6']} /></button>
     <button className="icon-btn" aria-label="Next match" onClick={() => step(1)} style={{ width: 22, height: 22, borderRadius: 6 }}><Icon size={12} paths={['M6 9l6 6 6-6']} /></button>
     <button className="icon-btn" aria-label="Close find" onClick={onClose} style={{ width: 22, height: 22, borderRadius: 6 }}><Icon size={11} stroke={2} paths={['M6 6l12 12', 'M18 6L6 18']} /></button>

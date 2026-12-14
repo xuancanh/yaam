@@ -123,6 +123,46 @@ fn read(dir: &Path, id: &str, before: Option<u64>, limit: usize) -> Result<Page,
     Ok(Page { items, start })
 }
 
+#[derive(serde::Serialize, Debug, PartialEq)]
+pub struct Found {
+    /// Items before `before` whose text contains the query.
+    matches: usize,
+    /// Byte offset of the newest of them, to load the history up to it.
+    newest: Option<u64>,
+}
+
+/// Case-insensitive search of item text (not the JSON around it) before
+/// byte `before`.
+fn search(dir: &Path, id: &str, query: &str, before: Option<u64>) -> Result<Found, String> {
+    let needle = query.to_lowercase();
+    let mut found = Found { matches: 0, newest: None };
+    if needle.is_empty() {
+        return Ok(found);
+    }
+    let bytes = match std::fs::read(file(dir, id)?) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+        Err(e) => return Err(e.to_string()),
+    };
+    let end = usize::try_from(before.unwrap_or(u64::MAX)).unwrap_or(usize::MAX).min(bytes.len());
+    let mut at = 0usize;
+    for line in bytes[..end].split(|b| *b == b'\n') {
+        let start = at;
+        at += line.len() + 1;
+        let Ok(item) = serde_json::from_slice::<serde_json::Value>(line) else { continue };
+        let mut text = item["text"].as_str().unwrap_or_default().to_lowercase();
+        for child in item["children"].as_array().into_iter().flatten() {
+            text.push('\n');
+            text.push_str(&child["name"].as_str().unwrap_or_default().to_lowercase());
+        }
+        if text.contains(&needle) {
+            found.matches += text.matches(&needle).count();
+            found.newest = Some(start as u64);
+        }
+    }
+    Ok(found)
+}
+
 fn remove(dir: &Path, id: &str) -> Result<(), String> {
     let path = file(dir, id)?;
     let _guard = lock();
@@ -180,6 +220,11 @@ pub async fn thread_history_read(app: AppHandle, id: String, before: Option<u64>
 }
 
 #[tauri::command]
+pub async fn thread_history_search(app: AppHandle, id: String, query: String, before: Option<u64>) -> Result<Found, String> {
+    blocking(move || search(&dir(&app)?, &id, &query, before)).await
+}
+
+#[tauri::command]
 pub async fn thread_history_clear(app: AppHandle, id: String) -> Result<(), String> {
     blocking(move || remove(&dir(&app)?, &id)).await
 }
@@ -192,7 +237,7 @@ pub async fn thread_history_prune(app: AppHandle, keep: Vec<String>) -> Result<u
 
 #[cfg(test)]
 mod tests {
-    use super::{append, file, prune, read, remove};
+    use super::{append, file, prune, read, remove, search};
     use std::path::PathBuf;
 
     fn temp(label: &str) -> PathBuf {
@@ -253,6 +298,24 @@ mod tests {
         assert_eq!(page.items, [items(0..2), vec!["{\"id\":\"to".into()], items(2..3)].concat());
         assert!(append(&dir, "s", &["a\nb".into()]).is_err());
         assert!(append(&dir, "../x", &items(0..1)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn searches_item_text_and_finds_the_newest_match() {
+        let dir = temp("search");
+        let lines: Vec<String> = ["Fix the Login bug", "kind of thing", "login works now", "unrelated"]
+            .iter().enumerate().map(|(i, t)| format!("{{\"id\":\"i{i}\",\"kind\":\"user\",\"text\":\"{t}\"}}")).collect();
+        append(&dir, "s", &lines).unwrap();
+        let all = search(&dir, "s", "LOGIN", None).unwrap();
+        assert_eq!(all.matches, 2);
+        let page = read(&dir, "s", None, 2).unwrap();
+        assert_eq!(all.newest, Some(page.start));
+        // the JSON key "kind" is not item text
+        assert_eq!(search(&dir, "s", "kind", None).unwrap().matches, 1);
+        let older = search(&dir, "s", "login", Some(page.start)).unwrap();
+        assert_eq!((older.matches, older.newest), (1, Some(0)));
+        assert_eq!(search(&dir, "none", "x", None).unwrap(), super::Found { matches: 0, newest: None });
         let _ = std::fs::remove_dir_all(&dir);
     }
 
