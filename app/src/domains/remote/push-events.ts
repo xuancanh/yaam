@@ -8,6 +8,10 @@ import type { Agent } from '../../core/types'
 import type { RemotePushRequest } from '../../infrastructure/native/remote'
 import type { RemoteSnapshot } from './snapshot'
 
+/** The first non-empty line of a markdown reply, without markup. */
+const firstLine = (s?: string) =>
+  (s ?? '').replace(/```[\s\S]*?```/g, ' ').replace(/[*_`#>]/g, '').split('\n').map(l => l.trim()).find(Boolean) ?? ''
+
 const oneLine = (s: string, max = 160) => {
   const t = s.replace(/\s+/g, ' ').trim()
   return t.length > max ? `${t.slice(0, max - 1)}…` : t
@@ -24,8 +28,11 @@ export function sameGuiAlertInputs(previous: Agent, next: Agent) {
 
 export function pushCandidates(snap: RemoteSnapshot): Map<string, RemotePushRequest> {
   const out = new Map<string, RemotePushRequest>()
+  // A GUI thread's name and turns can quote the conversation, so its alerts
+  // stay generic on the lock screen; terminal sessions say what happened.
   for (const s of snap.sessions) {
     const open = s.gui ? guiLink(snap.workspaceId, s.id) : 'session:' + s.id
+    const run = s.runs?.at(-1)
     if (s.status === 'needs' || s.actionNeeded) {
       const key = s.gui ? [s.gui.connection, s.gui.requestId].join('/') : s.actionNeeded
       out.set(`needs:s:${s.id}:${key}`, {
@@ -35,17 +42,31 @@ export function pushCandidates(snap: RemoteSnapshot): Map<string, RemotePushRequ
         tag: `s-${s.id}`,
         open,
       })
-    } else if (s.attention) {
+    } else if (s.attention && run?.status !== 'running') {
+      // a terminal run closes a few seconds after the output settles: wait
+      // for it, so the alert can say what was done (and a pause that turns
+      // back into work never alerts)
+      const failed = run?.status === 'failed'
       out.set(`done:s:${s.id}`, {
         kind: 'done',
-        title: s.gui?.failed ? 'YAAM · Session needs attention' : s.gui ? 'YAAM · Session finished' : `${s.name} finished`,
-        body: s.gui ? 'Open YAAM to review the result.' : oneLine(s.summary || s.task || 'Ready for the next step'),
+        title: s.gui?.failed ? 'YAAM · Session needs attention' : s.gui ? 'YAAM · Session finished' : failed ? `${s.name} failed` : `${s.name} finished`,
+        body: s.gui ? 'Open YAAM to review the result.'
+          : oneLine(firstLine(run?.result) || s.summary || (run?.ask ? (failed ? '' : 'Done: ') + run.ask : '') || s.task || 'Ready for the next step'),
         tag: `s-${s.id}`,
         open,
       })
     }
   }
   for (const t of snap.tasks) {
+    if (t.col === 'review' || t.col === 'failed') {
+      out.set(`${t.col === 'failed' ? 'needs' : 'done'}:t:${t.id}:${t.col}`, {
+        kind: t.col === 'failed' ? 'needs' : 'done',
+        title: t.col === 'failed' ? `Task failed: ${oneLine(t.title, 80)}` : `Ready for review: ${oneLine(t.title, 80)}`,
+        body: oneLine(t.watcherNote || (t.col === 'failed' ? 'Open the task to see what went wrong' : 'The watcher checked the criteria. Review the changes.')),
+        tag: `t-${t.id}`,
+        open: `task:${t.id}`,
+      })
+    }
     if (!t.awaitingUser) continue
     out.set(`needs:t:${t.id}`, {
       kind: 'needs',

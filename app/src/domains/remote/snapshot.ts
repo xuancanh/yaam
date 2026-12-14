@@ -3,13 +3,27 @@
 // task board (with watcher chats), chat conversations, and every approval
 // answerable from the desktop. Sizes are capped so the LAN payload stays
 // small even for long-running fleets.
-import type { AppState, BuildResult, BuildUI, Escalation, Message, RouteEntry } from '../../core/types'
+import type { Agent, AppState, BuildResult, BuildUI, Escalation, Message, RouteEntry, SessionRun } from '../../core/types'
 import { guiSnapshot, type RemoteGui } from './gui-snapshot'
 import { hasCreds } from '../../llm/client'
 import type { FlowStep } from '../session/session-flow'
 
 /** One transcript step for the phone's structured session view. */
 export type RemoteFlowStep = Pick<FlowStep, 'id' | 'at' | 'type' | 'kind' | 'tool' | 'label' | 'path' | 'status'>
+
+/** One ask in a session and how it ended (the desktop's run ledger, clipped). */
+export interface RemoteRun {
+  id: string
+  ask: string
+  status: SessionRun['status']
+  startedAt: number
+  endedAt?: number
+  steps?: number
+  errors?: number
+  files?: number
+  cost?: number
+  result?: string
+}
 
 export interface RemoteApproval {
   /** routes the command back: 'master' → resolveToolApproval, 'chat' → approveChatTool */
@@ -79,6 +93,10 @@ export interface RemoteSnapshot {
      *  transcript: only for sessions a phone is viewing, absent otherwise */
     flow?: RemoteFlowStep[]
     gui?: RemoteGui
+    /** the newest asks, oldest first: what was asked and how each ended */
+    runs?: RemoteRun[]
+    /** what a working session is doing right now, in a few words */
+    now?: string
   }[]
   tasks: {
     id: string
@@ -148,6 +166,14 @@ export function masterMsgText(m: Message): string {
 }
 
 const FLOW_CAP = 150
+const RUNS_CAP = 8
+const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s)
+const remoteRuns = (runs: readonly SessionRun[]): RemoteRun[] => runs.slice(-RUNS_CAP).map(r => ({
+  id: r.id, ask: cut(r.ask, 300), status: r.status, startedAt: r.startedAt,
+  ...(r.endedAt && { endedAt: r.endedAt }), ...(r.steps && { steps: r.steps }), ...(r.errors && { errors: r.errors }),
+  ...(r.files?.length && { files: r.files.length }), ...(r.cost && { cost: r.cost }),
+  ...(r.result && { result: cut(r.result, 600) }),
+}))
 
 // The snapshot is rebuilt on every throttled store change while a phone is
 // connected (and for the push-alert check). Most transcripts are unchanged
@@ -175,6 +201,7 @@ export function buildRemoteSnapshot(
   readTerm: (id: string) => { data: string; cols: number; rows?: number; appScroll?: 'mouse' | 'keys' } = () => ({ data: '', cols: 80 }),
   readFlow: (id: string) => readonly FlowStep[] | null = () => null,
   watchingGui: (id: string) => boolean = () => false,
+  liveStep: (a: Agent) => string = () => '',
 ): RemoteSnapshot {
   // scope to the ACTIVE workspace — tasks already are (workspaceData holds the
   // rest), and showing a different world than the desktop reads as "not synced"
@@ -234,6 +261,8 @@ export function buildRemoteSnapshot(
         kind: a.kind ?? 'real',
         repo: a.repo,
         cwd: a.worktree?.workdir ?? a.cwd ?? '',
+        ...(a.runs?.length ? { runs: cachedRows(a.runs, remoteRuns) } : {}),
+        ...(() => { const now = a.runs?.at(-1)?.status === 'running' ? liveStep(a) : ''; return now ? { now: cut(now, 160) } : {} })(),
         ...(() => {
           if (a.acp) return { term: '', cols: 80, gui: guiSnapshot(a, watchingGui(a.id)) }
           const t = readTerm(a.id)

@@ -27,6 +27,7 @@ import { applyGuiCommand } from './gui-command'
 import { buildRemoteSnapshot } from './snapshot'
 import { newAlerts, pushCandidates, sameGuiAlertInputs } from './push-events'
 import { flowFor, onFlow } from '../session/session-flow'
+import { liveStepOf } from '../session/runs'
 import { checkedGitFile, phoneGitStatus } from './git-review'
 import { authorizedRemoteRoot, remoteCommandAllowed } from './authorization'
 
@@ -314,7 +315,7 @@ export function RemoteCompanion() {
           return
         }
         // Build the snapshot once and share it with push alert checking.
-        const snap = buildRemoteSnapshot(useAppStore.getState(), snapTermFor, snapFlowFor, id => viewers.has(id))
+        const snap = buildRemoteSnapshot(useAppStore.getState(), snapTermFor, snapFlowFor, id => viewers.has(id), a => liveStepOf(a, flowFor(a.id), a.runs?.at(-1)?.startedAt))
         checkAlerts(snap)
         // ts zeroed: a clock in the payload would make every publish unique
         // and defeat the server's skip-identical-snapshot check

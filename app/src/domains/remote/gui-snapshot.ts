@@ -1,14 +1,14 @@
 import { guiSandboxStatus } from '../session/sandbox'
 import type { AcpItem, Agent } from '../../core/types'
 
-type PublicItem = Pick<AcpItem, 'id' | 'kind' | 'text' | 'status' | 'exitCode' | 'draftLength' | 'hadContext' | 'retryOf' | 'authRequired'> & { children?: { name: string; status: string; tools?: { name: string; status: string }[] }[] }
+type PublicItem = Pick<AcpItem, 'id' | 'kind' | 'text' | 'status' | 'exitCode' | 'draftLength' | 'hadContext' | 'retryOf' | 'authRequired' | 'tool' | 'at'> & { children?: { name: string; status: string; tools?: { name: string; status: string }[] }[] }
 
 function recentItems(feed: AcpItem[], desktopClipped = false) {
   const items: PublicItem[] = []
   let remaining = 24_000
   let clipped = false
   for (let i = feed.length - 1; i >= 0; i--) {
-    const { id, kind, text, status, exitCode, children, draftLength, hadContext, retryOf, authRequired } = feed[i]
+    const { id, kind, text, status, exitCode, children, draftLength, hadContext, retryOf, authRequired, tool, at } = feed[i]
     if (kind === 'thought') continue
     if (items.length >= 40 || remaining <= 0) { clipped = true; break }
     if (text.length > remaining) clipped = true
@@ -16,6 +16,7 @@ function recentItems(feed: AcpItem[], desktopClipped = false) {
       for (const entry of items) if (entry.retryOf === id) delete entry.retryOf
     }
     items.push({ id, kind, draftLength, hadContext, retryOf, authRequired, text: text.slice(-remaining), status: status?.slice(0, 80), exitCode,
+      ...(tool && { tool: tool.slice(0, 24) }), ...(at && { at }),
       children: children?.slice(0, 6).map(c => ({ name: c.name.slice(0, 190), status: c.status.slice(0, 40), tools: c.tools?.slice(-4).map(t => ({ name: t.name.slice(0, 90), status: t.status.slice(0, 40) })) })) })
     remaining -= text.length
   }

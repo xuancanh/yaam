@@ -163,6 +163,7 @@ export async function runWatcherLoop(ctx: WatcherCtx, taskId: string, note: stri
           ctx.pushTaskChat(taskId, 'system', `Watcher moved the task to ${col}`)
           ctx.fireAddonHook('onTaskMoved', { taskId, title: t.title, col, from: t.col })
           ctx.logEvent(col === 'failed' ? 'escalate' : 'edit', t.agentId, `Watcher moved “${t.title.slice(0, 40)}” to ${col}`)
+          if (col === 'review') ctx.notify('done', 'Ready for review', t.title.slice(0, 60), t.agentId)
           if (col === 'done') ctx.notify('done', 'Task done', t.title.slice(0, 60), t.agentId)
           if (col === 'failed') ctx.notify('escalate', 'Task failed', t.title.slice(0, 60), t.agentId)
           return `moved to ${col}`

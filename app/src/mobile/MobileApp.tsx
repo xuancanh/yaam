@@ -19,6 +19,7 @@ import { useSessionWatch } from './useSessionWatch'
 import { GuiAlertTarget } from './GuiAlertTarget'
 import { readGuiLink } from '../domains/remote/gui-link'
 import { PushCard } from './PushCard'
+import { CardWork, GuiWork, RunStrip, TasksSheet, groupGuiRows, isWorkRow, turnEnd } from './RunViews'
 import { useInstallOffer } from './pwa'
 import { IconAgents, IconBack, IconChat, IconClose, IconDownload, IconInbox, IconKeys, IconMaster, IconMic, IconPhoto, IconPlus, IconSend, IconShare, IconStop, IconTasks } from './icons'
 import { RECLAIM_EVENT, RECLAIM_AFTER_MS } from './reclaim'
@@ -732,7 +733,7 @@ function permissionLabel(label: string, kind: string) {
   return label + ' · ' + once
 }
 
-function GuiConversation({ session, workspace, gui }: { session: SessionRow; workspace: string; gui: RemoteGui }) {
+function GuiConversation({ session, workspace, gui, onTasks }: { session: SessionRow; workspace: string; gui: RemoteGui; onTasks: () => void }) {
   const { id, cwd } = session
   useSessionWatch(id, !gui.history)
   const online = useMobileSelector(s => s.online)
@@ -775,7 +776,10 @@ function GuiConversation({ session, workspace, gui }: { session: SessionRow; wor
           {gui.usage && ' · ' + Math.round(gui.usage.used / gui.usage.size * 100) + '% context'}
           {gui.queued > 0 && <div>{gui.queued} queued{gui.paused ? ' · paused' : ''} on desktop</div>}
         </div>
-        {gui.busy && <button className="btn ghost" disabled={busy} onClick={() => void act({ action: 'cancel' })}>Stop</button>}
+        <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+          {!!session.runs?.length && <button className="btn ghost" onClick={onTasks}>Tasks</button>}
+          {gui.busy && <button className="btn ghost" disabled={busy} onClick={() => void act({ action: 'cancel' })}>Stop</button>}
+        </div>
       </div>
       <div className="body">
         <div className="msgs guifeed">
@@ -794,13 +798,15 @@ function GuiConversation({ session, workspace, gui }: { session: SessionRow; wor
           {(gui.history?.clipped || gui.history?.desktopClipped) && <div className="guinote">Showing recent messages</div>}
           {!gui.history ? <div className="empty">Loading conversation…</div>
             : !items.length && <div className="empty">{gui.ready ? 'What should the agent work on?' : 'No messages yet.'}</div>}
-          {items.map(row => {
+          {groupGuiRows(items).map((group, gi, groups) => {
+            const row = group[0]
+            if (isWorkRow(row)) return <GuiWork key={row.id} rows={group} live={gui.busy && gi === groups.length - 1} />
             if (row.kind === 'user' || row.kind === 'correction') return <div key={row.id} className="bubble-user">{row.text}</div>
             if (row.kind === 'assistant') return <div key={row.id} className="botbody"><Markdown text={row.text} /></div>
+            if (row.kind === 'notice' && row.at) return <div key={row.id} className="turnend"><span>{turnEnd(row, items)}</span></div>
             const failed = row.kind === 'error' || row.status === 'failed' || !!row.exitCode
             return (
               <div key={row.id} className={'guinote ' + row.kind + (failed ? ' failed' : '')}>
-                {row.kind === 'tool' && <strong>{row.status || 'Tool'}{row.exitCode != null && ' · exit ' + row.exitCode}  </strong>}
                 {row.text}
                 {row.children?.map((c, i) => <details key={i}>
                   <summary style={{ paddingBlock: 7 }}>↳ {c.name || 'Subagent'} · {c.status || 'Unknown'}</summary>
@@ -855,6 +861,7 @@ export const SessionDetail = memo(function SessionDetail({ snap, id }: { snap: R
   const [keysOpen, setKeysOpen] = useState(false)
   const [copyMode, setCopyMode] = useState(false)
   const [fontSize, setFontSize] = useState(loadTermFont)
+  const [tasksOpen, setTasksOpen] = useState(false)
   const setView = (v: SessionView) => {
     setViewState(v)
     if (v === 'flow' || v === 'term') { try { localStorage.setItem(VIEW_KEY, v) } catch { /* private mode */ } }
@@ -872,7 +879,9 @@ export const SessionDetail = memo(function SessionDetail({ snap, id }: { snap: R
           <button key={v} className={view === v ? 'on' : ''} onClick={() => setView(v)}>{label}</button>
         ))}
       </div>
-      {reading && s.gui ? <GuiConversation key={s.id} session={s} workspace={snap.workspaceId} gui={s.gui} /> : reading ? (
+      {!(reading && s.gui) && <RunStrip s={s} onOpen={() => setTasksOpen(true)} />}
+      {tasksOpen && <TasksSheet s={s} onClose={() => setTasksOpen(false)} />}
+      {reading && s.gui ? <GuiConversation key={s.id} session={s} workspace={snap.workspaceId} gui={s.gui} onTasks={() => setTasksOpen(true)} /> : reading ? (
         <>
           {view === 'term'
             ? (
@@ -1243,6 +1252,12 @@ const cardCls = (sel: boolean, attn = false) => `card${sel ? ' sel' : ''}${attn 
 
 // Memoized cards: with reconciled snapshots an unchanged session/chat/task is
 // the same object push after push, so only the cards that changed render.
+/** What a waiting task's watcher asked: its last message, else its next step. */
+function taskQuestion(t: RemoteSnapshot['tasks'][number]): string {
+  const asked = t.chat.findLast(m => m.role === 'watcher' && m.text.trim() && !/^One-click options:?$/.test(m.text.trim()))?.text
+  return (asked || t.watcherNext || 'The watcher has a question for you').trim()
+}
+
 const TaskCard = memo(function TaskCard({ t, sel, open }: { t: RemoteSnapshot['tasks'][number]; sel: boolean; open: Open }) {
   return (
     <button className={cardCls(sel, t.awaitingUser)} onClick={() => open({ kind: 'task', id: t.id })}>
@@ -1250,7 +1265,9 @@ const TaskCard = memo(function TaskCard({ t, sel, open }: { t: RemoteSnapshot['t
         <span className="name">{t.title}</span>
         <StatusPill status={t.col} />
       </div>
-      {t.watcherNote && <div className="lastline">⌁ {t.watcherNote}</div>}
+      {t.awaitingUser
+        ? <div className="lastline asks">{taskQuestion(t)}</div>
+        : t.watcherNote && <div className="lastline">⌁ {t.watcherNote}</div>}
       <div className="cardmeta">
         {t.chat.length > 0 && <span>{t.chat.length} message{t.chat.length === 1 ? '' : 's'}</span>}
         {t.criteria.length > 0 && <span>{t.criteria.length} criteria</span>}
@@ -1319,7 +1336,7 @@ const SessionCard = memo(function SessionCard({ s, sel, open }: { s: SessionRow;
             <span className={`astate ${tone}`}>{label}</span>
           </span>
           {sub && <span className="asub">{sub}</span>}
-          {t !== 'needs' && s.summary && <span className="aline">{s.summary}</span>}
+          {t !== 'needs' && <CardWork s={s} />}
         </span>
       </button>
       {t === 'needs' && (
@@ -1381,9 +1398,7 @@ function Lists({ tab, snap, open, selected, onNewChat }: {
       const chats = snap.chats.filter(c => (c.name + ' ' + (c.msgs[c.msgs.length - 1]?.text ?? '')).toLowerCase().includes(q))
       return (
         <div className="body">
-          <div className="composer" style={{ borderRadius: 12, marginBottom: 12, padding: '2px 6px 2px 12px' }}>
-            <textarea rows={1} value={query} placeholder="Search chats" onChange={e => setQuery(e.target.value.replace(/\n/g, ''))} style={{ maxHeight: 24 }} />
-          </div>
+          <input className="searchbox" type="search" value={query} placeholder="Search chats" aria-label="Search chats" onChange={e => setQuery(e.target.value)} />
           {chats.length === 0 && <div className="empty">No chats match.</div>}
           {chats.map(chatRow)}
         </div>
@@ -1399,9 +1414,7 @@ function Lists({ tab, snap, open, selected, onNewChat }: {
     const orphans = snap.chats.filter(c => !durables.some(d => d.id === c.durableAgentId)).sort(byRecency)
     return (
       <div className="body">
-        <div className="composer" style={{ borderRadius: 12, marginBottom: 12, padding: '2px 6px 2px 12px' }}>
-          <textarea rows={1} value={query} placeholder="Search chats" onChange={e => setQuery(e.target.value.replace(/\n/g, ''))} style={{ maxHeight: 24 }} />
-        </div>
+        <input className="searchbox" type="search" value={query} placeholder="Search chats" aria-label="Search chats" onChange={e => setQuery(e.target.value)} />
         {groups.length === 0 && orphans.length === 0 && <div className="empty">No chat conversations.</div>}
         {groups.map(({ d, items }) => (
           <div key={d.id}>
@@ -1490,12 +1503,13 @@ function Lists({ tab, snap, open, selected, onNewChat }: {
       ))}
       {waitingTasks.map(t => (
         <button key={`t:${t.id}`} className="inboxcard" style={{ width: '100%', textAlign: 'left', color: 'inherit' }} onClick={() => open({ kind: 'task', id: t.id })}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
             <span className="tag">TASK</span>
-            <span style={{ marginLeft: 'auto', fontSize: 12, color: 'var(--mut2)' }}>watcher asked</span>
+            <span style={{ marginLeft: 'auto', fontSize: 12, color: 'var(--mut2)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t.title}</span>
           </div>
-          <div className="ititle">{t.title}</div>
+          <div className="ititle">{taskQuestion(t)}</div>
           {t.watcherNote && <div className="icmd">{t.watcherNote}</div>}
+          <div className="btnrow"><span className="btn primary" style={{ flex: 'none', paddingInline: 18 }}>Answer</span></div>
         </button>
       ))}
       {snap.approvals.map(a => (

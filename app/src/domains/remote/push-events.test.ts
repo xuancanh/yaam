@@ -30,6 +30,21 @@ describe('push alerts', () => {
     expect([...c.values()]).toEqual([expect.objectContaining({ kind: 'done', title: 'api finished', body: 'Tests pass' })])
   })
 
+  it('says what a finished run did, once the run has closed', () => {
+    const run = { id: 'r', ask: 'Fix login', startedAt: 1, status: 'running' as const }
+    expect(pushCandidates(snap({ sessions: [session({ status: 'idle', attention: true, runs: [run] })] })).size).toBe(0)
+    const done = pushCandidates(snap({ sessions: [session({ status: 'idle', attention: true, runs: [{ ...run, status: 'done', endedAt: 2, result: '**Fixed** the redirect.\nMore detail' }] })] }))
+    expect([...done.values()]).toEqual([expect.objectContaining({ title: 'api finished', body: 'Fixed the redirect.' })])
+    const noReply = pushCandidates(snap({ sessions: [session({ status: 'idle', attention: true, runs: [{ ...run, status: 'failed', endedAt: 2 }] })] }))
+    expect([...noReply.values()]).toEqual([expect.objectContaining({ title: 'api failed', body: 'Fix login' })])
+  })
+
+  it('alerts when a task is ready for review or fails', () => {
+    const task = { id: 't1', title: 'Ship it', col: 'review', watcherNote: 'All criteria met', watcherNext: '', awaitingUser: false, description: '', criteria: [], chat: [] }
+    expect([...pushCandidates(snap({ tasks: [task] })).values()]).toEqual([expect.objectContaining({ kind: 'done', title: 'Ready for review: Ship it', body: 'All criteria met', open: 'task:t1' })])
+    expect([...pushCandidates(snap({ tasks: [{ ...task, col: 'failed' }] })).values()]).toEqual([expect.objectContaining({ kind: 'needs', title: 'Task failed: Ship it' })])
+  })
+
   it('keeps failed GUI turns private on the lock screen', () => {
     const gui = { failed: true, error: 'secret' } as S['gui']
     const alerts = pushCandidates(snap({ sessions: [session({ attention: true, gui, summary: 'private' })] }))

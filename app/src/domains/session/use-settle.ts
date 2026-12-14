@@ -13,6 +13,8 @@ import { hasCreds } from '../../master'
 import { dispatch } from '../../core/store'
 import { browserClock, type ClockPort, type Disposable, type StatePort } from '../../core/ports'
 import { activeGroupOf } from './layout-state'
+import { finishedLine } from './runs'
+import { flowFor } from './session-flow'
 import { isDetachedAgent } from '../workspace/state'
 import {
   detectPrompt, extractOptions, stableScreenKey, QUESTION_LINE_RE, QUESTION_MARK_LINE_RE, TUI_PROMPT_RE,
@@ -314,8 +316,8 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
               notify('done', 'YAAM · Session needs attention',
                 last.authRequired ? 'Check the agent sign-in on desktop.' : 'Open the session to review the failed turn.', id)
             } else {
-              notify('done', `${agent.name} finished responding`,
-                llm ? 'Watcher is preparing a status summary' : 'Open the session to review its output', id)
+              notify('done', `${agent.name} finished`,
+                finishedLine(agent, flowFor(id)) || (llm ? 'Watcher is preparing a status summary' : 'Open the session to review its output'), id)
             }
           }
         }

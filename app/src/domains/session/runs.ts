@@ -163,3 +163,19 @@ export const RUN_STATUS: Record<SessionRun['status'], { label: string; color: st
   stopped: { label: 'Stopped', color: 'var(--amber)' },
   failed: { label: 'Failed', color: 'var(--red-soft)' },
 }
+
+/** The first non-empty line of a markdown reply, without markup. */
+export const firstLine = (s?: string) =>
+  (s ?? '').replace(/```[\s\S]*?```/g, ' ').replace(/[*_`#>]/g, '').split('\n').map(l => l.trim()).find(Boolean) ?? ''
+
+/** One line on what the newest ask produced, for a "finished" alert: the
+ *  agent's last reply, else the ask itself. */
+export function finishedLine(a: Pick<Agent, 'acp' | 'acpFeed' | 'runs'>, flow: readonly FlowStep[]): string {
+  const run = a.runs?.at(-1)
+  let reply: string | undefined
+  if (a.acp) {
+    const feed = a.acpFeed ?? []
+    reply = feed.slice(feed.findLastIndex(i => i.kind === 'user') + 1).findLast(i => i.kind === 'assistant')?.text
+  } else if (run) reply = summarizeFlow(flow, run.startedAt).result
+  return clipText(firstLine(reply) || (run?.ask ? 'Done: ' + run.ask : ''), 200)
+}
