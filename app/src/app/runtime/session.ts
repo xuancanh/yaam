@@ -18,6 +18,7 @@ import { createSessionSettle } from '../../domains/session/use-settle'
 import { attachHookEvents } from '../../domains/session/hook-events'
 import { attachTranscriptEvents } from '../../domains/session/transcript-events'
 import { createRunTracker } from '../../domains/session/run-tracker'
+import { createThreadHistory } from '../../domains/session/thread-history'
 import { flowFor } from '../../domains/session/session-flow'
 import { attachOpencodeEvents } from '../../domains/session/opencode-events'
 import { attachAcpEvents, promptGui } from '../../domains/session/acp-events'
@@ -205,6 +206,8 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
     get: () => useAppStore.getState(), update: dispatch, subscribe: fn => useAppStore.subscribe(fn), flow: flowFor,
     snapshot: { begin: beginTurnDiff, end: id => { void endTurnDiff(id) } },
   })
+  // Only main writes files; a satellite's feeds reach main through ws:sync.
+  const threadHistory = isMain ? createThreadHistory({ get: () => useAppStore.getState(), subscribe: fn => useAppStore.subscribe(fn) }) : undefined
   let offOpencode: (() => void) | undefined
   let offAcp: (() => void) | undefined
   let offPrWatch: (() => void) | undefined
@@ -241,6 +244,7 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
         onCliSessionChange: (agentId, sid, cwd, fresh) => { void realSessionProcessPort.watchTranscript(agentId, 'claude', cwd, sid, fresh, !fresh).catch(() => {}) },
       })
       runs.start()
+      threadHistory?.start()
       offTranscript ??= attachTranscriptEvents({ stateRef, onRecords: runs.onTranscript })
       offOpencode ??= attachOpencodeEvents({ stateRef, setNeedsInput, clearNeeds })
       offAcp ??= attachAcpEvents({
@@ -275,6 +279,7 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
       offHooks?.(); offHooks = undefined
       offTranscript?.(); offTranscript = undefined
       runs.dispose()
+      threadHistory?.dispose()
       offOpencode?.(); offOpencode = undefined
       offAcp?.(); offAcp = undefined
       offPrWatch?.(); offPrWatch = undefined

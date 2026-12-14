@@ -27,6 +27,7 @@ import { Markdown } from '../../components/Markdown'
 import { Icon } from '../../components/ui'
 import { deliverAcpAnswer, guiError, interruptGui, patchGui, setGuiDraft } from './acp-events'
 import { failedItem, turnEndLabel, workSummary } from './gui-work'
+import { readThreadHistory } from './thread-history'
 
 const row = { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } as const
 const card = { background: 'var(--panel)', border: '1px solid var(--line2)', borderRadius: 12, padding: '10px 12px' }
@@ -225,6 +226,75 @@ const Transcript = memo(function Transcript({ feed: all, name, busy, onReview, s
   })
 })
 
+/** Older items of a long thread, paged in from its history file as you
+ *  scroll up. They render read-only above the live window. */
+function EarlierMessages({ id, feed, scroller, name, steps, railPlan }: {
+  id: string; feed: AcpItem[]; scroller: React.RefObject<HTMLDivElement | null>; name: string; steps: Steps; railPlan: boolean
+}) {
+  const [older, setOlder] = useState<AcpItem[]>([])
+  const [cursor, setCursor] = useState<number | undefined>()
+  const [state, setState] = useState<'more' | 'loading' | 'done' | 'failed'>('more')
+  const anchor = useRef<number | null>(null)
+  const sentinel = useRef<HTMLButtonElement>(null)
+  const load = async () => {
+    if (state === 'loading' || state === 'done') return
+    setState('loading')
+    try {
+      const page = await readThreadHistory(id, cursor)
+      const el = scroller.current
+      // Keep what you are reading in place while items land above it.
+      anchor.current = el ? el.scrollHeight - el.scrollTop : null
+      setOlder(o => [...page.items.filter(i => !o.some(x => x.id === i.id)), ...o])
+      setCursor(page.start)
+      setState(page.start > 0 ? 'more' : 'done')
+    } catch {
+      setState('failed')
+    }
+  }
+  useLayoutEffect(() => {
+    const el = scroller.current
+    if (el && anchor.current != null) el.scrollTop = el.scrollHeight - anchor.current
+    anchor.current = null
+  }, [older, scroller])
+  // While you read, the live window keeps moving items into history behind
+  // what was loaded. Fetch them so nothing goes missing in between.
+  const head = feed[0]?.id
+  useEffect(() => {
+    if (!older.length || !head) return
+    let live = true
+    void readThreadHistory(id, undefined, 500).then(page => {
+      if (!live) return
+      setOlder(o => {
+        const last = o.at(-1)?.id
+        const at = page.items.findIndex(i => i.id === last)
+        const fresh = (at >= 0 ? page.items.slice(at + 1) : page.items).filter(i => !o.some(x => x.id === i.id))
+        return fresh.length ? [...o, ...fresh] : o
+      })
+    }, () => {})
+    return () => { live = false }
+  }, [head, id]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const el = sentinel.current
+    if (!el || state !== 'more' || typeof IntersectionObserver === 'undefined') return
+    const seen = new IntersectionObserver(entries => { if (entries.some(e => e.isIntersecting)) void load() }, { root: scroller.current, rootMargin: '200px 0px 0px 0px' })
+    seen.observe(el)
+    return () => seen.disconnect()
+  })
+  const live = new Set(feed.map(i => i.id))
+  const shown = older.filter(i => !live.has(i.id))
+  return <>
+    {state === 'done' && !shown.length && <div style={{ ...secondary, textAlign: 'center' }}>Earlier messages from before YAAM kept thread history are not available.</div>}
+    {(state === 'more' || state === 'loading') && <button ref={sentinel} className="open-btn" disabled={state === 'loading'} onClick={() => void load()}
+      style={{ alignSelf: 'center', padding: '4px 12px', borderRadius: 14, fontSize: 12 }}>
+      {state === 'loading' ? 'Loading earlier messages…' : 'Show earlier messages'}
+    </button>}
+    {state === 'failed' && <button className="open-btn" onClick={() => { setState('more') }} style={{ alignSelf: 'center', padding: '4px 12px', borderRadius: 14, fontSize: 12, color: 'var(--red-soft)' }}>
+      Could not load earlier messages · Retry
+    </button>}
+    {shown.length > 0 && <Transcript feed={shown} name={name} busy={false} steps={steps} railPlan={railPlan} lastTurnFiles={0} />}
+  </>
+}
+
 /** A local coding thread in the regular Work pane. File review and a separate
  * shell stay available through the surrounding pane, including in splits. */
 export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, openShell }: {
@@ -418,7 +488,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
             <div className="grotesk" style={{ fontSize: 22, fontWeight: 600 }}>{status === 'error' ? 'The agent stopped' : stopped ? 'Session ended' : 'What should we build?'}</div>
             <div style={{ ...secondary, marginTop: 4 }}>{agent.name} in {agent.cwd?.split('/').filter(Boolean).at(-1) ?? agent.cwd}</div>
           </div>}
-          {agent.acpHistoryClipped && <div style={{ ...secondary, textAlign: 'center' }}>Earlier messages are not kept.</div>}
+          {agent.acpHistoryClipped && <EarlierMessages key={id + ':' + (agent.cliSessionId ?? '')} id={id} feed={feed} scroller={scroller} name={agent.name} steps={steps} railPlan={rail} />}
           <Transcript feed={feed} name={agent.name} busy={busy} onReview={reviewTurn} steps={steps} railPlan={rail} onEdit={startEdit} lastTurnFiles={agent.acpTurnDiff?.files ?? 0} />
           {boot && <>
             <UserBubble text={boot} />

@@ -34,6 +34,7 @@ import { dropTranscriptEvents } from './transcript-events'
 import { inferLegacyTerminalShell } from '../../store/state-helpers'
 import { createSessionActivity, withActivityTargets } from '../activity/history'
 import { findTaskForAgentInState } from '../board/task-state'
+import { clearThreadHistory } from './thread-history'
 
 export interface SessionActionsCtx {
   stateRef: MutableRefObject<AppState>
@@ -516,6 +517,7 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
           await new Promise(r => setTimeout(r, 100))
         }
       }
+      void clearThreadHistory(id)
       dispatch(s => ({
         ...s,
         agents: s.agents.map(a => a.id === id

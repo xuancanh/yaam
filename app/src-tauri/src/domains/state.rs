@@ -314,8 +314,17 @@ pub async fn save_session(app: AppHandle, id: String, json: String) -> Result<()
 }
 
 #[tauri::command]
-pub async fn remove_session(app: AppHandle, id: String) -> Result<(), String> {
-    blocking(move || remove_session_impl(&app, &id)).await
+pub async fn remove_session(app: AppHandle, id: String, keep_draft: Option<bool>) -> Result<(), String> {
+    blocking(move || {
+        remove_session_impl(&app, &id)?;
+        // An archived workspace keeps the session in the main file; keep its
+        // thread history for when the workspace comes back.
+        if keep_draft != Some(true) {
+            super::thread_history::remove_for(&app, &id)?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]

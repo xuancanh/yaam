@@ -13,6 +13,8 @@ import { acpCancel, acpRewind } from '../../core/native'
 import { findRanges } from './ThreadFind'
 
 vi.mock('../../core/native', () => ({ isTauri: true, guiInstalled: async () => true, gitStatus: async () => ({ files: [] }), gitDiff: async () => '', githubPr: async () => null, githubPrCreate: async () => '', openExternal: async () => {}, listDir: async () => [], pickFolder: async () => null, acpCancel: vi.fn(async () => {}), acpRespondPermission: vi.fn(async () => {}), acpRewind: vi.fn(async () => {}) }))
+const historyRead = vi.hoisted(() => vi.fn())
+vi.mock('../../infrastructure/native/thread-history', () => ({ threadHistoryRead: historyRead, threadHistoryAppend: async () => {}, threadHistoryClear: async () => {}, threadHistoryPrune: async () => 0 }))
 afterEach(() => { cleanup(); useAppStore.setState({ agents: [] }) })
 
 describe('Work session interface', () => {
@@ -277,4 +279,22 @@ it('finds text across the thread, including folded work', () => {
   document.body.innerHTML = '<div id="r"><p>alpha beta</p><details><summary>x</summary><span>beta gamma</span></details></div>'
   const ranges = findRanges(document.getElementById('r')!, 'BETA')
   expect(ranges.map(r => r.toString())).toEqual(['beta', 'beta'])
+})
+
+it('pages older messages of a long thread back in from its history', async () => {
+  historyRead.mockReset()
+  historyRead.mockResolvedValueOnce({ items: [JSON.stringify({ id: 'o2', kind: 'user', text: 'Second old ask' })], start: 40 })
+    .mockResolvedValueOnce({ items: [JSON.stringify({ id: 'o1', kind: 'user', text: 'First old ask' })], start: 0 })
+  const { agent } = buildLaunch({ command: 'demo', typeId: 'opencode-acp', cwd: '/repo' }, [], 'ws')!
+  const long = { ...agent, status: 'idle' as const, acpHistoryClipped: true, acpFeed: [{ id: 'n1', kind: 'assistant' as const, text: 'Latest reply' }] }
+  useAppStore.setState({ agents: [long] })
+  const view = render(<ActionsCtx.Provider value={{} as unknown as ConductorActions}>
+    <GuiPane agent={long} active changesOpen={false} toggleChanges={() => {}} />
+  </ActionsCtx.Provider>)
+  await act(async () => { fireEvent.click(view.getByText('Show earlier messages')) })
+  expect(view.getByText('Second old ask')).toBeTruthy()
+  await act(async () => { fireEvent.click(view.getByText('Show earlier messages')) })
+  expect(view.getByText('First old ask')).toBeTruthy()
+  expect(view.queryByText('Show earlier messages')).toBeNull()
+  expect(historyRead.mock.calls.map(c => c[1])).toEqual([undefined, 40])
 })

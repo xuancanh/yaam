@@ -1,11 +1,16 @@
-import { SESSION_RUNTIME_KEYS, type Agent, type ArchivedWorkspace, type SessionRecord } from './entities'
+import { SESSION_RUNTIME_KEYS, type AcpItem, type Agent, type ArchivedWorkspace, type SessionRecord } from './entities'
 
-// Both session files and whole-workspace archives cross the same privacy boundary.
+/** What of a GUI thread item is written to disk: no thinking, no tool output. */
+export function durableFeedItem(item: AcpItem): AcpItem | undefined {
+  if (item.kind === 'thought') return undefined
+  return item.kind === 'tool' ? { ...item, detail: undefined } : item
+}
+
+// Session files, whole-workspace archives and thread history cross the same privacy boundary.
 export function sessionRecord(a: Agent): SessionRecord {
   const durable = { ...a } as Partial<Agent>
   for (const k of SESSION_RUNTIME_KEYS) delete durable[k]
-  if (a.acpFeed) durable.acpFeed = a.acpFeed.filter(item => item.kind !== 'thought')
-    .map(item => item.kind === 'tool' ? { ...item, detail: undefined } : item)
+  if (a.acpFeed) durable.acpFeed = a.acpFeed.flatMap(item => durableFeedItem(item) ?? [])
   return { ...(durable as SessionRecord), log: (a.log ?? []).slice(-200) }
 }
 

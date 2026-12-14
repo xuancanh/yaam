@@ -21,6 +21,7 @@ pub mod search;
 pub mod secrets;
 pub mod session;
 pub mod state;
+pub mod thread_history;
 pub mod transcript;
 pub mod watch;
 pub mod worktree;
