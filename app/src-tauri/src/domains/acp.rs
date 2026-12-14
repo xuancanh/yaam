@@ -73,6 +73,9 @@ struct AcpHandle {
     codex: Option<codex::Codex>,
     config: Option<(i64, String, String)>,
     images: bool,
+    /// The agent takes `_session/steering`: a message delivered into the
+    /// running turn at its next tool boundary (claude-agent-acp).
+    steering: bool,
     steer: Option<Steer>,
     v2: Option<v2::Peer>,
     legacy_model: bool,
@@ -650,6 +653,7 @@ fn reader_loop(
                     handle.v2 = Some(v2::Peer::default());
                 }
                 handle.images = caps["promptCapabilities"]["image"] == true;
+                handle.steering = result["_meta"]["steering"]["supported"] == true;
                 let method = reconnect_method(&caps);
                 handle.can_resume = method.is_some();
                 let line = match (&handle.resume, method) {
@@ -712,12 +716,13 @@ fn reader_loop(
                     "ACP v1"
                 };
                 let images = handle.images || handle.codex.as_ref().is_some_and(|p| p.images());
+                let steering = handle.steering || handle.codex.is_some();
                 let mcp: Vec<_> = servers.iter().filter_map(|s| s["name"].as_str()).collect();
                 emit(
                     &handle.connection,
                     json!({"kind":"ready","protocol":protocol,"sessionId":sid,
                         "resumed":handle.resume.is_some(),"canResume":handle.can_resume,
-                        "params":settings(&result),"mcp":mcp,"images":images}),
+                        "params":settings(&result),"mcp":mcp,"images":images,"steering":steering}),
                 );
                 if let Some(peer) = handle.codex.as_ref() {
                     emit(
@@ -1260,6 +1265,7 @@ pub fn acp_start(
         can_resume: false,
         config: None,
         images: false,
+        steering: false,
         steer: None,
         v2: None,
         legacy_model: false,
@@ -1406,7 +1412,8 @@ fn prompt_input(
 
 struct Steer {
     id: i64,
-    turn: String,
+    /// Codex: the turn the correction must land in. ACP steering: none.
+    turn: Option<String>,
     text: String,
     receipt: Receipt,
 }
@@ -1421,12 +1428,24 @@ impl Steer {
                 .unwrap_or("Codex rejected the correction.")
                 .to_owned());
         }
-        if result.and_then(|r| r["turnId"].as_str()) != Some(self.turn.as_str()) {
-            return Err("The correction was not confirmed for this turn.".into());
+        match &self.turn {
+            Some(turn) if result.and_then(|r| r["turnId"].as_str()) != Some(turn.as_str()) => {
+                Err("The correction was not confirmed for this turn.".into())
+            }
+            Some(_) => Ok(()),
+            // `promptRequired`: the turn ended before the message arrived; the
+            // caller sends it as a normal prompt instead
+            None => match result.and_then(|r| r["outcome"].as_str()) {
+                Some("injected") | Some("startedNewTurn") => Ok(()),
+                Some("promptRequired") => Err(TURN_ENDED.into()),
+                _ => Err("The agent did not confirm the message.".into()),
+            },
         }
-        Ok(())
     }
 }
+
+/// The steer found no running turn; the frontend sends a normal prompt.
+const TURN_ENDED: &str = "turn-ended";
 
 #[tauri::command]
 pub async fn acp_steer(
@@ -1451,19 +1470,23 @@ pub async fn acp_steer(
         {
             return Err("The turn changed or is waiting for a decision.".into());
         }
-        let peer = h
-            .codex
-            .as_ref()
-            .ok_or("This agent cannot steer a running turn.")?;
         let sid = h.session_id.as_deref().ok_or("Agent starting")?;
-        let input = prompt_input(&text, context, true, peer.images())?;
-        h.writer.send(peer.steer(id, sid, input)?)?;
-        h.steer = Some(Steer {
-            id,
-            turn: peer.turn.clone().unwrap(),
-            text,
-            receipt: tx,
-        });
+        let turn = if let Some(peer) = h.codex.as_ref() {
+            let input = prompt_input(&text, context, true, peer.images())?;
+            h.writer.send(peer.steer(id, sid, input)?)?;
+            peer.turn.clone()
+        } else if h.steering {
+            let prompt = prompt_input(&text, context, false, h.images)?;
+            h.writer.send(rpc(
+                "_session/steering",
+                Some(id),
+                json!({"sessionId":sid,"prompt":prompt,"_meta":{"steering":{"idleBehavior":"promptRequired"}}}),
+            ))?;
+            None
+        } else {
+            return Err("This agent cannot take a message during a turn.".into());
+        };
+        h.steer = Some(Steer { id, turn, text, receipt: tx });
     }
     match tokio::time::timeout(std::time::Duration::from_secs(15), rx).await {
         Ok(Ok(result)) => result,
@@ -1477,7 +1500,7 @@ pub async fn acp_steer(
                     h.steer = None;
                 }
             }
-            Err("No confirmation from Codex. Check the turn before retrying.".into())
+            Err("No confirmation from the agent. Check the turn before retrying.".into())
         }
     }
 }
@@ -2116,7 +2139,7 @@ mod context_tests {
         let pending = Steer {
             id: 3,
             text: "change direction".into(),
-            turn: "turnA".into(),
+            turn: Some("turnA".into()),
             receipt: tokio::sync::oneshot::channel().0,
         };
         assert!(pending
@@ -2128,6 +2151,11 @@ mod context_tests {
         assert!(pending
             .validate(Some(&json!({"turnId":"turnA"})), None)
             .is_ok());
+        // ACP steering: accepted into the turn, or the turn already ended
+        let acp = Steer { id: 4, text: "also".into(), turn: None, receipt: tokio::sync::oneshot::channel().0 };
+        assert!(acp.validate(Some(&json!({"outcome":"injected"})), None).is_ok());
+        assert_eq!(acp.validate(Some(&json!({"outcome":"promptRequired","reason":"noRunningTurn"})), None), Err(TURN_ENDED.to_string()));
+        assert!(acp.validate(Some(&json!({})), None).is_err());
     }
 
     #[test]

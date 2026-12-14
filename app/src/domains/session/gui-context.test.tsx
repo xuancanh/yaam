@@ -94,23 +94,49 @@ it('rejects private, unavailable, cross-workspace and unsupported context', asyn
   expect((await prepareGuiPrompt(agent, draft, useAppStore.getState)).context.excerpts[0]).toContain('failed')
 })
 
-it('sends a correction to the exact running turn and preserves it on rejection', async () => {
+it('sends a message into the running turn and preserves it on rejection', async () => {
   const { agent, view, deps, sendPrompt } = fixture(true)
-  agent.acpLive = { ...agent.acpLive, turnId: 7, busy: true }
+  agent.acpLive = { ...agent.acpLive, turnId: 7, busy: true, steering: true }
   const steer = vi.spyOn(native, 'acpSteer').mockRejectedValueOnce(new Error('Request expired')).mockResolvedValue()
   const v = view()
-  await act(async () => { fireEvent.click(v.getByText('Steer')) })
+  await act(async () => { fireEvent.click(v.getByText('Send')) })
   expect(steer).toHaveBeenCalledWith(agent.id, 7, 'Check this', undefined)
   expect(current().acpDraft).toBe('Check this')
   expect(sendPrompt).not.toHaveBeenCalled()
-  await act(async () => { fireEvent.click(v.getByText('Steer')) })
+  await act(async () => { fireEvent.click(v.getByText('Send')) })
   expect(current().acpDraft).toBe('')
   act(() => applyAcpEvent(deps, { kind: 'steered', id: 6, agent: agent.id, text: 'late' }))
   expect(current().acpFeed ?? []).toHaveLength(0)
   act(() => applyAcpEvent(deps, { kind: 'steered', id: 7, agent: agent.id, text: 'Check this' }))
   expect(current().acpFeed?.[0].kind).toBe('correction')
-  expect(current().acpFeed?.[0].text).toBe('Correction · Check this')
+  expect(current().acpFeed?.[0].text).toBe('Check this')
   expect(current().acpLive?.busy).toBe(true)
+})
+
+it('starts a new turn when the running one ended as the message went out', async () => {
+  const { agent, view, sendPrompt } = fixture(true)
+  agent.acpLive = { ...agent.acpLive, turnId: 7, busy: true, steering: true }
+  vi.spyOn(native, 'acpSteer').mockRejectedValueOnce('turn-ended')
+  const v = view()
+  await act(async () => { fireEvent.click(v.getByText('Send')) })
+  expect(sendPrompt).toHaveBeenCalledWith(agent.id, 'Check this')
+  expect(current().acpDraft).toBe('')
+})
+
+it('interrupts the turn and sends the message once it stops', async () => {
+  const { agent, view, deps } = fixture(true)
+  agent.acpLive = { ...agent.acpLive, turnId: 7, busy: true, queue: ['later'] }
+  const cancel = vi.spyOn(native, 'acpCancel').mockResolvedValue()
+  const v = view()
+  expect(v.getByText('Queue')).toBeTruthy()
+  await act(async () => { fireEvent.click(v.getByText('Interrupt')) })
+  expect(cancel).toHaveBeenCalledWith(agent.id, 7)
+  expect(current().acpLive?.queue).toEqual(['Check this', 'later'])
+  expect(current().acpLive?.interruptSend).toBe(true)
+  expect(current().acpDraft).toBe('')
+  act(() => applyAcpEvent(deps, { kind: 'response', id: 7, agent: agent.id, result: { stopReason: 'cancelled' } }))
+  expect(current().acpLive?.sendingQueued).toBe(true)
+  expect(current().acpLive?.interruptSend).toBeUndefined()
 })
 
 it('keeps settings independent when a provider declines a mode change', () => {

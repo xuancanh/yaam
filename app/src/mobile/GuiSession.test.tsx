@@ -187,14 +187,14 @@ describe('phone GUI conversation', () => {
   })
 
 
-  it('sends a correction to a running Codex turn without enabling another turn', async () => {
+  it('sends into a running Codex turn, with interrupt as the other choice', async () => {
     const snap = snapshot({ busy: true }, { typeId: 'codex-app-server' })
     const view = render(<SessionDetail snap={snap} id="s" />)
     const field = view.getByRole('textbox') as HTMLTextAreaElement
     fireEvent.change(field, { target: { value: 'Keep the migration' } })
-    expect((view.getByRole('button', { name: 'Send' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(view.getByText('Interrupt and send')).toBeTruthy()
     vi.mocked(rpc).mockResolvedValueOnce({ ok: true })
-    fireEvent.click(view.getByText('Steer now'))
+    fireEvent.click(view.getByRole('button', { name: 'Send' }))
     await waitFor(() => expect(field.value).toBe(''))
     expect(JSON.parse(vi.mocked(rpc).mock.calls[0][1])).toEqual({
       workspace: 'w', id: 's', turnId: 41, connection: 'process', action: 'steer', text: 'Keep the migration',

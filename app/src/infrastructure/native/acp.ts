@@ -21,6 +21,7 @@ export interface AcpEvent {
   source?: string
   option?: string
   images?: boolean
+  steering?: boolean
   mcp?: string[]
   resumed?: boolean
   canResume?: boolean

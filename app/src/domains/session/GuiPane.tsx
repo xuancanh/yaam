@@ -25,7 +25,7 @@ import { setGuiSelection } from '../../core/terminals'
 import { ProposedChanges } from '../../components/ProposedChanges'
 import { Markdown } from '../../components/Markdown'
 import { Icon } from '../../components/ui'
-import { deliverAcpAnswer, guiError, patchGui, setGuiDraft } from './acp-events'
+import { deliverAcpAnswer, guiError, interruptGui, patchGui, setGuiDraft } from './acp-events'
 import { failedItem, turnEndLabel, workSummary } from './gui-work'
 
 const row = { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } as const
@@ -56,6 +56,10 @@ function UserBubble({ id, text, onEdit }: { id?: string; text: string; onEdit?: 
 const Item = memo(function Item({ item, name, compact, onEdit }: { item: AcpItem; name: string; compact?: boolean; onEdit?: (item: AcpItem) => void }) {
   switch (item.kind) {
     case 'correction':
+      return <>
+        <UserBubble id={item.id} text={item.text} />
+        <span style={{ alignSelf: 'flex-end', marginTop: -2, fontSize: 11, color: 'var(--dim)' }}>Sent during the turn · read at its next step</span>
+      </>
     case 'user':
       return <UserBubble id={item.id} text={item.text} onEdit={onEdit && item.rewind ? () => onEdit(item) : undefined} />
     case 'assistant':
@@ -291,8 +295,12 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
     const el = scroller.current
     if (follow.current && el) el.scrollTop = el.scrollHeight
   }, [agent.acpFeed])
-  const submit = async (steer = false) => {
-    if (steer ? blocked : disabled) return
+  /** Enter while the agent works: into the running turn when the agent reads
+   *  messages at its next step, else into the queue for after the turn.
+   *  'interrupt' stops the turn and sends this as soon as it has stopped. */
+  const submit = async (mode: 'send' | 'queue' | 'interrupt' = 'send') => {
+    const steer = mode === 'send' && busy && !!live?.steering
+    if (mode === 'interrupt' ? blocked || !busy : steer ? blocked || live?.turnId == null : disabled) return
     const pendingDraft = { text: draft.trim(), attachments }
     // Codex goal controls act on the goal, not as a message.
     const goalAction = agent.typeId === 'codex-app-server' && /^\/goal\s+(pause|resume|clear)\s*$/i.exec(pendingDraft.text)?.[1]?.toLowerCase()
@@ -309,6 +317,10 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
       setGuiDraft(id, '')
       patchGui(id, { context: undefined })
       setContextOpen(false)
+    }
+    if (mode === 'interrupt') {
+      try { await interruptGui(id, attachments.length ? pendingDraft : pendingDraft.text); clear() } catch (err) { guiError(id, err) }
+      return
     }
     if (busy && !steer) {
       patchGui(id, { queue: [...queue, attachments.length ? pendingDraft : pendingDraft.text] })
@@ -329,7 +341,13 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
       if (!unchanged()) throw new Error('The draft changed. Review it before sending.')
       if (steer) {
         if (live?.turnId == null) throw new Error('No active turn.')
-        await acpSteer(id, live.turnId, prepared?.text ?? pendingDraft.text, prepared?.context)
+        try {
+          await acpSteer(id, live.turnId, prepared?.text ?? pendingDraft.text, prepared?.context)
+        } catch (err) {
+          // the turn ended as the message went out: send it as a new turn
+          if (!String(err).includes('turn-ended')) throw err
+          if (!await (prepared ? sendPrompt(id, prepared.text, undefined, prepared.context) : sendPrompt(id, pendingDraft.text))) return
+        }
         clear()
       } else if (await (prepared ? sendPrompt(id, prepared.text, undefined, prepared.context) : sendPrompt(id, pendingDraft.text))) {
         clear()
@@ -465,7 +483,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
               </div>
             </div>}
             {queue.length > 0 && <div style={{ ...card, ...secondary, padding: '8px 10px' }}>
-              {busy && !live?.queuePaused ? 'Queued' : 'Queue paused'}
+              {live?.interruptSend ? 'Sends once the turn stops' : busy && !live?.queuePaused ? 'Queued' : 'Queue paused'}
               {queue.map((value, index) => <div key={index} style={{ ...row, marginTop: 4, flexWrap: 'nowrap' }}>
                 <span style={{ flex: 1, minWidth: 0, color: 'var(--text2)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{typeof value === 'string' ? value : draftLabel(value)}</span>
                 <button className="open-btn" style={button} disabled={live?.sendingQueued || !!draft || !!attachments.length} onClick={() => {
@@ -483,7 +501,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
             </div>}
             <div className="gui-composer" style={{ ...card, padding: '6px 8px 8px', borderRadius: 16, minWidth: 0 }}>
               <GuiContext agent={agent} open={contextOpen} disabled={sending || !ready} />
-              <GuiInput agent={agent} field={text} sending={sending} loading={reading} onReading={setReading} onSubmit={() => void submit()}
+              <GuiInput agent={agent} field={text} sending={sending} loading={reading} onReading={setReading} onSubmit={() => void submit()} onForce={busy ? () => void submit('interrupt') : undefined}
                 onEscape={busy && !live?.cancelling ? stop : undefined} actions={composerActions} />
               <div style={{ ...row, gap: 6 }}>
                 <button className="icon-btn" style={round} aria-expanded={contextOpen} aria-label="Attach" title="Attach files, images or output · @ for project files"
@@ -504,10 +522,13 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
                 {decision && <button className="open-btn" style={button} onClick={() => permission.current?.focus()}>Review request ↑</button>}
                 {state && <span role="status" style={{ ...secondary, whiteSpace: 'nowrap' }}>{state}</span>}
                 <span style={{ flex: 1 }} />
-                {busy && agent.typeId === 'codex-app-server' && !!draft.trim() && <button className="open-btn" style={button}
-                  title="Send to the running turn now" disabled={blocked || live?.turnId == null} onClick={() => void submit(true)}>Steer</button>}
-                {busy && !!draft.trim() && <button className="open-btn" style={button} title="Sends when the current turn ends"
-                  disabled={disabled} onClick={() => void submit()}>Queue</button>}
+                {busy && !!draft.trim() && <button className="open-btn" style={button} title="Stop the current turn and send this now (⌘Enter)"
+                  disabled={blocked} onClick={() => void submit('interrupt')}>Interrupt</button>}
+                {busy && !!draft.trim() && (live?.steering
+                  ? <button className="open-btn" style={button} title="The agent reads it at its next step, without stopping (Enter)"
+                    disabled={blocked || live.turnId == null} onClick={() => void submit()}>Send</button>
+                  : <button className="open-btn" style={button} title="Sends when the current turn ends (Enter)"
+                    disabled={disabled} onClick={() => void submit('queue')}>Queue</button>)}
                 {busy
                   ? <button className="icon-btn" aria-label="Stop" title="Stop (Esc)" style={{ ...round, background: 'var(--text)', color: 'var(--bg)' }}
                     disabled={live?.cancelling} onClick={stop}><svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor"><rect width="10" height="10" rx="2" /></svg></button>

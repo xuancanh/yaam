@@ -2,10 +2,10 @@
 // Conversation history and the composer draft persist. Pending decisions
 // and readiness belong to the live process.
 import { readQuestion } from './gui-question'
-import type { AcpDecision, AcpItem, Agent, AppState, EscOption, GuiAttachment, GuiOption, GuiPromptContext, GuiTask } from '../../core/types'
+import type { AcpDecision, AcpItem, Agent, AppState, EscOption, GuiAttachment, GuiDraft, GuiOption, GuiPromptContext, GuiTask } from '../../core/types'
 import { dispatch, useAppStore } from '../../core/store'
 import { isDetachedAgent } from '../workspace/state'
-import { acpModel, acpRespondPermission, onAcpEvent } from '../../core/native'
+import { acpCancel, acpModel, acpRespondPermission, onAcpEvent } from '../../core/native'
 import { pickMode, pickModel } from './gui-template'
 import type { AcpEvent } from '../../core/native'
 import { checkAttachments, prepareGuiPrompt } from './gui-context'
@@ -70,6 +70,16 @@ export function promptGui(id: string, text: string, send: (id: string, text: str
   if (queue.length >= 5) return Promise.reject(new Error('The message queue is full. Wait for the current turn to finish.'))
   patchGui(id, { queue: [...queue, text] })
   return Promise.resolve()
+}
+
+/** Stop the running turn and send this message as soon as it has stopped.
+ *  The message waits first in the queue, so nothing is lost if the agent
+ *  never confirms the cancel: it stays there to send or edit. */
+export async function interruptGui(id: string, entry: string | GuiDraft): Promise<void> {
+  const live = useAppStore.getState().agents.find(a => a.id === id)?.acpLive
+  if (!live?.busy || live.turnId == null) throw new Error('Nothing is running to interrupt.')
+  change(id, a => ({ ...a, acpLive: { ...a.acpLive, queue: [entry, ...(a.acpLive?.queue ?? [])], interruptSend: true, queuePaused: false } }))
+  if (!live.cancelling) await acpCancel(id, live.turnId)
 }
 
 export function addGuiContext(agent: Agent, items: GuiAttachment[], replaced?: string) {
@@ -311,7 +321,7 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
       ]
       change(id, a => ({
         ...(a.acpFeed?.length ? append(a, { id: key, kind: 'notice', text: e.resumed ? 'Conversation resumed' : 'New session · Previous messages are history only' }) : a),
-        cliSessionId: e.sessionId, acpCanResume: !!e.canResume, acpWasOpen: true, acpLive: { ready: true, interruptedQueue: a.acpLive?.interruptedQueue, connection: e.connection ?? key, protocol: e.protocol, model, controls, images: !!e.images, mcp: e.mcp },
+        cliSessionId: e.sessionId, acpCanResume: !!e.canResume, acpWasOpen: true, acpLive: { ready: true, interruptedQueue: a.acpLive?.interruptedQueue, connection: e.connection ?? key, protocol: e.protocol, model, controls, images: !!e.images, steering: !!e.steering, mcp: e.mcp },
       }))
       void (async () => {
         for (const { option, value } of settings) await acpModel(id, option.id, value, option.boolean).catch(err => guiError(id, err))
@@ -339,7 +349,7 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
     }
     case 'steered':
       if (agent.acpLive?.turnId === e.id) change(id, a => ({
-        ...append(a, { id: key, kind: 'correction', text: 'Correction · ' + clip(e.text ?? '') }),
+        ...append(a, { id: key, kind: 'correction', text: clip(e.text ?? ''), at: Date.now() }),
         acpLive: { ...a.acpLive, error: undefined },
       }))
       break
@@ -533,12 +543,15 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
       const retryOf = failed && e.kind === 'response' && agent.acpLive?.busy && prompt?.kind === 'user'
         && prompt.text.length <= 32_768 && prompt.text.trim() ? prompt.id : undefined
       const queued = agent.acpLive?.queue ?? []
-      const sendNext = !!(!e.retainPermissions && queued.length && !agent.acpLive?.queuePaused && !agent.acpLive?.cancelling && !failed && e.result?.stopReason === 'end_turn' && deps.sendQueued)
+      // "Interrupt and send" put its message first and cancelled the turn:
+      // the cancelled turn's end is the moment to send it
+      const forced = !!(agent.acpLive?.interruptSend && e.kind === 'response' && !e.retainPermissions && queued.length && deps.sendQueued)
+      const sendNext = forced || !!(!e.retainPermissions && queued.length && !agent.acpLive?.queuePaused && !agent.acpLive?.cancelling && !failed && e.result?.stopReason === 'end_turn' && deps.sendQueued)
       change(id, a => ({
         ...append(a, { id: key, retryOf, authRequired: auth || undefined, kind: failed ? 'error' : 'notice', text: text === 'end turn' ? 'Turn finished' : text }),
         responding: false,
         acpCanResume: a.typeId === 'codex-app-server' && e.kind === 'response' && !failed ? true : a.acpCanResume,
-        acpLive: { ...a.acpLive, busy: false, cancelling: false, pending: e.retainPermissions ? pending : [], ...(!e.retainPermissions && { questions: undefined }), sendingQueued: sendNext, queuePaused: !!queued.length && !sendNext, ...(e.kind === 'error' ? { ready: false, error: text } : {}) },
+        acpLive: { ...a.acpLive, busy: false, cancelling: false, interruptSend: undefined, pending: e.retainPermissions ? pending : [], ...(!e.retainPermissions && { questions: undefined }), sendingQueued: sendNext, queuePaused: !!queued.length && !sendNext, ...(e.kind === 'error' ? { ready: false, error: text } : {}) },
         log: [...a.log.slice(-199), { t: failed ? 'err' : 'out', x: clip(summary + '\n' + text, 4000) }],
       }))
       if (e.kind === 'response') deps.onFinish?.(id, clip(summary + '\n' + text, 8000))

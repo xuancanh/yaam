@@ -50,7 +50,7 @@ export function guiSnapshot(a: Agent, watching: boolean) {
     : undefined
   return {
     connection: live?.connection,
-    canSteer: !!(running && a.typeId === 'codex-app-server' && live?.busy && live.turnId != null && !pending.length && !live.cancelling),
+    canSteer: !!(running && (a.typeId === 'codex-app-server' || live?.steering) && live?.busy && live.turnId != null && !pending.length && !live.cancelling),
     commands: watching ? live?.commands?.slice(0, 100).map(c => ({ name: c.name, description: c.description.slice(0, 120) })) : undefined,
     usage: watching ? live?.usage : undefined,
     settings: settings.length ? settings : undefined,
@@ -84,7 +84,7 @@ export type RemoteGui = ReturnType<typeof guiSnapshot>
 export type GuiAction =
   | { action: 'configure'; option: string; value: string; previous: string; model?: string }
   | { action: 'review'; path: string; root: string; staged: boolean; side: 'new' | 'old'; line: number; code: string; text: string }
-  | { action: 'send' | 'steer'; text: string; photos?: string[] } | { action: 'cancel' | 'resume' }
+  | { action: 'send' | 'steer'; text: string; photos?: string[] } | { action: 'interrupt'; text: string } | { action: 'cancel' | 'resume' }
   | { action: 'answer'; requestId: number; choice: number | 'deny' }
 export type GuiCommand = GuiAction & {
   workspace: string

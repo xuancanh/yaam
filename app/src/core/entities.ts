@@ -145,6 +145,11 @@ export interface SessionRuntimeState {
     /** Codex goal mode: the objective it works toward across turns. */
     goal?: { objective: string; status: string; tokensUsed: number; tokenBudget?: number | null; timeUsedSeconds: number }
     images?: boolean
+    /** The agent takes a message during a turn and reads it at its next step
+     *  (Codex turn/steer, Claude's _session/steering). */
+    steering?: boolean
+    /** Send the queue head as soon as the cancelled turn ends. */
+    interruptSend?: boolean
     mcp?: string[]
     context?: GuiAttachment[]
     queue?: (string | GuiDraft)[]

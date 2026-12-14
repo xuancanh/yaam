@@ -5,7 +5,7 @@ import type { AppState, GuiAttachment, GuiPromptContext } from '../../core/types
 import { commentRow, reviewPrompt } from '../session/review-comments'
 import { remoteAttachment, acpCancel, acpSteer, acpModel, gitFileDiffSide } from '../../core/native'
 import { useAppStore } from '../../core/store'
-import { patchGui, submitAcpAnswer } from '../session/acp-events'
+import { interruptGui, patchGui, submitAcpAnswer } from '../session/acp-events'
 import { guiSnapshot, type GuiCommand } from './gui-snapshot'
 
 interface GuiActions {
@@ -98,8 +98,15 @@ async function deliver(s: AppState, cmd: GuiCommand, actions: GuiActions, photos
     }
     case 'steer':
       if (!gui.canSteer || gui.turnId == null || typeof cmd.text !== 'string' || !cmd.text.trim()) throw stale
-      if (photos) return acpSteer(agent.id, gui.turnId, cmd.text, photos.context)
-      return acpSteer(agent.id, gui.turnId, cmd.text)
+      try {
+        return await (photos ? acpSteer(agent.id, gui.turnId, cmd.text, photos.context) : acpSteer(agent.id, gui.turnId, cmd.text))
+      } catch (err) {
+        // the turn ended as the message went out: it starts the next turn
+        if (!String(err).includes('turn-ended')) throw err
+        if (!await (photos ? actions.sendPrompt(agent.id, cmd.text, 'Sent photos from the phone', photos.context)
+          : actions.sendPrompt(agent.id, cmd.text, 'Sent a prompt from the phone'))) throw stale
+        return
+      }
     case 'send':
       if (!gui.canSend || typeof cmd.text !== 'string' || !cmd.text.trim()) throw stale
       if (!await (photos ? actions.sendPrompt(agent.id, cmd.text, 'Sent photos from the phone', photos.context)
@@ -107,6 +114,9 @@ async function deliver(s: AppState, cmd: GuiCommand, actions: GuiActions, photos
         throw new Error('The agent did not confirm delivery. Check the conversation before retrying.')
       }
       return
+    case 'interrupt':
+      if (!gui.busy || gui.turnId == null || typeof cmd.text !== 'string' || !cmd.text.trim()) throw stale
+      return interruptGui(agent.id, cmd.text)
     case 'cancel':
       if (!gui.busy || gui.turnId == null) throw stale
       return acpCancel(agent.id, gui.turnId)

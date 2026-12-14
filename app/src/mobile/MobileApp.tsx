@@ -756,7 +756,7 @@ function GuiConversation({ session, workspace, gui, onTasks }: { session: Sessio
       const payload = { workspace, id, connection: gui.connection, turnId: gui.turnId, ...action }
       const response = await rpc<{ ok: boolean }>('rpc_gui', JSON.stringify(payload), 20_000)
       if (!response?.ok) throw new Error('No confirmation from desktop.')
-      if (action.action === 'send' || action.action === 'steer') setSent(n => n + 1)
+      if (action.action === 'send' || action.action === 'steer' || action.action === 'interrupt') setSent(n => n + 1)
       return true
     } catch (e) {
       setFailure((e instanceof Error ? e.message : 'No confirmation from desktop.') + ' Check the session before retrying.')
@@ -839,12 +839,12 @@ function GuiConversation({ session, workspace, gui, onTasks }: { session: Sessio
         </div>
       )}
       {running ? (
-        <Composer label={session.name ? 'Message ' + session.name : 'Message agent'} terminal photos hidden={gui.pending > 0} retry={!busy && !gui.busy ? failedPrompt(items) : undefined} imageBlocks={gui.images} commands={gui.ready ? gui.commands : undefined} draftKey={'gui:' + id} blocked={busy || !gui.canSend || !gui.ready || !gui.history}
-          secondary={busy || !gui.ready || !gui.history ? [] : [
-            ...(gui.canSteer ? [{ label: 'Steer now', deliver: (text: string, photos?: string[]) => act({ action: 'steer', text, photos }) }] : []),
+        <Composer label={session.name ? 'Message ' + session.name : 'Message agent'} terminal photos hidden={gui.pending > 0} retry={!busy && !gui.busy ? failedPrompt(items) : undefined} imageBlocks={gui.images} commands={gui.ready ? gui.commands : undefined} draftKey={'gui:' + id} blocked={busy || !(gui.canSend || gui.canSteer) || !gui.ready || !gui.history}
+          secondary={busy || !gui.ready || !gui.history || !gui.busy || gui.pending > 0 ? [] : [
+            { label: 'Interrupt and send', deliver: (text: string) => act({ action: 'interrupt', text }) },
           ]}
-          placeholder={gui.busy ? 'Draft a follow-up…' : gui.commands?.length ? 'Message or / command…' : 'Message this agent…'}
-          onSend={(text, photos) => act({ action: 'send', text, photos })} />
+          placeholder={gui.busy ? (gui.canSteer ? 'Add to the running turn…' : 'Draft a follow-up…') : gui.commands?.length ? 'Message or / command…' : 'Message this agent…'}
+          onSend={(text, photos) => act(gui.busy && gui.canSteer ? { action: 'steer', text, photos } : { action: 'send', text, photos })} />
       ) : (
         <div className="composerwrap">
           {gui.canResume

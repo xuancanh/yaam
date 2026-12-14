@@ -80,13 +80,15 @@ function useProjectDrop(agent: Agent, enabled: boolean, box: RefObject<HTMLDivEl
   return over && enabled
 }
 
-export function GuiInput({ agent, field, sending, loading, onReading, onSubmit, onEscape, actions = [] }: {
+export function GuiInput({ agent, field, sending, loading, onReading, onSubmit, onForce, onEscape, actions = [] }: {
   agent: Agent
   field: RefObject<HTMLTextAreaElement | null>
   sending: boolean
   loading: boolean
   onReading: (reading: boolean) => void
   onSubmit: () => void
+  /** ⌘/Ctrl+Enter while a turn runs: stop it and send now */
+  onForce?: () => void
   /** Esc with no suggestion list open, as in the agents' own TUIs */
   onEscape?: () => void
   actions?: GuiAction[]
@@ -199,7 +201,7 @@ export function GuiInput({ agent, field, sending, loading, onReading, onSubmit, 
     {(over || loading) && <div role="status" style={{ color: 'var(--accent)', fontSize: 12 }}>{over ? 'Drop project files here' : 'Attaching file…'}</div>}
     <textarea ref={field} aria-label={'Message ' + agent.name} rows={2} value={draft}
       aria-controls={popup ? list : undefined} aria-activedescendant={popup && active ? optionId : undefined} aria-autocomplete="list"
-      readOnly={sending || loading} placeholder={live?.busy ? 'Queue a follow-up…' : agent.acpFeed?.length ? 'Reply to ' + agent.name + '…' : 'Describe a task · @ to add files' + (skills?.length || live?.commands?.length ? ' · / for commands' : '')}
+      readOnly={sending || loading} placeholder={live?.busy ? (live.steering ? 'Add to the running turn · ⌘Enter interrupts' : 'Queue a follow-up · ⌘Enter interrupts') : agent.acpFeed?.length ? 'Reply to ' + agent.name + '…' : 'Describe a task · @ to add files' + (skills?.length || live?.commands?.length ? ' · / for commands' : '')}
       onPaste={e => {
         const file = Array.from(e.clipboardData.files).find(f => f.type.startsWith('image/'))
         if (!file || !enabled) return
@@ -223,7 +225,9 @@ export function GuiInput({ agent, field, sending, loading, onReading, onSubmit, 
           else if (choices.length) setIndex((selected + (e.key === 'ArrowDown' ? 1 : -1) + choices.length) % choices.length)
         } else if (e.key === 'Enter') {
           e.preventDefault()
-          if (!loading) onSubmit()
+          if (loading) return
+          if ((e.metaKey || e.ctrlKey) && onForce) onForce()
+          else onSubmit()
         } else if (e.key === 'ArrowUp' && !draft && !e.altKey && !e.metaKey && !e.ctrlKey && !e.currentTarget.readOnly) {
           // Recall the last message, like shell history in the CLI.
           const last = agent.acpFeed?.findLast(item => item.kind === 'user')?.text
