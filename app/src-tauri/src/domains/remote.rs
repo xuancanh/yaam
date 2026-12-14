@@ -95,7 +95,7 @@ fn valid_command(cmd: &RemoteCommand) -> bool {
         "session_input", "session_key", "session_scroll", "session_click", "session_focus", "session_blur", "session_watch", "session_unwatch",
         "prompt_answer", "prompt_approve", "prompt_deny", "session_stop",
         "session_resume", "approve_master", "approve_chat", "workspace_switch", "rpc_fs_list",
-        "rpc_fs_read", "rpc_fs_b64", "rpc_git_status", "rpc_git_diff", "rpc_gui",
+        "rpc_fs_read", "rpc_fs_b64", "rpc_git_status", "rpc_git_diff", "rpc_gui", "rpc_gui_history",
     ];
     KINDS.contains(&cmd.kind.as_str())
         && cmd.kind.len() <= 32

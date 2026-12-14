@@ -38,6 +38,21 @@ afterEach(() => {
 })
 
 describe('phone GUI conversation', () => {
+  it('pages earlier messages of a long thread in from the desktop', async () => {
+    const snap = snapshot({}, { acpHistoryClipped: true })
+    vi.mocked(rpc).mockResolvedValueOnce({ items: [{ id: 'o1', kind: 'user', text: 'The first ask' }], cursor: 'file:120' })
+    const view = render(<SessionDetail snap={snap} id="s" />)
+    fireEvent.click(view.getByText('Show earlier messages'))
+    await waitFor(() => expect(view.getByText('The first ask')).toBeTruthy())
+    const [kind, payload] = vi.mocked(rpc).mock.calls[0]
+    expect(kind).toBe('rpc_gui_history')
+    expect(JSON.parse(payload)).toEqual({ workspace: 'w', id: 's', cursor: 'id:a' })
+    vi.mocked(rpc).mockResolvedValueOnce({ items: [], cursor: undefined })
+    fireEvent.click(view.getByText('Show earlier messages'))
+    await waitFor(() => expect(view.queryByText('Show earlier messages')).toBeNull())
+    expect(JSON.parse(vi.mocked(rpc).mock.calls[1][1]).cursor).toBe('file:120')
+  })
+
   it('keeps a stable composer name and lets the IME consume Enter before sending', async () => {
     const view = render(<SessionDetail snap={snapshot({}, { name: 'Parser' })} id="s" />)
     expect(view.getByRole('status').textContent).toBe('Ready')

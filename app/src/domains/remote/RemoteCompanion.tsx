@@ -9,6 +9,7 @@
 // pinned state — a phone `workspace_switch` would land in the wrong window and
 // the main snapshot (the one the phone sees) would never change. Like every
 // other single-owner runtime, it belongs to the main window.
+import { guiHistoryPage } from './gui-history'
 import { useEffect, useRef } from 'react'
 import { isSatelliteWindow } from '../../core/window-role'
 import { dispatch, useAppStore } from '../../core/store'
@@ -101,6 +102,8 @@ async function answerRpc(kind: string, requestId: string, payload: string, actio
         await applyGuiCommand(useAppStore.getState(), JSON.parse(payload), actions)
         return await respond({ ok: true })
       }
+      case 'rpc_gui_history':
+        return await respond(await guiHistoryPage(useAppStore.getState(), JSON.parse(payload)))
       case 'rpc_fs_list': {
         const root = authorizedRemoteRoot(useAppStore.getState(), payload)
         if (!root) return await respond({ error: 'path outside active session folders' })

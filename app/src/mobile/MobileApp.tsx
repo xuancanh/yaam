@@ -734,6 +734,61 @@ function permissionLabel(label: string, kind: string) {
   return label + ' · ' + once
 }
 
+type GuiItem = NonNullable<RemoteGui['history']>['items'][number]
+
+/** Older messages of a GUI thread, paged in from the desktop on request. They
+ *  sit above the snapshot's recent items; scroll position stays put. */
+function useEarlier(workspace: string, id: string, items: GuiItem[]) {
+  const [older, setOlder] = useState<GuiItem[]>([])
+  const [cursor, setCursor] = useState<string | null | undefined>()
+  const [loading, setLoading] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const top = useRef<HTMLButtonElement>(null)
+  const anchor = useRef<{ el: Element; fromBottom: number } | null>(null)
+  const fetchPage = (c: string) => rpc<{ items: GuiItem[]; cursor?: string; error?: string }>('rpc_gui_history', JSON.stringify({ workspace, id, cursor: c }), 20_000)
+    .then(r => { if (r.error) throw new Error(r.error); return r })
+  const load = async () => {
+    const first = items[0]?.id
+    const c = cursor ?? (first ? 'id:' + first : null)
+    if (loading || !c) return
+    setLoading(true)
+    setFailed(false)
+    try {
+      const page = await fetchPage(c)
+      const el = top.current?.closest('.body')
+      if (el) anchor.current = { el, fromBottom: el.scrollHeight - el.scrollTop }
+      setOlder(o => [...page.items.filter(i => !o.some(x => x.id === i.id)), ...o])
+      setCursor(page.cursor ?? null)
+    } catch {
+      setFailed(true)
+    } finally {
+      setLoading(false)
+    }
+  }
+  useLayoutEffect(() => {
+    const a = anchor.current
+    if (a) a.el.scrollTop = a.el.scrollHeight - a.fromBottom
+    anchor.current = null
+  }, [older])
+  // New messages push the snapshot's window forward; fetch what slid out of
+  // it so nothing is missing between the older pages and the recent ones.
+  const head = items[0]?.id
+  useEffect(() => {
+    if (!older.length || !head) return
+    let live = true
+    void fetchPage('id:' + head).then(page => {
+      if (live) setOlder(o => [...o, ...page.items.filter(i => !o.some(x => x.id === i.id))])
+    }, () => {})
+    return () => { live = false }
+  }, [head]) // eslint-disable-line react-hooks/exhaustive-deps
+  const rows = useMemo(() => {
+    if (!older.length) return items
+    const recent = new Set(items.map(i => i.id))
+    return [...older.filter(o => !recent.has(o.id)), ...items]
+  }, [older, items])
+  return { rows, load, loading, failed, top, more: cursor !== null }
+}
+
 function GuiConversation({ session, workspace, gui, onTasks }: { session: SessionRow; workspace: string; gui: RemoteGui; onTasks: () => void }) {
   const { id, cwd } = session
   useSessionWatch(id, !gui.history)
@@ -744,6 +799,7 @@ function GuiConversation({ session, workspace, gui, onTasks }: { session: Sessio
   const items = gui.history?.items ?? []
   const last = items.at(-1)
   const { endRef, unseen, jump } = useStickToBottom(last?.id ?? '', last?.text.length ?? 0, sent)
+  const earlier = useEarlier(workspace, id, items)
   const running = session.status === 'running' || session.status === 'needs'
   const busy = sending || !online || gui.sending || gui.cancelling
   const state = session.status === 'error' ? 'Failed' : !running ? 'Stopped' : !gui.ready ? 'Connecting' : gui.cancelling ? 'Stopping'
@@ -796,15 +852,18 @@ function GuiConversation({ session, workspace, gui, onTasks }: { session: Sessio
               </select>
             </label>)}
           </details>}
-          {(gui.history?.clipped || gui.history?.desktopClipped) && <div className="guinote">Showing recent messages</div>}
+          {(gui.history?.clipped || gui.history?.desktopClipped) && earlier.more && (
+            <button ref={earlier.top} className="btn ghost" style={{ alignSelf: 'center', margin: '0 auto 10px', display: 'block' }} disabled={earlier.loading} onClick={() => void earlier.load()}>
+              {earlier.loading ? 'Loading…' : earlier.failed ? 'Could not load · Retry' : 'Show earlier messages'}
+            </button>)}
           {!gui.history ? <div className="empty">Loading conversation…</div>
             : !items.length && <div className="empty">{gui.ready ? 'What should the agent work on?' : 'No messages yet.'}</div>}
-          {groupGuiRows(items).map((group, gi, groups) => {
+          {groupGuiRows(earlier.rows).map((group, gi, groups) => {
             const row = group[0]
             if (isWorkRow(row)) return <GuiWork key={row.id} rows={group} live={gui.busy && gi === groups.length - 1} />
             if (row.kind === 'user' || row.kind === 'correction') return <div key={row.id} className="bubble-user">{row.text}</div>
             if (row.kind === 'assistant') return <div key={row.id} className="botbody"><Markdown text={row.text} /></div>
-            if (row.kind === 'notice' && row.at) return <div key={row.id} className="turnend"><span>{turnEnd(row, items)}</span></div>
+            if (row.kind === 'notice' && row.at) return <div key={row.id} className="turnend"><span>{turnEnd(row, earlier.rows)}</span></div>
             const failed = row.kind === 'error' || row.status === 'failed' || !!row.exitCode
             return (
               <div key={row.id} className={'guinote ' + row.kind + (failed ? ' failed' : '')}>

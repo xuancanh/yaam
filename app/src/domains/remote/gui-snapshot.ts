@@ -1,23 +1,29 @@
 import { guiSandboxStatus } from '../session/sandbox'
 import type { AcpItem, Agent } from '../../core/types'
 
-type PublicItem = Pick<AcpItem, 'id' | 'kind' | 'text' | 'status' | 'exitCode' | 'draftLength' | 'hadContext' | 'retryOf' | 'authRequired' | 'tool' | 'at'> & { children?: { name: string; status: string; tools?: { name: string; status: string }[] }[] }
+export type PublicItem = Pick<AcpItem, 'id' | 'kind' | 'text' | 'status' | 'exitCode' | 'draftLength' | 'hadContext' | 'retryOf' | 'authRequired' | 'tool' | 'at'> & { children?: { name: string; status: string; tools?: { name: string; status: string }[] }[] }
+
+/** What the phone sees of one thread item: no thinking, bounded fields. */
+export function publicItem(item: AcpItem, maxText: number): PublicItem {
+  const { id, kind, text, status, exitCode, children, draftLength, hadContext, retryOf, authRequired, tool, at } = item
+  return { id, kind, draftLength, hadContext, retryOf, authRequired, text: text.slice(-maxText), status: status?.slice(0, 80), exitCode,
+    ...(tool && { tool: tool.slice(0, 24) }), ...(at && { at }),
+    children: children?.slice(0, 6).map(c => ({ name: c.name.slice(0, 190), status: c.status.slice(0, 40), tools: c.tools?.slice(-4).map(t => ({ name: t.name.slice(0, 90), status: t.status.slice(0, 40) })) })) }
+}
 
 function recentItems(feed: AcpItem[], desktopClipped = false) {
   const items: PublicItem[] = []
   let remaining = 24_000
   let clipped = false
   for (let i = feed.length - 1; i >= 0; i--) {
-    const { id, kind, text, status, exitCode, children, draftLength, hadContext, retryOf, authRequired, tool, at } = feed[i]
+    const { id, kind, text } = feed[i]
     if (kind === 'thought') continue
     if (items.length >= 40 || remaining <= 0) { clipped = true; break }
     if (text.length > remaining) clipped = true
     if (kind === 'user' && text.length > remaining) {
       for (const entry of items) if (entry.retryOf === id) delete entry.retryOf
     }
-    items.push({ id, kind, draftLength, hadContext, retryOf, authRequired, text: text.slice(-remaining), status: status?.slice(0, 80), exitCode,
-      ...(tool && { tool: tool.slice(0, 24) }), ...(at && { at }),
-      children: children?.slice(0, 6).map(c => ({ name: c.name.slice(0, 190), status: c.status.slice(0, 40), tools: c.tools?.slice(-4).map(t => ({ name: t.name.slice(0, 90), status: t.status.slice(0, 40) })) })) })
+    items.push(publicItem(feed[i], remaining))
     remaining -= text.length
   }
   return { items: items.reverse(), clipped, desktopClipped }
