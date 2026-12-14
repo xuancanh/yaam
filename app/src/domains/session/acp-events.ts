@@ -142,6 +142,9 @@ function modelConfig(params: Record<string, unknown> | undefined) {
   if (options.length) return { id: str(option?.configId ?? option?.id) || 'model', current: str(option?.currentValue ?? legacy.currentModelId), options }
 }
 
+/** The user message a replay is still adding chunks to, per thread. */
+const replayUser = new Map<string, string>()
+
 function append(a: Agent, item: AcpItem, replace = false, replaceOutput = false): Agent {
   const feed = a.acpFeed ?? []
   const last = feed.at(-1)
@@ -465,6 +468,26 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
         update.sessionUpdate = 'tool_call_update'
         update.partialOutput = clipped || existing?.detail?.startsWith('…')
         update.content = [{ type: 'content', content: { text: clipped ? '…' + combined.slice(-4095) : combined } }]
+      }
+      if (e.replay) {
+        // History of a resumed conversation: just the items, no live state.
+        if (update.sessionUpdate === 'user_message_chunk') {
+          const blocks = Array.isArray(update.content) ? update.content : [update.content]
+          const text = blocks.map(block => str(record(block).text)).join('')
+          if (!text) break
+          change(id, a => {
+            const last = a.acpFeed?.at(-1)
+            if (last?.kind === 'user' && last.id === replayUser.get(id)) {
+              return { ...a, acpFeed: [...a.acpFeed!.slice(0, -1), { ...last, text: boundedMessage(last.text + text) }] }
+            }
+            replayUser.set(id, key)
+            return append(a, { id: key, kind: 'user', text: boundedMessage(text) })
+          })
+          break
+        }
+        const item = updateItem(update, key)
+        if (item) change(id, a => append(a, item, update.sessionUpdate === 'agent_message' || update.sessionUpdate === 'agent_thought', Array.isArray(update.content)))
+        break
       }
       const terminal = agent.acpLive?.connection && deps.terminals?.(agent.acpLive.connection, update)
       const item = updateItem(terminal || update, key)

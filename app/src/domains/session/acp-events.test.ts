@@ -33,6 +33,22 @@ describe('applyAcpEvent', () => {
     expect(guiSnapshot(saved, true).history).toMatchObject({ clipped: true, desktopClipped: true })
   })
 
+  it('shows the earlier turns of a resumed conversation without starting a turn', () => {
+    const d = { stateRef, setNeedsInput: vi.fn(), clearNeeds: vi.fn() }
+    const replay = (update: Record<string, unknown>) => applyAcpEvent(d, { agent: 'a1', kind: 'update', replay: true, params: { update } })
+    replay({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Fix the ' } })
+    replay({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'login bug' } })
+    replay({ sessionUpdate: 'tool_call_update', toolCallId: 't1', title: 'Edit src/login.ts', status: 'completed', kind: 'edit' })
+    replay({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Fixed it.' } })
+    replay({ sessionUpdate: 'user_message_chunk', content: [{ type: 'text', text: 'Thanks' }] })
+    // a live echo of your own message is still ignored
+    applyAcpEvent(d, { agent: 'a1', kind: 'update', params: { update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'echo' } } } })
+    const a = stateRef.current.agents[0]
+    expect(a.acpFeed?.map(i => [i.kind, i.text])).toEqual([['user', 'Fix the login bug'], ['tool', 'Edit src/login.ts'], ['assistant', 'Fixed it.'], ['user', 'Thanks']])
+    expect(a.responding).toBeFalsy()
+    expect(a.acpLive?.delivery).toBeUndefined()
+  })
+
   it('normalizes a sign-in failure, preserves a later draft and pauses queued work', () => {
     const d = { stateRef, setNeedsInput: vi.fn(), clearNeeds: vi.fn(), sendQueued: vi.fn(), onFinish: vi.fn() }
     useAppStore.setState({ agents: [agent({ acpLive: { ready: true, queue: ['next'] }, acpDraft: 'newer' })] })

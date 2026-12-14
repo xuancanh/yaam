@@ -79,7 +79,15 @@ struct AcpHandle {
     steer: Option<Steer>,
     v2: Option<v2::Peer>,
     legacy_model: bool,
+    /// Show the resumed conversation's earlier turns: the thread is empty
+    /// (a past conversation was just picked), so the replay is wanted.
+    history: bool,
+    /// ACP `session/load` replays history before it answers; held until then.
+    replay: Vec<Value>,
 }
+
+/// Updates kept from one history replay; older ones are dropped.
+const MAX_REPLAY: usize = 20_000;
 
 /// ids reserved for the handshake; user requests start above them
 const ID_INITIALIZE: i64 = 0;
@@ -654,8 +662,12 @@ fn reader_loop(
                 }
                 handle.images = caps["promptCapabilities"]["image"] == true;
                 handle.steering = result["_meta"]["steering"]["supported"] == true;
-                let method = reconnect_method(&caps);
+                let mut method = reconnect_method(&caps);
                 handle.can_resume = method.is_some();
+                // Only `session/load` replays history; `session/resume` skips it.
+                if handle.history && caps["loadSession"] == true {
+                    method = Some("session/load");
+                }
                 let line = match (&handle.resume, method) {
                     (None, _) => new_session_line(&cwd, &servers),
                     (Some(id), Some(method)) => rpc(
@@ -718,6 +730,17 @@ fn reader_loop(
                 let images = handle.images || handle.codex.as_ref().is_some_and(|p| p.images());
                 let steering = handle.steering || handle.codex.is_some();
                 let mcp: Vec<_> = servers.iter().filter_map(|s| s["name"].as_str()).collect();
+                if std::mem::take(&mut handle.history) {
+                    let replay: Vec<Value> = if handle.codex.is_some() {
+                        codex::history(&result).into_iter().rev().take(MAX_REPLAY).rev()
+                            .map(|update| json!({"sessionId":sid,"update":update})).collect()
+                    } else {
+                        std::mem::take(&mut handle.replay)
+                    };
+                    for params in replay {
+                        emit(&handle.connection, json!({"kind":"update","params":params,"replay":true}));
+                    }
+                }
                 emit(
                     &handle.connection,
                     json!({"kind":"ready","protocol":protocol,"sessionId":sid,
@@ -855,6 +878,12 @@ fn reader_loop(
                 } else if handle.session_id.is_none() {
                     if params["update"]["sessionUpdate"] == "available_commands_update" {
                         early_commands = Some(params);
+                    } else if handle.history
+                        && handle.resume.is_some()
+                        && params["sessionId"].as_str() == handle.resume.as_deref()
+                        && handle.replay.len() < MAX_REPLAY
+                    {
+                        handle.replay.push(params);
                     }
                 } else if params["sessionId"].as_str() == handle.session_id.as_deref() {
                     if handle.turn.is_some() && handle.v2.is_none() && handle.codex.is_none() {
@@ -1167,12 +1196,14 @@ pub fn acp_start(
     mcp_servers: Option<Vec<Value>>,
     approval: Option<String>,
     remote: Option<bool>,
+    history: Option<bool>,
 ) -> Result<(), String> {
     let approval = approval.filter(|a| matches!(a.as_str(), "safe" | "edits" | "full"));
     // An agent on another machine (over ssh): `cwd` is its folder there, so
     // the local ssh client starts in the home directory instead.
     let remote = remote.unwrap_or(false);
     let codex = codex.unwrap_or(false);
+    let history = history.unwrap_or(false) && resume.is_some();
     let servers = mcp_servers.unwrap_or_default();
     if codex && !servers.is_empty() {
         return Err("Direct Codex uses its own MCP configuration.".into());
@@ -1269,6 +1300,8 @@ pub fn acp_start(
         steer: None,
         v2: None,
         legacy_model: false,
+        history,
+        replay: Vec::new(),
         codex: codex.then(codex::Codex::default),
     };
     {

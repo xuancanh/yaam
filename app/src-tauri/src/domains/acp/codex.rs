@@ -314,86 +314,15 @@ impl Codex {
             "item/started" | "item/completed" => {
                 let item = &p["item"];
                 let done = method == "item/completed";
-                let kind = item["type"].as_str().unwrap_or_default();
-                if kind == "agentMessage" {
-                    if !done
-                        || self
-                            .streaming
-                            .remove(item["id"].as_str().unwrap_or_default())
-                    {
-                        return Inbound::Ignored;
-                    }
-                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":item["text"]}})
-                } else if kind == "exitedReviewMode" {
-                    if !done {
-                        return Inbound::Ignored;
-                    }
-                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":item["review"]}})
-                } else {
-                    let title = match kind {
-                        "commandExecution" => {
-                            item["command"].as_str().unwrap_or("Command").to_owned()
-                        }
-                        "fileChange" => format!(
-                            "Edit {}",
-                            item["changes"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|c| c["path"].as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
-                        "mcpToolCall" | "dynamicToolCall" => {
-                            item["tool"].as_str().unwrap_or("Tool").to_owned()
-                        }
-                        "collabAgentToolCall" | "subAgentActivity" => format!(
-                            "Agent · {}",
-                            item["tool"]
-                                .as_str()
-                                .or(item["agentPath"].as_str())
-                                .unwrap_or("Delegated work")
-                        ),
-                        "contextCompaction" => "Compact context".to_owned(),
-                        "webSearch" => {
-                            format!("Search · {}", item["query"].as_str().unwrap_or_default())
-                        }
-                        "plan" if done => item["text"].as_str().unwrap_or("Plan").to_owned(),
-                        _ => return Inbound::Ignored,
-                    };
-                    let failed = matches!(
-                        item["status"].as_str(),
-                        Some("failed" | "declined" | "cancelled")
-                    ) || item["exitCode"].as_i64().is_some_and(|n| n != 0);
-                    let status = if !done {
-                        "in_progress"
-                    } else if failed {
-                        "failed"
-                    } else {
-                        "completed"
-                    };
-                    let mut children = vec![];
-                    for id in item["receiverThreadIds"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                    {
-                        children.push(json!({"id":id,"status":item["agentsStates"][id]["status"],"name":item["agentsStates"][id]["agentNickname"]}));
-                    }
-                    if let Some(id) = item["agentThreadId"].as_str() {
-                        children
-                            .push(json!({"id":id,"name":item["agentPath"],"status":item["kind"]}));
-                    }
-                    let tool_kind = match kind {
-                        "commandExecution" => "execute",
-                        "fileChange" => "edit",
-                        "webSearch" => "fetch",
-                        _ => "other",
-                    };
-                    json!({"sessionUpdate":"tool_call_update","toolCallId":item["id"],"title":title,"status":status,"kind":tool_kind,
-                        "children":children,"cwd":item["cwd"],"exitCode":item["exitCode"],
-                        "content":[{"type":"content","content":{"type":"text","text":item["aggregatedOutput"]}}]})
+                // Streamed messages already arrived as deltas.
+                if item["type"] == "agentMessage"
+                    && (!done || self.streaming.remove(item["id"].as_str().unwrap_or_default()))
+                {
+                    return Inbound::Ignored;
+                }
+                match item_update(item, done) {
+                    Some(update) => update,
+                    None => return Inbound::Ignored,
                 }
             }
             _ => return Inbound::Ignored,
@@ -403,6 +332,107 @@ impl Codex {
             params: json!({"sessionId":sid,"update":update}),
         }
     }
+}
+
+/// One Codex thread item as the session update the UI renders.
+fn item_update(item: &Value, done: bool) -> Option<Value> {
+    let kind = item["type"].as_str().unwrap_or_default();
+    match kind {
+        "agentMessage" if done => {
+            return Some(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":item["text"]}}));
+        }
+        "exitedReviewMode" if done => {
+            return Some(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":item["review"]}}));
+        }
+        "agentMessage" | "exitedReviewMode" => return None,
+        _ => {}
+    }
+    let title = match kind {
+        "commandExecution" => {
+            item["command"].as_str().unwrap_or("Command").to_owned()
+        }
+        "fileChange" => format!(
+            "Edit {}",
+            item["changes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["path"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        "mcpToolCall" | "dynamicToolCall" => {
+            item["tool"].as_str().unwrap_or("Tool").to_owned()
+        }
+        "collabAgentToolCall" | "subAgentActivity" => format!(
+            "Agent · {}",
+            item["tool"]
+                .as_str()
+                .or(item["agentPath"].as_str())
+                .unwrap_or("Delegated work")
+        ),
+        "contextCompaction" => "Compact context".to_owned(),
+        "webSearch" => {
+            format!("Search · {}", item["query"].as_str().unwrap_or_default())
+        }
+        "plan" if done => item["text"].as_str().unwrap_or("Plan").to_owned(),
+        _ => return None,
+    };
+    let failed = matches!(
+        item["status"].as_str(),
+        Some("failed" | "declined" | "cancelled")
+    ) || item["exitCode"].as_i64().is_some_and(|n| n != 0);
+    let status = if !done {
+        "in_progress"
+    } else if failed {
+        "failed"
+    } else {
+        "completed"
+    };
+    let mut children = vec![];
+    for id in item["receiverThreadIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        children.push(json!({"id":id,"status":item["agentsStates"][id]["status"],"name":item["agentsStates"][id]["agentNickname"]}));
+    }
+    if let Some(id) = item["agentThreadId"].as_str() {
+        children
+            .push(json!({"id":id,"name":item["agentPath"],"status":item["kind"]}));
+    }
+    let tool_kind = match kind {
+        "commandExecution" => "execute",
+        "fileChange" => "edit",
+        "webSearch" => "fetch",
+        _ => "other",
+    };
+    let update = json!({"sessionUpdate":"tool_call_update","toolCallId":item["id"],"title":title,"status":status,"kind":tool_kind,
+        "children":children,"cwd":item["cwd"],"exitCode":item["exitCode"],
+        "content":[{"type":"content","content":{"type":"text","text":item["aggregatedOutput"]}}]});
+    Some(update)
+}
+
+/// A resumed thread's earlier turns (`thread/resume` returns them) as session
+/// updates, so a past conversation shows its history. Your messages come back
+/// as `user_message_chunk`, which the UI accepts only from a replay.
+pub(super) fn history(result: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    for turn in result["thread"]["turns"].as_array().into_iter().flatten() {
+        for item in turn["items"].as_array().into_iter().flatten() {
+            if item["type"] == "userMessage" {
+                let text: Vec<&str> = item["content"].as_array().into_iter().flatten()
+                    .filter(|c| c["type"] == "text").filter_map(|c| c["text"].as_str()).collect();
+                if !text.is_empty() {
+                    out.push(json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":text.join("\n")}}));
+                }
+            } else if let Some(update) = item_update(item, true) {
+                out.push(update);
+            }
+        }
+    }
+    out
 }
 
 pub(super) fn approval(method: &str, p: &Value, sid: &str) -> Option<Value> {
@@ -436,6 +466,23 @@ mod tests {
 
     fn sent(line: String) -> Value {
         serde_json::from_str(&line).unwrap()
+    }
+
+    #[test]
+    fn resumed_thread_history_becomes_updates() {
+        let result = json!({"thread":{"turns":[{"items":[
+            {"type":"userMessage","id":"u","content":[{"type":"text","text":"Fix it"},{"type":"image","url":"x"}]},
+            {"type":"reasoning","id":"r"},
+            {"type":"commandExecution","id":"c","command":"npm test","status":"completed","exitCode":1},
+            {"type":"agentMessage","id":"m","text":"Done"}
+        ]}]}});
+        let updates = super::history(&result);
+        assert_eq!(updates.len(), 3);
+        assert_eq!(updates[0], json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Fix it"}}));
+        assert_eq!(updates[1]["status"], "failed");
+        assert_eq!(updates[1]["title"], "npm test");
+        assert_eq!(updates[2]["content"]["text"], "Done");
+        assert!(super::history(&json!({"thread":{}})).is_empty());
     }
 
     #[test]

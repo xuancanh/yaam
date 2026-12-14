@@ -374,9 +374,18 @@ describe('GUI recovery', () => {
     const port = fakePort()
     createSessionActions(ctx(port)).resume('a1', fresh)
     await flush()
-    expect(port.acpStart).toHaveBeenCalledWith('a1', 'codex app-server', '/repo', 'zsh', { connection: get('a1')?.acpLive?.connection, codex: true, resume: fresh ? undefined : 'thread' })
+    expect(port.acpStart).toHaveBeenCalledWith('a1', 'codex app-server', '/repo', 'zsh', { connection: get('a1')?.acpLive?.connection, codex: true, ...(!fresh && { resume: 'thread', history: true }) })
     expect(get('a1')?.cliSessionId).toBe('thread')
     expect(port.attachTerminal).not.toHaveBeenCalled()
+  })
+
+  it('asks for the earlier turns only when the thread has nothing to show', async () => {
+    seed([agent({ acp: true, status: 'idle', cmd: 'codex app-server', typeId: 'codex-app-server', cliSessionId: 'thread', acpCanResume: true,
+      acpFeed: [{ id: 'u', kind: 'user', text: 'hi' }] })])
+    const port = fakePort()
+    createSessionActions(ctx(port)).resume('a1', false)
+    await flush()
+    expect(vi.mocked(port.acpStart).mock.calls[0][4]).not.toHaveProperty('history')
   })
 })
 

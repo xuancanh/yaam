@@ -22,7 +22,10 @@ export async function startGuiAgent(port: SessionProcessPort, agent: Agent, cwd:
   const codex = agent.typeId === 'codex-app-server'
   if (codex && mcpServers?.length) throw new Error('Direct Codex uses its own MCP configuration.')
   await port.acpStart(agent.id, launch, cwd, shell, {
-    connection, ...(codex && { codex }), ...(resume && { resume }), ...(mcpServers?.length && { mcpServers }),
+    connection, ...(codex && { codex }), ...(resume && { resume }),
+    // An empty thread resuming a conversation (a past one was just picked)
+    // shows its earlier turns.
+    ...(resume && !agent.acpFeed?.length && { history: true }), ...(mcpServers?.length && { mcpServers }),
     ...(codex && agent.acpLive?.bootApproval && { approval: agent.acpLive.bootApproval }),
     ...(machine && { remote: true }),
   })
