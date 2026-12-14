@@ -308,6 +308,8 @@ export interface SessionRecord {
   /** What the last finished GUI turn changed on disk, from git snapshots
    *  taken at its start and end. */
   acpTurnDiff?: { at: number; diff: string; files: number }
+  /** What this session was asked to do and how each ask ended, oldest first. */
+  runs?: SessionRun[]
   /** Watch this session's pull request and wake the agent on failed checks
    *  or requested changes. */
   prWatch?: boolean
@@ -1187,6 +1189,29 @@ export interface MemoryFile {
 export type HarnessRole = 'monitor' | 'watcher' | 'master' | 'chat'
 
 export type HistoryActor = 'user' | 'session' | 'monitor' | 'watcher' | 'system'
+
+/** One ask in a session and how it ended. Built from structured signals (GUI
+ *  protocol events, CLI transcripts, hooks and terminal input), never from an
+ *  LLM summary, so it works with no Master Brain configured. */
+export interface SessionRun {
+  id: string
+  /** what was asked; empty until the prompt is known */
+  ask: string
+  startedAt: number
+  endedAt?: number
+  status: 'running' | 'done' | 'stopped' | 'failed'
+  /** tool calls and the ones that failed */
+  steps?: number
+  errors?: number
+  /** what the run changed on disk */
+  files?: { path: string; add?: number; del?: number }[]
+  /** the agent's last reply in the run, clipped */
+  result?: string
+  /** spend during the run, when the agent reports cost */
+  cost?: number
+  /** GUI threads: the prompt's feed item, to jump back to it */
+  item?: string
+}
 
 export interface HistoryFileChange {
   /** Repository-relative path. Multi-repo folders prefix it with repo/. */

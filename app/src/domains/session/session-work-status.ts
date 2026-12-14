@@ -1,4 +1,5 @@
 import type { Agent, BoardTask, SuggestedAction } from '../../core/types'
+import { RUN_STATUS } from './runs'
 
 export interface SessionWorkStatus {
   task: string
@@ -33,9 +34,14 @@ function watcherQuestion(task: BoardTask | undefined): string | undefined {
  * extractive terminal summaries never enter this view. */
 export function sessionWorkStatus(agent?: Agent, task?: BoardTask): SessionWorkStatus {
   const suggestion = taskSuggestion(task) ?? agent?.suggestions?.[0]
+  // the run ledger is structured, not raw output: how the last ask ended
+  const run = agent?.runs?.at(-1)
+  const reply = run?.result?.replace(/```[\s\S]*?```/g, ' ').split('\n').map(l => l.replace(/[*_`#>]/g, '').trim()).find(Boolean)
+  const ended = run && run.status !== 'running' ? `${RUN_STATUS[run.status].label}${reply ? ' · ' + reply : ''}` : undefined
   const current = task?.watcherNote
     || agent?.summary
-    || (agent?.responding ? 'Working · watcher summary pending' : undefined)
+    || (agent?.responding || run?.status === 'running' ? 'Working · watcher summary pending' : undefined)
+    || ended
     || (agent?.status === 'running' ? 'Running · watcher summary pending' : undefined)
     || (agent?.status === 'error' ? 'Session stopped with an error' : undefined)
     || (task && !agent ? 'Waiting to start' : 'Idle')
@@ -55,7 +61,7 @@ export function sessionWorkStatus(agent?: Agent, task?: BoardTask): SessionWorkS
   else next = 'Wait for the next checkpoint'
 
   return {
-    task: text(task?.title || agent?.task, 'Waiting for watcher task summary'),
+    task: text(task?.title || agent?.task || run?.ask, 'Waiting for watcher task summary'),
     current: text(current, 'No current activity reported'),
     next,
     nextDetail,

@@ -6,6 +6,7 @@ import { confirmAction } from '../../components/Confirm'
 import { sessionWorkStatus } from '../session/session-work-status'
 import { brainOn } from '../../llm/client'
 import type { SessionWorkStatus } from '../session/session-work-status'
+import { RecentWork, RunBrief } from '../session/RunList'
 
 /** Compact inline token/cost readout with a slim budget bar for one agent row. */
 function InlineUsage({ agent }: { agent: { used: number; cost: number; budget: number; color: string } }) {
@@ -104,7 +105,7 @@ function FleetView() {
         <UsageSummary />
         {!s.briefsOn && active.length > 0 && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, background: 'var(--panel)', border: '1px solid var(--line)', borderRadius: 10, padding: '9px 13px', marginBottom: 14, fontSize: 11.5, color: 'var(--mut)' }}>
-            <span style={{ flex: 1 }}>Status briefs are off — add a Master Brain for live Task / Now / Next summaries on every card.</span>
+            <span style={{ flex: 1 }}>Cards show each session's latest ask and how it ended. Add a Master Brain for written summaries and suggested next steps.</span>
             <button className="open-btn" style={{ flex: 'none', padding: '5px 11px', fontSize: 11 }} onClick={() => setView('settings')}>Open Settings</button>
           </div>
         )}
@@ -125,7 +126,7 @@ function FleetView() {
                   </div>
                   <StatusPill agent={a} small />
                 </div>
-                {s.briefsOn && <WorkBrief work={work} needsAction={needsAction} updatedAt={a.summaryAt} />}
+                {s.briefsOn ? <WorkBrief work={work} needsAction={needsAction} updatedAt={a.summaryAt} /> : <RunBrief id={a.id} />}
                 <div className="mono" style={{ display: 'flex', alignItems: 'center', gap: 16, marginTop: 12, fontSize: 11, color: 'var(--dim)' }}>
                   <span>{memOn} mem</span><span>{toolOn} tools</span>
                   <InlineUsage agent={a} />
@@ -147,6 +148,12 @@ function FleetView() {
             )
           })}
         </div>
+        {[...active, ...archived].some(a => a.runs?.length) && (
+          <div style={{ marginTop: 24 }}>
+            <div className="mono" style={{ fontSize: 11, fontWeight: 600, letterSpacing: 0.5, color: 'var(--dim)', marginBottom: 10 }}>RECENT WORK</div>
+            <RecentWork agents={[...active, ...archived]} onOpen={id => (s.agents.find(a => a.id === id)?.archived ? openAgent(id) : focusTab(id))} />
+          </div>
+        )}
         {watched.length > 0 && (
           <div style={{ marginTop: 24 }}>
             <div className="mono" style={{ fontSize: 11, fontWeight: 600, letterSpacing: 0.5, color: 'var(--dim)', marginBottom: 10 }}>WATCHED TASKS</div>

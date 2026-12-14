@@ -17,6 +17,8 @@ export interface FlowStep {
   path?: string
   status?: 'running' | 'ok' | 'error'
   callId?: string
+  /** a prompt's or reply's text, longer than the one-line label */
+  text?: string
 }
 
 const CAP = 400
@@ -87,7 +89,7 @@ export function stepsFromRecord(rec: Record<string, unknown>): { steps: Omit<Flo
     const msg = rec.message as { content?: unknown } | undefined
     const content = msg?.content
     if (rec.type === 'user' && typeof content === 'string') {
-      if (!rec.isMeta && !/^<(command|local-command|system)/.test(content.trim())) steps.push({ at, type: 'prompt', label: oneLine(content, 160) })
+      if (!rec.isMeta && !/^<(command|local-command|system)/.test(content.trim())) steps.push({ at, type: 'prompt', label: oneLine(content, 160), text: content.trim().slice(0, 2000) })
       return { steps, results }
     }
     for (const b of Array.isArray(content) ? content as Record<string, unknown>[] : []) {
@@ -97,9 +99,9 @@ export function stepsFromRecord(rec: Record<string, unknown>): { steps: Omit<Flo
       } else if (b.type === 'tool_result') {
         results.push({ callId: str(b.tool_use_id), error: b.is_error === true })
       } else if (b.type === 'text' && rec.type === 'assistant' && str(b.text).trim()) {
-        steps.push({ at, type: 'say', label: oneLine(str(b.text), 160) })
+        steps.push({ at, type: 'say', label: oneLine(str(b.text), 160), text: str(b.text).trim().slice(0, 2000) })
       } else if (b.type === 'text' && rec.type === 'user' && !rec.isMeta && str(b.text).trim() && !/^<|^\[Request interrupted/.test(str(b.text).trim())) {
-        steps.push({ at, type: 'prompt', label: oneLine(str(b.text), 160) })
+        steps.push({ at, type: 'prompt', label: oneLine(str(b.text), 160), text: str(b.text).trim().slice(0, 2000) })
       }
     }
     return { steps, results }
@@ -117,9 +119,9 @@ export function stepsFromRecord(rec: Record<string, unknown>): { steps: Omit<Flo
     const out = typeof p.output === 'string' ? p.output : JSON.stringify(p.output ?? '')
     results.push({ callId: str(p.call_id), error: /"exit_code":\s*[1-9]|"success":\s*false|^error/i.test(out) })
   } else if (rec.type === 'event_msg' && p.type === 'user_message' && str(p.message).trim()) {
-    steps.push({ at, type: 'prompt', label: oneLine(str(p.message), 160) })
+    steps.push({ at, type: 'prompt', label: oneLine(str(p.message), 160), text: str(p.message).trim().slice(0, 2000) })
   } else if (rec.type === 'event_msg' && p.type === 'agent_message' && str(p.message).trim()) {
-    steps.push({ at, type: 'say', label: oneLine(str(p.message), 160) })
+    steps.push({ at, type: 'say', label: oneLine(str(p.message), 160), text: str(p.message).trim().slice(0, 2000) })
   }
   return { steps, results }
 }

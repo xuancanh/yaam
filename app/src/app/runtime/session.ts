@@ -17,6 +17,8 @@ import { createSessionAttention } from '../../domains/session/attention'
 import { createSessionSettle } from '../../domains/session/use-settle'
 import { attachHookEvents } from '../../domains/session/hook-events'
 import { attachTranscriptEvents } from '../../domains/session/transcript-events'
+import { createRunTracker } from '../../domains/session/run-tracker'
+import { flowFor } from '../../domains/session/session-flow'
 import { attachOpencodeEvents } from '../../domains/session/opencode-events'
 import { attachAcpEvents, promptGui } from '../../domains/session/acp-events'
 import { attachMcpServe } from '../../domains/session/mcp-serve'
@@ -199,6 +201,10 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
   let offExit: (() => void) | undefined
   let offHooks: (() => void) | undefined
   let offTranscript: (() => void) | undefined
+  const runs = createRunTracker({
+    get: () => useAppStore.getState(), update: dispatch, subscribe: fn => useAppStore.subscribe(fn), flow: flowFor,
+    snapshot: { begin: beginTurnDiff, end: id => { void endTurnDiff(id) } },
+  })
   let offOpencode: (() => void) | undefined
   let offAcp: (() => void) | undefined
   let offPrWatch: (() => void) | undefined
@@ -234,7 +240,8 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
         // re-point the structured transcript tail at the new conversation
         onCliSessionChange: (agentId, sid, cwd, fresh) => { void realSessionProcessPort.watchTranscript(agentId, 'claude', cwd, sid, fresh, !fresh).catch(() => {}) },
       })
-      offTranscript ??= attachTranscriptEvents({ stateRef })
+      runs.start()
+      offTranscript ??= attachTranscriptEvents({ stateRef, onRecords: runs.onTranscript })
       offOpencode ??= attachOpencodeEvents({ stateRef, setNeedsInput, clearNeeds })
       offAcp ??= attachAcpEvents({
         handoff, terminals: handoff?.terminals,
@@ -267,6 +274,7 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
       offExit?.(); offExit = undefined
       offHooks?.(); offHooks = undefined
       offTranscript?.(); offTranscript = undefined
+      runs.dispose()
       offOpencode?.(); offOpencode = undefined
       offAcp?.(); offAcp = undefined
       offPrWatch?.(); offPrWatch = undefined

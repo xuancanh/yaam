@@ -30,6 +30,7 @@ import { WorktreeMergeBar } from './WorktreeMergeBar'
 import { AddonFrame } from '../addons/AddonFrame'
 import { QuickPromptsPanel } from './QuickPromptsPanel'
 import { FlowPanel } from './FlowPanel'
+import { RunList, RunTicker } from './RunList'
 import { onAddonPanel } from '../addons/addon-ui-bus'
 import { panelAddons } from '../addons/contributions'
 import type { AddonViewContext } from '../../core/entities'
@@ -54,6 +55,7 @@ const watcherDockCache = new Map<string, PanelDock>()
 // the session's durable activity (tasks, work evidence, and user actions)
 const historyOpenCache = new Map<string, boolean>()
 const historyDockCache = new Map<string, PanelDock>()
+const historyTabCache = new Map<string, 'tasks' | 'events'>()
 // the quick shell — a scratch terminal in the session's folder (⌘J)
 const shellOpenCache = new Map<string, boolean>()
 const shellDockCache = new Map<string, PanelDock>()
@@ -199,6 +201,9 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
   const history = useConductorSelector(x => x.agents.find(a => a.id === agent.id)?.history)
   const [historyOpen, setHistoryOpen] = useState(historyOpenCache.get(agent.id) ?? false)
   const toggleHistory = () => setHistoryOpen(v => { historyOpenCache.set(agent.id, !v); return !v })
+  const [historyTab, setHistoryTabState] = useState(historyTabCache.get(agent.id) ?? 'tasks')
+  const setHistoryTab = (t: 'tasks' | 'events') => { historyTabCache.set(agent.id, t); setHistoryTabState(t) }
+  const openTasks = () => { setHistoryTab('tasks'); historyOpenCache.set(agent.id, true); setHistoryOpen(true) }
   const [historyDock, setHistoryDock] = useState<PanelDock>(historyDockCache.get(agent.id) ?? 'right')
   const setHDock = (d: PanelDock) => { historyDockCache.set(agent.id, d); setHistoryDock(d) }
   // quick shell panel: docks bottom by default (a wide shell reads best);
@@ -285,7 +290,7 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
           <StatusPill agent={agent} />
         </div>
         {agent.acp && !!repo?.changed && <ChangedButton changed={repo.changed} open={gitOpen} onToggle={toggleGit} />}
-        <div style={{ flex: 1 }} />
+        {agent.kind === 'chat' ? <div style={{ flex: 1 }} /> : <RunTicker id={agent.id} onOpen={openTasks} />}
         <button
           className="icon-btn"
           title={filesOpen ? 'Hide the files panel' : 'Files — explorer & viewer beside the session'}
@@ -363,7 +368,7 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
             <MenuSection label="PANELS" first />
             {agent.kind !== 'chat' && <MenuToggle on={promptsOpen} icon={<Icon paths={PROMPTS_ICON} size={13} stroke={1.6} />} label="Quick prompts" onPick={() => { setMoreMenu(null); togglePrompts() }} />}
             {agent.kind !== 'chat' && !agent.guiDraft && <MenuToggle on={flowOpen} icon={<Icon paths={FLOW_ICON} size={13} stroke={1.7} />} label="Flow timeline" onPick={() => { setMoreMenu(null); toggleFlow() }} />}
-            <MenuToggle on={historyOpen} icon={<Icon paths={ACTIVITY_ICON} size={14} stroke={1.7} />} label="Activity" onPick={() => { setMoreMenu(null); toggleHistory() }} />
+            <MenuToggle on={historyOpen} icon={<Icon paths={ACTIVITY_ICON} size={14} stroke={1.7} />} label="Tasks & activity" onPick={() => { setMoreMenu(null); toggleHistory() }} />
             {panelIds.map(id => (
               <AddonMenuItem key={id} addonId={id} on={addonPanel?.addonId === id && !!panelAddon}
                 onPick={() => { setMoreMenu(null); if (addonPanel?.addonId === id && panelAddon) setAddonPanel(null); else openAddonPanelHere(id) }} />
@@ -490,9 +495,19 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
         )
         const historyPanel = historyOpen && (
           <>
-            <DockStrip label="ACTIVITY" dock={historyDock} onDock={setHDock} onClose={closeHistory} full={panelFull} onToggleFull={toggleFull} />
+            <DockStrip label="TASKS & ACTIVITY" dock={historyDock} onDock={setHDock} onClose={closeHistory} full={panelFull} onToggleFull={toggleFull} />
+            {agent.kind !== 'chat' && (
+              <div role="tablist" style={{ display: 'flex', gap: 3, padding: '6px 10px', borderBottom: '1px solid var(--line)' }}>
+                {([['tasks', 'Tasks'], ['events', 'Events']] as const).map(([id, label]) => (
+                  <button key={id} role="tab" aria-selected={historyTab === id} onClick={() => setHistoryTab(id)}
+                    style={{ border: 'none', borderRadius: 7, padding: '4px 10px', fontSize: 11, cursor: 'pointer', background: historyTab === id ? 'var(--bg3)' : 'transparent', color: historyTab === id ? 'var(--text)' : 'var(--dim)' }}>{label}</button>
+                ))}
+              </div>
+            )}
             <div style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
-              <HistoryList entries={history} emptyHint="No activity yet — tasks, work milestones, file changes, and your actions will appear here." />
+              {agent.kind !== 'chat' && historyTab === 'tasks'
+                ? <RunList id={agent.id} />
+                : <HistoryList entries={history} emptyHint="No activity yet — tasks, work milestones, file changes, and your actions will appear here." />}
             </div>
           </>
         )

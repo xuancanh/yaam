@@ -1059,3 +1059,5 @@ button {
 .gui-work > summary::-webkit-details-marker { display: none; }
 .gui-work > summary::before { content: '›'; display: inline-block; width: 12px; transition: transform .12s; }
 .gui-work[open] > summary::before { transform: rotate(90deg); }
+
+.run-ticker:hover { background: var(--bg3) !important; }

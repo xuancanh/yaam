@@ -8,6 +8,7 @@ import { brainOn } from '../../llm/client'
 import { useConductorSelector } from '../../store'
 import { useAppStore } from '../../core/store'
 import { sessionWorkStatus } from './session-work-status'
+import { RecentRuns, RunBrief } from './RunList'
 
 type PreviewPlacement = 'vertical' | 'right'
 
@@ -63,6 +64,7 @@ function GuiPreview({ id }: { id: string }) {
     </div>}
     {!asked && !reply && !agent.guiDraft && <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>No messages yet.</span>}
     {facts.length > 0 && <div className="mono" style={{ fontSize: 10, color: 'var(--dim)' }}>{facts.join(' · ')}</div>}
+    <RecentRuns id={id} skipNewest />
   </div>
 }
 
@@ -144,6 +146,11 @@ function PreviewCard({ agent, task, anchor, placement }: { agent: Agent; task?: 
           </div>
         )}
       </div>}
+      {!agent.acp && !briefsOn && <div style={{ display: 'grid', gap: 9, padding: '10px 12px' }}>
+        <RunBrief id={agent.id} />
+        <RecentRuns id={agent.id} skipNewest />
+      </div>}
+      {!agent.acp && briefsOn && <div style={{ padding: '0 12px 10px' }}><RecentRuns id={agent.id} skipNewest /></div>}
       {!agent.acp && <div style={{ borderTop: '1px solid var(--line)', background: 'var(--bg)', padding: '8px 10px 9px' }}>
         <div className="mono" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 8.5, letterSpacing: .65, color: 'var(--dim)', marginBottom: 6 }}>
           <span style={{ width: 5, height: 5, borderRadius: '50%', background: agent.responding ? 'var(--green)' : 'var(--dim)' }} />

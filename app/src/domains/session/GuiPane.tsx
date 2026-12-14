@@ -45,8 +45,8 @@ function ToolTitle({ item }: { item: AcpItem }) {
   </>
 }
 
-function UserBubble({ text, onEdit }: { text: string; onEdit?: () => void }) {
-  return <div className="gui-user" style={{ position: 'relative', alignSelf: 'flex-end', maxWidth: '85%', whiteSpace: 'pre-wrap', marginTop: 10, padding: '10px 15px',
+function UserBubble({ id, text, onEdit }: { id?: string; text: string; onEdit?: () => void }) {
+  return <div className="gui-user" data-feed-item={id} style={{ position: 'relative', alignSelf: 'flex-end', maxWidth: '85%', whiteSpace: 'pre-wrap', marginTop: 10, padding: '10px 15px',
     background: 'var(--panel2)', border: '1px solid var(--line2)', borderRadius: 18, borderBottomRightRadius: 6, color: 'var(--text)' }}>{text}
     {onEdit && <button className="link-btn gui-edit" onClick={onEdit} title="Edit this message and continue from here"
       style={{ position: 'absolute', left: -44, bottom: 6, fontSize: 11.5, color: 'var(--mut)' }}>Edit</button>}
@@ -57,7 +57,7 @@ const Item = memo(function Item({ item, name, compact, onEdit }: { item: AcpItem
   switch (item.kind) {
     case 'correction':
     case 'user':
-      return <UserBubble text={item.text} onEdit={onEdit && item.rewind ? () => onEdit(item) : undefined} />
+      return <UserBubble id={item.id} text={item.text} onEdit={onEdit && item.rewind ? () => onEdit(item) : undefined} />
     case 'assistant':
       return <div className="gui-prose" aria-label={name}><Markdown text={item.text} /></div>
     case 'thought':

@@ -34,6 +34,8 @@ export interface TranscriptEventsDeps {
   stateRef: { current: AppState }
   /** event subscription; defaults to the native bridge (injectable for tests) */
   subscribe?: (cb: (e: TranscriptLinesEvent) => void) => () => void
+  /** new (not backfilled) records, after the flow ring has taken them */
+  onRecords?: (id: string, records: Record<string, unknown>[]) => void
 }
 
 /** Apply one batch of transcript lines (exported for tests). */
@@ -55,6 +57,7 @@ export function applyTranscriptLines(deps: TranscriptEventsDeps, e: TranscriptLi
     fresh.push(rec)
   }
   ingestFlow(e.agent, fresh)
+  if (!e.backfill && fresh.length) deps.onRecords?.(e.agent, fresh)
   if (ring.length > RING_CAP) ring.splice(0, ring.length - RING_CAP)
   rings.set(e.agent, ring)
   if (sawActivity && agent.status === 'running' && !agent.responding) {
