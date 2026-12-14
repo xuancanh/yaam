@@ -54,8 +54,10 @@ const varHighlight = syntaxHighlighting(HighlightStyle.define([
   { tag: [t.strong], fontWeight: '700' },
 ]))
 
-export function CodeEditor({ path, initial, baseline, onSave, onClose, onDocChange }: {
+export function CodeEditor({ path, initial, baseline, onSave, onClose, onDocChange, reveal }: {
   path: string
+  /** put the cursor on this 1-based line and center it; a new `seq` repeats it */
+  reveal?: { line: number; seq: number }
   initial: string
   /** the text considered "saved" for dirty tracking — defaults to `initial`.
    *  Differs from it when the host restores an unsaved draft over the disk
@@ -152,6 +154,17 @@ export function CodeEditor({ path, initial, baseline, onSave, onClose, onDocChan
     // opening another path (or remounting this editor) loads a fresh snapshot.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [path])
+
+  const revealedRef = useRef(0)
+  useEffect(() => {
+    const view = viewRef.current
+    if (!view || !reveal || revealedRef.current === reveal.seq) return
+    revealedRef.current = reveal.seq
+    const doc = view.state.doc
+    const pos = doc.line(Math.min(Math.max(1, reveal.line), doc.lines)).from
+    view.dispatch({ selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: 'center' }) })
+    view.focus()
+  }, [reveal])
 
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', background: 'var(--bg3)' }}>

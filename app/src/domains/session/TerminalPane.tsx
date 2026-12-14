@@ -27,7 +27,7 @@ export function TerminalPane({ agent, active }: { agent: Agent; active: boolean 
       requestAnimationFrame(() => inputRef.current?.select())
     }
     entry.onSearchResults = (index, count) => setResult({ index, count })
-    entry.onOpenFile = path => requestOpenFile(agent.id, resolveTermPath(path, agent.cwd || ''))
+    entry.onOpenFile = (path, line) => requestOpenFile(agent.id, resolveTermPath(path, agent.cwd || ''), line)
     return () => {
       entry.onSearchOpen = null
       entry.onSearchResults = null

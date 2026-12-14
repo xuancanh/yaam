@@ -923,7 +923,7 @@ export const SessionDetail = memo(function SessionDetail({ snap, id }: { snap: R
   const [fontSize, setFontSize] = useState(loadTermFont)
   const [tasksOpen, setTasksOpen] = useState(false)
   // A file a reply links to opens in this session's Files tab.
-  const [linked, setLinked] = useState<string>()
+  const [linked, setLinked] = useState<{ path: string; line?: number }>()
   const setView = (v: SessionView) => {
     setViewState(v)
     if (v === 'flow' || v === 'term') { try { localStorage.setItem(VIEW_KEY, v) } catch { /* private mode */ } }
@@ -931,7 +931,7 @@ export const SessionDetail = memo(function SessionDetail({ snap, id }: { snap: R
   const bumpFont = (d: number) => setFontSize(cur => persistTermFont(cur + d))
   const s = snap.sessions.find(x => x.id === id)
   const cwd = s?.cwd ?? ''
-  const links = useMemo(() => ({ file: (path: string) => { setLinked(resolveTermPath(path, cwd)); setView('files') } }), [cwd]) // eslint-disable-line react-hooks/exhaustive-deps
+  const links = useMemo(() => ({ file: (path: string, line?: number) => { setLinked({ path: resolveTermPath(path, cwd), line }); setView('files') } }), [cwd]) // eslint-disable-line react-hooks/exhaustive-deps
   if (!s) return <div className="empty">This session is gone.</div>
   const live = s.status === 'running' || s.status === 'needs'
   const reading = view === 'term' || view === 'flow'
@@ -1008,7 +1008,7 @@ export const SessionDetail = memo(function SessionDetail({ snap, id }: { snap: R
           {s.cwd
             ? (
               <Suspense fallback={<div className="empty"><div className="spinner" /></div>}>
-                {view === 'files' ? <FilesBrowser key={linked} root={s.cwd} open={linked} /> : <GitReview key={s.id + s.cwd} root={s.cwd} target={s.gui ? { workspace: snap.workspaceId, id: s.id,
+                {view === 'files' ? <FilesBrowser key={linked && `${linked.path}:${linked.line ?? ''}`} root={s.cwd} open={linked?.path} line={linked?.line} /> : <GitReview key={s.id + s.cwd} root={s.cwd} target={s.gui ? { workspace: snap.workspaceId, id: s.id,
                   connection: s.gui.connection, turnId: s.gui.turnId, ready: s.gui.ready && s.gui.canSend } : undefined} />}
               </Suspense>
               )

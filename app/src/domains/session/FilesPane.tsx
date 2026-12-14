@@ -125,6 +125,8 @@ interface GitInfo {
 // full-render cap. ROW_H is the fixed per-row height the windowing math relies
 // on; it must match the row styles below.
 const MAX_LINES = 200_000
+/** A request to show one line of the open file (1-based); a new `seq` repeats it. */
+interface LineReveal { line: number; seq: number }
 const ROW_H = 20
 const OVERSCAN = 24
 
@@ -831,8 +833,10 @@ function Breadcrumbs({ path, root }: { path: string; root: string }) {
 // ---------------------------------------------------------------- viewer
 
 /** Load and display one file with syntax highlighting and optional diff gutter. */
-function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, fs, bare, initialMode, draft, onModeChange, onDocChange, onDiscard }: {
+function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, fs, bare, initialMode, draft, onModeChange, onDocChange, onDiscard, reveal }: {
   path: string
+  /** scroll to this 1-based line once the file is shown; `seq` repeats a jump to the same line */
+  reveal?: LineReveal
   gutter: 'numbers' | 'git'
   onToggleGutter: () => void
   onClose: () => void
@@ -1140,6 +1144,29 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
     if (findOpen) { findInputRef.current?.focus(); findInputRef.current?.select() }
   }, [findOpen])
 
+  // A link to a line: switch a rendered preview to its source, then center the
+  // line and mark it. The editor (text files' default) reveals it itself.
+  const revealedRef = useRef(0)
+  const [marked, setMarked] = useState<{ line: number; seq: number } | null>(null)
+  useEffect(() => {
+    if (!reveal || content === null || editing || revealedRef.current === reveal.seq) return
+    if (rendered) { setMdView('raw'); return }
+    if (isCsvFile && csvView === 'table') { setCsvView('raw'); return }
+    if (kind === 'html' && htmlView === 'rendered') { setHtmlView('source'); return }
+    const el = scrollRef.current
+    if (!codeView || !el) return
+    revealedRef.current = reveal.seq
+    const line = Math.min(Math.max(1, reveal.line), lines.length)
+    el.scrollTop = Math.max(0, (line - 0.5) * ROW_H - el.clientHeight / 2)
+    setView({ top: el.scrollTop, h: el.clientHeight })
+    setMarked({ line, seq: reveal.seq })
+  }, [reveal, content, editing, rendered, isCsvFile, csvView, kind, htmlView, codeView, lines.length])
+  useEffect(() => {
+    if (!marked) return
+    const t = window.setTimeout(() => setMarked(null), 2400)
+    return () => window.clearTimeout(t)
+  }, [marked])
+
   // Track the viewport height (for the window size) and reset scroll to the top
   // when a different file is opened — but not on same-file reloads, so watching
   // an edited file doesn't yank the reader back to line 1.
@@ -1348,6 +1375,7 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
       ) : editing && content !== null ? (
         <CodeEditor
           path={path}
+          reveal={reveal}
           initial={draft ?? content}
           baseline={content}
           onSave={async text => {
@@ -1519,7 +1547,7 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
               const html = highlight(line, lang) || '&nbsp;'
               const gitBg = gutter === 'git' && g.color ? `${g.color === 'var(--green)' ? 'rgba(96,211,148,.05)' : g.color === 'var(--amber)' ? 'rgba(255,176,32,.05)' : 'transparent'}` : 'transparent'
               return (
-                <div key={n} style={{ display: 'flex', height: ROW_H, background: isCur ? 'var(--accent-faint)' : gitBg }}>
+                <div key={n} style={{ display: 'flex', height: ROW_H, background: isCur || marked?.line === n ? 'var(--accent-faint)' : gitBg }}>
                   <span
                     className="mono"
                     title={gutter === 'git' ? g.label : undefined}
@@ -1609,9 +1637,11 @@ export function FilesPane({ agent }: { agent: Agent }) {
   }, [agent.id, file, gutter, expanded, tabs, drafts, modes, showHidden])
 
   // open a file in a tab (append once, then activate)
-  const openFile = useCallback((path: string) => {
+  const [lineReveal, setLineReveal] = useState<LineReveal & { path: string } | null>(null)
+  const openFile = useCallback((path: string, line?: number) => {
     setTabs(prev => (prev.includes(path) ? prev : [...prev, path]))
     setFile(path)
+    if (line && line > 0) setLineReveal(r => ({ path, line, seq: (r?.seq ?? 0) + 1 }))
   }, [])
 
   // mirror the editor's buffer into per-tab drafts (dirty dot + remount restore)
@@ -1855,6 +1885,7 @@ export function FilesPane({ agent }: { agent: Agent }) {
               onModeChange={m => setModes(prev => (prev[file] === m ? prev : { ...prev, [file]: m }))}
               onDocChange={(text, dirty) => handleDocChange(file, text, dirty)}
               onDiscard={() => clearDraft(file)}
+              reveal={lineReveal?.path === file ? lineReveal : undefined}
             />
           </>
         ) : (

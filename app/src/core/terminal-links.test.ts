@@ -125,6 +125,8 @@ describe('oscLinkTarget', () => {
   it('maps file URIs to decoded paths, ignoring the host', () => {
     expect(oscLinkTarget('file:///Users/me/my%20repo/src/a.ts')).toEqual({ kind: 'file', path: '/Users/me/my repo/src/a.ts' })
     expect(oscLinkTarget('file://mac.local/tmp/x.rs')).toEqual({ kind: 'file', path: '/tmp/x.rs' })
+    expect(oscLinkTarget('file:///tmp/x.rs:42:7')).toEqual({ kind: 'file', path: '/tmp/x.rs', line: 42 })
+    expect(oscLinkTarget('file:///tmp/x.rs#L9')).toEqual({ kind: 'file', path: '/tmp/x.rs', line: 9 })
   })
   it('ignores other schemes and junk', () => {
     expect(oscLinkTarget('vscode://file/x')).toBeNull()

@@ -265,7 +265,7 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
   useEffect(() => onAddonPanel(agent.id, r => setAddonPanel({ addonId: r.addonId, context: { ...r.context, cwd: agent.cwd } })), [agent.id, agent.cwd]) // eslint-disable-line react-hooks/exhaustive-deps
   // A path in a reply opens in this session's Files panel, which browses the
   // session's own machine (over SSH for remote sessions) from its folder.
-  const links = useMemo(() => ({ file: (path: string) => requestOpenFile(agent.id, resolveTermPath(path, agent.cwd || '')) }), [agent.id, agent.cwd])
+  const links = useMemo(() => ({ file: (path: string, line?: number) => requestOpenFile(agent.id, resolveTermPath(path, agent.cwd || ''), line) }), [agent.id, agent.cwd])
   // ctrl/cmd+clicking a file path in the terminal opens it in the Files panel
   useEffect(() => onEnsureFilesPanel(agent.id, () => {
     filesOpenCache.set(agent.id, true)

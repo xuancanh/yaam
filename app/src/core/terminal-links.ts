@@ -166,7 +166,7 @@ export function urlLinksAt(row: (y: number) => TermRow | undefined, y: number, c
 // confirm() + window.open() that does nothing in the Tauri webview, so ⌘-click
 // stopped opening anything. This maps an OSC 8 target to what we open.
 
-export type OscTarget = { kind: 'url'; url: string } | { kind: 'file'; path: string }
+export type OscTarget = { kind: 'url'; url: string } | { kind: 'file'; path: string; line?: number }
 
 /** http(s)/mailto open in the browser, file: URIs in the Files viewer; any
  *  other scheme (app deep links) is ignored rather than handed to the OS. */
@@ -177,8 +177,13 @@ export function oscLinkTarget(uri: string): OscTarget | null {
   if (u.protocol === 'file:') {
     let path: string
     try { path = decodeURIComponent(u.pathname) } catch { path = u.pathname }
-    // a `#L12` style anchor or `:12` suffix is the editor's business, not a path
-    return path ? { kind: 'file', path } : null
+    // a `#L12` anchor or `:12[:col]` suffix names a line, not part of the path
+    let line: number | undefined
+    const suffix = /:(\d+)(?::\d+)?$/.exec(path)
+    if (suffix) { path = path.slice(0, suffix.index); line = Number(suffix[1]) }
+    const anchor = /^#L(\d+)/.exec(u.hash)
+    if (anchor) line = Number(anchor[1])
+    return path ? { kind: 'file', path, ...(line && { line }) } : null
   }
   return null
 }

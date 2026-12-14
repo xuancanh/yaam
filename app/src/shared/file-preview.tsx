@@ -74,14 +74,16 @@ export function isWorkbook(name: string): boolean {
  *  renderer (the desktop viewer virtualizes its own rows for huge files).
  *  Highlighting is memoized so a re-render from unrelated state (e.g. a live
  *  snapshot push on mobile) doesn't re-run the regex over every line. */
-export function CodeLines({ name, text }: { name: string; text: string }) {
+export function CodeLines({ name, text, mark }: { name: string; text: string; /** 1-based line to highlight (a linked line) */ mark?: number }) {
   const html = useMemo(() => {
     const lang = langForFile(name)
     return text.split('\n').map(l => highlight(l, lang) || '&nbsp;')
   }, [name, text])
   return (
     <>
-      {html.map((h, i) => <div key={i} dangerouslySetInnerHTML={{ __html: h }} />)}
+      {html.map((h, i) => i + 1 === mark
+        ? <div key={i} data-mark="" style={{ background: 'var(--accent-faint, var(--accent-soft))', borderRadius: 3 }} dangerouslySetInnerHTML={{ __html: h }} />
+        : <div key={i} dangerouslySetInnerHTML={{ __html: h }} />)}
     </>
   )
 }

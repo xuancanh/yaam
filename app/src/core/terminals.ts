@@ -31,7 +31,7 @@ export interface Entry {
   /** the mounted pane's find bar opener (Cmd/Ctrl+F inside the terminal) */
   onSearchOpen: (() => void) | null
   /** the mounted pane's file-link handler (ctrl/cmd+click on a path) */
-  onOpenFile: ((path: string) => void) | null
+  onOpenFile: ((path: string, line?: number) => void) | null
   /** the find bar's current match state */
   onSearchResults: ((index: number, count: number) => void) | null
   pending: string
@@ -220,7 +220,7 @@ export function getTerminal(
         activate(ev, uri) {
           if (!(ev.ctrlKey || ev.metaKey)) return
           const target = oscLinkTarget(uri)
-          if (target?.kind === 'file') entries.get(id)?.onOpenFile?.(target.path)
+          if (target?.kind === 'file') entries.get(id)?.onOpenFile?.(target.path, target.line)
           else if (target && (ev.altKey || !linkInterceptor?.(id, target.url))) void openExternal(target.url)
         },
       },
@@ -264,7 +264,7 @@ export function getTerminal(
           text: text.slice(match.index, match.index + match.length),
           decorations: { pointerCursor: true, underline: true },
           activate(ev: MouseEvent) {
-            if (ev.ctrlKey || ev.metaKey) entries.get(id)?.onOpenFile?.(match.path)
+            if (ev.ctrlKey || ev.metaKey) entries.get(id)?.onOpenFile?.(match.path, match.line)
           },
         })))
       },

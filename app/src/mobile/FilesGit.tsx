@@ -36,14 +36,18 @@ type FileKind = ReturnType<typeof viewKind>
 
 /** Rich text/code rendering: shared markdown + windowed syntax-highlighted code
  *  so 2,000+ line files don't mount thousands of DOM nodes at once on mobile. */
-function RichText({ name, text }: { name: string; text: string }) {
+function RichText({ name, text, line }: { name: string; text: string; /** a linked line: show the source and scroll to it */ line?: number }) {
   const lines = useMemo(() => (text ? text.split('\n') : []), [text])
-  const { slice, remaining, showMore, showAll } = useHeadWindow(lines, name, 250, 300)
-  if (isMarkdown(name)) return <div style={{ fontSize: 13.5, lineHeight: 1.6 }}><Markdown text={text} /></div>
+  const { slice, remaining, showMore, showAll } = useHeadWindow(lines, name, Math.max(250, (line ?? 0) + 50), 300)
+  const preRef = useRef<HTMLPreElement>(null)
+  useEffect(() => {
+    if (line) preRef.current?.querySelector('[data-mark]')?.scrollIntoView?.({ block: 'center' })
+  }, [line, text])
+  if (isMarkdown(name) && !line) return <div style={{ fontSize: 13.5, lineHeight: 1.6 }}><Markdown text={text} /></div>
   if (!text) return <pre className="filetext">(empty file)</pre>
   return (
     <>
-      <pre className="filetext"><CodeLines name={name} text={slice.join('\n')} /></pre>
+      <pre ref={preRef} className="filetext"><CodeLines name={name} text={slice.join('\n')} mark={line} /></pre>
       {remaining > 0 && (
         <div className="btnrow" style={{ marginTop: 8 }}>
           <button className="btn ghost" onClick={showMore}>Show {Math.min(300, remaining)} more lines ({remaining} left)</button>
@@ -147,10 +151,12 @@ function WorkbookView({ office }: { office: OfficeRender }) {
   )
 }
 
-export function FilesBrowser({ root, open, onAttach }: {
+export function FilesBrowser({ root, open, line, onAttach }: {
   root: string
   /** a file to show first (a path a reply linked to); its folder lists behind it */
   open?: string
+  /** the line of `open` the link named */
+  line?: number
   /** when provided, the preview offers "Add to chat" with the loaded content */
   onAttach?: (a: { name: string; path: string; text: string }) => void
 }) {
@@ -250,7 +256,7 @@ export function FilesBrowser({ root, open, onAttach }: {
         )}
         {file.office
           ? <WorkbookView office={file.office} />
-          : (file.kind === 'text' || file.kind === 'office' || file.kind === 'html') && <RichText name={name} text={file.text ?? ''} />}
+          : (file.kind === 'text' || file.kind === 'office' || file.kind === 'html') && <RichText name={name} text={file.text ?? ''} line={file.path === open ? line : undefined} />}
         {onAttach && file.text !== undefined && (
           <div className="btnrow">
             <button
