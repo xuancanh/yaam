@@ -10,7 +10,14 @@ pub(super) struct Codex {
     pub model: Option<String>,
     pub models: Vec<Value>,
     pub effort: Option<String>,
+    /// Ask for reasoning summaries on each turn (see `summaries_default`).
+    summaries: bool,
+    /// Messages and reasoning that arrived as deltas, by item id.
     streaming: HashSet<String>,
+    /// Agent messages Codex marked as commentary (preambles between steps).
+    commentary: HashSet<String>,
+    /// Commands still running in a background terminal: (item id, process id, command).
+    procs: Vec<(String, String, String)>,
     /// Enabled skills from skills/list: (name, description, SKILL.md path).
     skills: Vec<(String, String, String)>,
     /// Live output of running commands, by item id: the tail the UI shows.
@@ -32,6 +39,104 @@ const INIT_PROMPT: &str = "Generate a file named AGENTS.md that serves as a cont
 Look at the project structure, build and test commands, code style and conventions, and commit and pull request \
 practices, then write a concise, well-organized guide (200-400 words) with clear section headings. \
 If an AGENTS.md already exists, improve it instead.";
+
+/// Codex's TUI asks for reasoning summaries unless the user's config sets
+/// them, or names a provider other than OpenAI. Their headings are what the
+/// status line shows ("Inspecting the config loader") instead of "Working".
+fn summaries_default() -> bool {
+    let home = std::env::var_os("CODEX_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".codex")));
+    let Some(text) = home.and_then(|h| std::fs::read_to_string(h.join("config.toml")).ok()) else {
+        return true;
+    };
+    !text.lines().map(str::trim).any(|line| {
+        let key = line.split('=').next().unwrap_or("").trim();
+        key == "model_reasoning_summary" || (key == "model_provider" && !line.contains("\"openai\""))
+    })
+}
+
+/// `/bin/zsh -lc 'ls && cat x'` as `ls && cat x`, the way Codex's TUI shows it.
+pub(super) fn display_command(command: &str) -> String {
+    let c = command.trim();
+    let mut parts = c.splitn(3, char::is_whitespace);
+    let (Some(shell), Some(flag), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
+        return c.to_owned();
+    };
+    let name = shell.rsplit('/').next().unwrap_or(shell);
+    if !matches!(name, "bash" | "zsh" | "sh") || !matches!(flag, "-lc" | "-c") {
+        return c.to_owned();
+    }
+    let rest = rest.trim();
+    if rest.len() >= 2 && rest.starts_with('\'') && rest.ends_with('\'') {
+        rest[1..rest.len() - 1].replace("'\\''", "'")
+    } else if rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"') {
+        rest[1..rest.len() - 1].replace("\\\"", "\"")
+    } else {
+        rest.to_owned()
+    }
+}
+
+/// What a command does, from Codex's parse of it: "Read a.ts, b.ts",
+/// "Search foo in src", "List src". None when any part is a plain command.
+fn explore_title(actions: &[Value]) -> Option<(String, &'static str)> {
+    if actions.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = vec![];
+    let mut reads: Vec<&str> = vec![];
+    let mut all_reads = true;
+    let flush = |reads: &mut Vec<&str>, parts: &mut Vec<String>| {
+        if !reads.is_empty() {
+            parts.push(format!("Read {}", reads.join(", ")));
+            reads.clear();
+        }
+    };
+    for a in actions {
+        match a["type"].as_str() {
+            Some("read") => reads.push(a["name"].as_str().or(a["path"].as_str()).unwrap_or("file")),
+            Some("listFiles") => {
+                all_reads = false;
+                flush(&mut reads, &mut parts);
+                parts.push(format!("List {}", a["path"].as_str().unwrap_or(".")));
+            }
+            Some("search") => {
+                all_reads = false;
+                flush(&mut reads, &mut parts);
+                let query = a["query"].as_str().unwrap_or("files");
+                parts.push(match a["path"].as_str() {
+                    Some(path) => format!("Search {query} in {path}"),
+                    None => format!("Search {query}"),
+                });
+            }
+            _ => return None,
+        }
+    }
+    flush(&mut reads, &mut parts);
+    Some((parts.join(" · "), if all_reads { "read" } else { "search" }))
+}
+
+/// Codex rate limits as the meters the GUI shows next to the context gauge.
+fn meters(limits: &Value) -> Vec<Value> {
+    let mut out = vec![];
+    for (key, window) in [("primary", &limits["primary"]), ("secondary", &limits["secondary"])] {
+        let Some(used) = window["usedPercent"].as_f64() else { continue };
+        let mins = window["windowDurationMins"].as_u64();
+        let label = match mins {
+            Some(m) if m % 10080 == 0 => format!("{}-week limit", m / 10080).replace("1-week", "Weekly"),
+            Some(m) if m % 1440 == 0 => format!("{}-day limit", m / 1440),
+            Some(m) if m % 60 == 0 => format!("{}-hour limit", m / 60),
+            Some(m) => format!("{m}-minute limit"),
+            None => "Usage limit".to_owned(),
+        };
+        let mut meter = json!({"meterId":key,"label":label,"usedPercent":used});
+        if let Some(at) = window["resetsAt"].as_i64() {
+            meter["resetsAtMs"] = json!(at * 1000);
+        }
+        out.push(meter);
+    }
+    out
+}
 
 pub(super) fn initialize() -> String {
     rpc(
@@ -75,6 +180,21 @@ pub(super) fn skills_request(id: i64, cwd: &str) -> String {
 }
 
 impl Codex {
+    pub fn new() -> Self {
+        Self { summaries: summaries_default(), ..Default::default() }
+    }
+
+    /// The commands still running in background terminals.
+    fn background(&self, sid: &str) -> Inbound {
+        let items: Vec<Value> = self.procs.iter()
+            .map(|(id, pid, command)| json!({"type":"terminal","terminalId":pid,"toolCallId":id,"title":command}))
+            .collect();
+        Inbound::Notification {
+            method: "session/update".into(),
+            params: json!({"sessionId":sid,"update":{"sessionUpdate":"background_update","background":items}}),
+        }
+    }
+
     pub fn set_skills(&mut self, result: &Value) {
         self.skills = result["data"]
             .as_array()
@@ -163,6 +283,9 @@ impl Codex {
         if let Some(effort) = &self.effort {
             params["effort"] = json!(effort);
         }
+        if self.summaries {
+            params["summary"] = json!("auto");
+        }
         rpc("turn/start", Some(id), params)
     }
 
@@ -243,7 +366,33 @@ impl Codex {
         sid: &str,
         turn: Option<i64>,
     ) -> Inbound {
-        if p["threadId"] != sid || turn.is_none() {
+        // Account-wide, so it carries no thread.
+        if method == "account/rateLimits/updated" && !sid.is_empty() {
+            return Inbound::Notification {
+                method: "session/update".into(),
+                params: json!({"sessionId":sid,"update":{"sessionUpdate":"quota_update","meters":meters(&p["rateLimits"])}}),
+            };
+        }
+        if p["threadId"] != sid {
+            return Inbound::Ignored;
+        }
+        if method == "thread/name/updated" {
+            let Some(title) = p["threadName"].as_str() else { return Inbound::Ignored };
+            return Inbound::Notification {
+                method: "session/update".into(),
+                params: json!({"sessionId":sid,"update":{"sessionUpdate":"session_info_update","title":title}}),
+            };
+        }
+        // A background terminal can finish after its turn ended.
+        if method == "item/completed" {
+            if let Some(at) = self.procs.iter().position(|(id, ..)| Some(id.as_str()) == p["item"]["id"].as_str()) {
+                self.procs.remove(at);
+                if turn.is_none() {
+                    return self.background(sid);
+                }
+            }
+        }
+        if turn.is_none() {
             return Inbound::Ignored;
         }
         let native_turn = p["turnId"].as_str().or_else(|| p["turn"]["id"].as_str());
@@ -273,7 +422,7 @@ impl Codex {
                 });
                 return Inbound::Response {
                     id: turn.unwrap(),
-                    result: Some(json!({"stopReason":reason,"turnId":t["id"]})),
+                    result: Some(json!({"stopReason":reason,"turnId":t["id"],"durationMs":t["durationMs"]})),
                     error,
                 };
             }
@@ -291,11 +440,59 @@ impl Codex {
                     "content":[{"type":"content","content":{"type":"text","text":buf.clone()}}]})
             }
             "item/agentMessage/delta" => {
-                if let Some(id) = p["itemId"].as_str() {
+                let id = p["itemId"].as_str().unwrap_or_default();
+                if !id.is_empty() {
                     self.streaming.insert(id.to_owned());
                 }
-                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":p["delta"]}})
+                let mut update = json!({"sessionUpdate":"agent_message_chunk","messageId":id,"content":{"type":"text","text":p["delta"]}});
+                if self.commentary.contains(id) {
+                    update["phase"] = json!("commentary");
+                }
+                update
             }
+            // Each summary part opens with a **heading**: the status line.
+            "item/reasoning/summaryTextDelta" => {
+                let Some(id) = p["itemId"].as_str() else { return Inbound::Ignored };
+                self.streaming.insert(id.to_owned());
+                json!({"sessionUpdate":"agent_thought_chunk","messageId":format!("{id}#{}", p["summaryIndex"].as_i64().unwrap_or(0)),
+                    "content":{"type":"text","text":p["delta"]}})
+            }
+            "item/commandExecution/terminalInteraction" => {
+                let pid = p["processId"].as_str().unwrap_or_default();
+                let command = self.procs.iter().find(|(_, id, _)| id == pid).map(|(.., c)| c.clone()).unwrap_or_default();
+                let waiting = p["stdin"].as_str().is_none_or(str::is_empty);
+                json!({"sessionUpdate":"status_update","status":if waiting {"Waiting for background terminal"} else {"Interacting with background terminal"},"detail":command})
+            }
+            "item/mcpToolCall/progress" => {
+                json!({"sessionUpdate":"tool_call_update","toolCallId":p["itemId"],"status":"in_progress","progress":p["message"]})
+            }
+            "item/autoApprovalReview/started" => json!({"sessionUpdate":"status_update","status":"Reviewing approval request"}),
+            "item/autoApprovalReview/completed" => json!({"sessionUpdate":"status_update","status":null}),
+            "hook/started" => {
+                json!({"sessionUpdate":"status_update","status":format!("Running {} hook", p["run"]["eventName"].as_str().unwrap_or("a"))})
+            }
+            "hook/completed" => {
+                let text: Vec<&str> = p["run"]["entries"].as_array().into_iter().flatten().filter_map(|e| e["text"].as_str()).collect();
+                let message = p["run"]["statusMessage"].as_str().filter(|s| !s.is_empty());
+                if text.is_empty() && message.is_none() {
+                    json!({"sessionUpdate":"status_update","status":null})
+                } else {
+                    json!({"sessionUpdate":"notice","severity":if p["run"]["status"] == "failed" {"warning"} else {"info"},
+                        "title":format!("{} hook", p["run"]["eventName"].as_str().unwrap_or("Hook")),"description":message.map_or(text.join("\n"), |m| [m].into_iter().chain(text).collect::<Vec<_>>().join("\n"))})
+                }
+            }
+            // A retried request: the TUI says "Reconnecting".
+            "error" if p["willRetry"] == true => {
+                json!({"sessionUpdate":"status_update","status":"Reconnecting…","detail":p["error"]["message"]})
+            }
+            "warning" | "configWarning" | "deprecationNotice" | "guardianWarning" => {
+                let text = p["message"].as_str().or(p["summary"].as_str()).unwrap_or_default();
+                if text.is_empty() { return Inbound::Ignored }
+                json!({"sessionUpdate":"notice","severity":"warning","title":text})
+            }
+            "model/rerouted" => json!({"sessionUpdate":"notice","severity":"info",
+                "title":format!("Switched from {} to {}", p["fromModel"].as_str().unwrap_or("the model"), p["toModel"].as_str().unwrap_or("another model")),
+                "description":p["reason"]}),
             // The cumulative total spans many model calls. Only the last
             // request can be compared with a single context window.
             "thread/tokenUsage/updated" => json!({
@@ -309,16 +506,34 @@ impl Codex {
                 let entries: Vec<_> = p["plan"].as_array().into_iter().flatten().map(|s| json!({
                     "content":s["step"],"status":if s["status"]=="inProgress" {"in_progress"} else {s["status"].as_str().unwrap_or("")}
                 })).collect();
-                json!({"sessionUpdate":"plan","entries":entries})
+                json!({"sessionUpdate":"plan","entries":entries,"explanation":p["explanation"]})
             }
             "item/started" | "item/completed" => {
                 let item = &p["item"];
                 let done = method == "item/completed";
-                // Streamed messages already arrived as deltas.
-                if item["type"] == "agentMessage"
-                    && (!done || self.streaming.remove(item["id"].as_str().unwrap_or_default()))
+                let id = item["id"].as_str().unwrap_or_default();
+                if item["type"] == "agentMessage" && !done && item["phase"] == "commentary" {
+                    self.commentary.insert(id.to_owned());
+                }
+                // Streamed messages and summaries already arrived as deltas.
+                if matches!(item["type"].as_str(), Some("agentMessage" | "reasoning"))
+                    && (!done || self.streaming.remove(id))
                 {
+                    if done {
+                        self.commentary.remove(id);
+                    }
                     return Inbound::Ignored;
+                }
+                // The TUI's footer counts these until their item completes.
+                if item["type"] == "commandExecution" && !done
+                    && item["source"].as_str().is_some_and(|s| s.starts_with("unifiedExec"))
+                {
+                    if let Some(pid) = item["processId"].as_str() {
+                        if !self.procs.iter().any(|(i, ..)| i == id) && self.procs.len() < 32 {
+                            let command = display_command(item["command"].as_str().unwrap_or_default());
+                            self.procs.push((id.to_owned(), pid.to_owned(), command));
+                        }
+                    }
                 }
                 match item_update(item, done) {
                     Some(update) => update,
@@ -337,45 +552,114 @@ impl Codex {
 /// One Codex thread item as the session update the UI renders.
 fn item_update(item: &Value, done: bool) -> Option<Value> {
     let kind = item["type"].as_str().unwrap_or_default();
+    let id = item["id"].as_str().unwrap_or_default();
+    let text = |v: &Value| json!({"type":"content","content":{"type":"text","text":v}});
     match kind {
         "agentMessage" if done => {
-            return Some(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":item["text"]}}));
+            let mut update = json!({"sessionUpdate":"agent_message_chunk","messageId":id,"content":{"type":"text","text":item["text"]}});
+            if item["phase"] == "commentary" {
+                update["phase"] = json!("commentary");
+            }
+            return Some(update);
+        }
+        // Summaries that did not stream: history, or one that came whole.
+        "reasoning" if done => {
+            let parts: Vec<&str> = item["summary"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).filter(|s| !s.trim().is_empty()).collect();
+            if parts.is_empty() {
+                return None;
+            }
+            return Some(json!({"sessionUpdate":"agent_thought","messageId":id,"content":[{"type":"text","text":parts.join("\n\n")}]}));
         }
         "exitedReviewMode" if done => {
-            return Some(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":item["review"]}}));
+            return Some(json!({"sessionUpdate":"agent_message_chunk","messageId":id,"content":{"type":"text","text":item["review"]}}));
         }
-        "agentMessage" | "exitedReviewMode" => return None,
+        "enteredReviewMode" => {
+            return (!done).then(|| json!({"sessionUpdate":"notice","severity":"info","title":"Reviewing","description":item["review"]}));
+        }
+        "contextCompaction" => {
+            return Some(json!({"sessionUpdate":"compaction_update","compactionId":id,"status":if done {"completed"} else {"in_progress"}}));
+        }
+        "agentMessage" | "exitedReviewMode" | "reasoning" => return None,
         _ => {}
     }
-    let title = match kind {
+    let mut update = json!({"sessionUpdate":"tool_call_update","toolCallId":id});
+    let mut content: Vec<Value> = vec![];
+    let mut locations: Vec<Value> = vec![];
+    let (title, tool_kind) = match kind {
         "commandExecution" => {
-            item["command"].as_str().unwrap_or("Command").to_owned()
+            let command = display_command(item["command"].as_str().unwrap_or("Command"));
+            let actions = item["commandActions"].as_array().cloned().unwrap_or_default();
+            for a in actions.iter().filter(|a| a["type"] == "read") {
+                if let Some(path) = a["path"].as_str() {
+                    locations.push(json!({"path":path}));
+                }
+            }
+            if !actions.is_empty() {
+                update["actions"] = json!(actions.iter().take(32)
+                    .map(|a| json!({"type":a["type"],"name":a["name"],"path":a["path"],"query":a["query"]}))
+                    .collect::<Vec<_>>());
+            }
+            update["command"] = json!(command);
+            content.push(text(&item["aggregatedOutput"]));
+            explore_title(&actions).unwrap_or((command, "execute"))
         }
-        "fileChange" => format!(
-            "Edit {}",
-            item["changes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|c| c["path"].as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        "mcpToolCall" | "dynamicToolCall" => {
-            item["tool"].as_str().unwrap_or("Tool").to_owned()
+        "fileChange" => {
+            let changes = item["changes"].as_array().cloned().unwrap_or_default();
+            for c in &changes {
+                let path = c["path"].as_str().unwrap_or_default();
+                locations.push(json!({"path":path}));
+                content.push(json!({"type":"diff","path":path,"changeKind":c["kind"]["type"],
+                    "movePath":c["kind"]["move_path"],"patch":{"format":"git_patch","text":c["diff"]}}));
+            }
+            let paths: Vec<&str> = changes.iter().filter_map(|c| c["path"].as_str()).collect();
+            let verb = match (changes.len(), changes.first().map(|c| c["kind"]["type"].as_str().unwrap_or(""))) {
+                (1, Some("add")) => "Add",
+                (1, Some("delete")) => "Delete",
+                _ => "Edit",
+            };
+            (format!("{verb} {}", paths.join(", ")), "edit")
         }
-        "collabAgentToolCall" | "subAgentActivity" => format!(
-            "Agent · {}",
-            item["tool"]
-                .as_str()
-                .or(item["agentPath"].as_str())
-                .unwrap_or("Delegated work")
-        ),
-        "contextCompaction" => "Compact context".to_owned(),
+        "mcpToolCall" => {
+            let args = item["arguments"].to_string();
+            let args = if args == "null" || args == "{}" { String::new() } else { args.chars().take(160).collect() };
+            for c in item["result"]["content"].as_array().into_iter().flatten() {
+                if let Some(t) = c["text"].as_str() {
+                    content.push(text(&json!(t)));
+                }
+            }
+            if let Some(e) = item["error"]["message"].as_str() {
+                content.push(text(&json!(e)));
+            }
+            update["server"] = item["server"].clone();
+            (format!("{}.{}({args})", item["server"].as_str().unwrap_or("mcp"), item["tool"].as_str().unwrap_or("tool")), "other")
+        }
+        "dynamicToolCall" => {
+            for c in item["contentItems"].as_array().into_iter().flatten() {
+                if let Some(t) = c["text"].as_str() {
+                    content.push(text(&json!(t)));
+                }
+            }
+            (item["tool"].as_str().unwrap_or("Tool").to_owned(), "other")
+        }
+        "collabAgentToolCall" | "subAgentActivity" => {
+            if let Some(prompt) = item["prompt"].as_str() {
+                content.push(text(&json!(prompt)));
+            }
+            (format!("Agent · {}", item["tool"].as_str().or(item["agentPath"].as_str()).unwrap_or("Delegated work")), "other")
+        }
         "webSearch" => {
-            format!("Search · {}", item["query"].as_str().unwrap_or_default())
+            let a = &item["action"];
+            let query = item["query"].as_str().unwrap_or_default();
+            let title = match a["type"].as_str() {
+                Some("openPage") => format!("Open {}", a["url"].as_str().unwrap_or("page")),
+                Some("findInPage") => format!("Find \"{}\" in {}", a["pattern"].as_str().unwrap_or_default(), a["url"].as_str().unwrap_or("page")),
+                _ if !query.is_empty() => format!("Search the web for {query}"),
+                _ => "Search the web".to_owned(),
+            };
+            (title, "fetch")
         }
-        "plan" if done => item["text"].as_str().unwrap_or("Plan").to_owned(),
+        "plan" if done => (item["text"].as_str().unwrap_or("Plan").to_owned(), "other"),
         _ => return None,
     };
     let failed = matches!(
@@ -402,15 +686,17 @@ fn item_update(item: &Value, done: bool) -> Option<Value> {
         children
             .push(json!({"id":id,"name":item["agentPath"],"status":item["kind"]}));
     }
-    let tool_kind = match kind {
-        "commandExecution" => "execute",
-        "fileChange" => "edit",
-        "webSearch" => "fetch",
-        _ => "other",
-    };
-    let update = json!({"sessionUpdate":"tool_call_update","toolCallId":item["id"],"title":title,"status":status,"kind":tool_kind,
-        "children":children,"cwd":item["cwd"],"exitCode":item["exitCode"],
-        "content":[{"type":"content","content":{"type":"text","text":item["aggregatedOutput"]}}]});
+    for (key, value) in [
+        ("title", json!(title)), ("status", json!(status)), ("kind", json!(tool_kind)), ("children", json!(children)),
+        ("cwd", item["cwd"].clone()), ("exitCode", item["exitCode"].clone()), ("content", json!(content)),
+        ("durationMs", item["durationMs"].clone()), ("startedAtMs", item["startedAtMs"].clone()),
+    ] {
+        update[key] = value;
+    }
+    if !locations.is_empty() {
+        locations.truncate(16);
+        update["locations"] = json!(locations);
+    }
     Some(update)
 }
 
@@ -466,6 +752,77 @@ mod tests {
 
     fn sent(line: String) -> Value {
         serde_json::from_str(&line).unwrap()
+    }
+
+    fn event(peer: &mut Codex, method: &str, params: Value) -> Value {
+        match peer.notification(method, &params, "t", Some(5)) {
+            Inbound::Notification { params, .. } => params["update"].clone(),
+            _ => Value::Null,
+        }
+    }
+
+    #[test]
+    fn commands_read_the_way_the_tui_shows_them() {
+        assert_eq!(super::display_command(r#"/bin/zsh -lc 'ls -la && cat ./README.txt'"#), "ls -la && cat ./README.txt");
+        assert_eq!(super::display_command(r#"bash -c "echo hi""#), "echo hi");
+        assert_eq!(super::display_command(r#"/bin/zsh -lc 'echo '\''x'\'''"#), "echo 'x'");
+        assert_eq!(super::display_command("npm test"), "npm test");
+        let item = json!({"type":"commandExecution","id":"c","command":"/bin/zsh -lc 'ls && cat a.txt b.txt'","status":"completed","exitCode":0,"durationMs":40,
+            "commandActions":[{"type":"listFiles","command":"ls","path":null},{"type":"read","command":"cat a.txt","name":"a.txt","path":"/p/a.txt"},{"type":"read","command":"cat b.txt","name":"b.txt","path":"/p/b.txt"}]});
+        let u = super::item_update(&item, true).unwrap();
+        assert_eq!(u["title"], "List . · Read a.txt, b.txt");
+        assert_eq!(u["kind"], "search");
+        assert_eq!(u["command"], "ls && cat a.txt b.txt");
+        assert_eq!(u["locations"], json!([{"path":"/p/a.txt"},{"path":"/p/b.txt"}]));
+        assert_eq!(u["durationMs"], 40);
+        let plain = json!({"type":"commandExecution","id":"d","command":"/bin/zsh -lc 'npm test'","status":"inProgress",
+            "commandActions":[{"type":"unknown","command":"npm test"}]});
+        let u = super::item_update(&plain, false).unwrap();
+        assert_eq!((u["title"].as_str(), u["kind"].as_str()), (Some("npm test"), Some("execute")));
+    }
+
+    #[test]
+    fn reasoning_summaries_are_requested_and_stream_as_thoughts() {
+        let mut peer = Codex { summaries: true, ..Default::default() };
+        assert_eq!(sent(peer.turn(1, "t", json!([])))["params"]["summary"], "auto");
+        event(&mut peer, "turn/started", json!({"threadId":"t","turn":{"id":"n"}}));
+        let u = event(&mut peer, "item/reasoning/summaryTextDelta", json!({"threadId":"t","turnId":"n","itemId":"rs","summaryIndex":1,"delta":"**Inspecting the loader**"}));
+        assert_eq!(u, json!({"sessionUpdate":"agent_thought_chunk","messageId":"rs#1","content":{"type":"text","text":"**Inspecting the loader**"}}));
+        // the streamed item does not repeat on completion; an unstreamed one comes whole
+        let done = json!({"threadId":"t","turnId":"n","item":{"type":"reasoning","id":"rs","summary":["**Inspecting the loader**"],"content":[]}});
+        assert_eq!(event(&mut peer, "item/completed", done.clone()), Value::Null);
+        assert_eq!(event(&mut peer, "item/completed", done)["sessionUpdate"], "agent_thought");
+    }
+
+    #[test]
+    fn commentary_rate_limits_and_background_terminals() {
+        let mut peer = Codex::default();
+        event(&mut peer, "turn/started", json!({"threadId":"t","turn":{"id":"n"}}));
+        event(&mut peer, "item/started", json!({"threadId":"t","turnId":"n","item":{"type":"agentMessage","id":"m","text":"","phase":"commentary"}}));
+        let u = event(&mut peer, "item/agentMessage/delta", json!({"threadId":"t","turnId":"n","itemId":"m","delta":"Looking first."}));
+        assert_eq!((u["phase"].as_str(), u["messageId"].as_str()), (Some("commentary"), Some("m")));
+        let limits = event(&mut peer, "account/rateLimits/updated", json!({"rateLimits":{"primary":{"usedPercent":7,"windowDurationMins":10080,"resetsAt":100},"secondary":{"usedPercent":40,"windowDurationMins":300,"resetsAt":null}}}));
+        assert_eq!(limits["meters"], json!([{"meterId":"primary","label":"Weekly limit","usedPercent":7.0,"resetsAtMs":100000},{"meterId":"secondary","label":"5-hour limit","usedPercent":40.0}]));
+        let server = json!({"threadId":"t","turnId":"n","item":{"type":"commandExecution","id":"c","command":"npm run dev","status":"inProgress","source":"unifiedExecStartup","processId":"42","commandActions":[]}});
+        event(&mut peer, "item/started", server);
+        let wait = event(&mut peer, "item/commandExecution/terminalInteraction", json!({"threadId":"t","turnId":"n","itemId":"c","processId":"42","stdin":""}));
+        assert_eq!((wait["status"].as_str(), wait["detail"].as_str()), (Some("Waiting for background terminal"), Some("npm run dev")));
+        peer.notification("turn/completed", &json!({"threadId":"t","turn":{"id":"n","status":"completed"}}), "t", Some(5));
+        // after the turn, the terminal's completion still updates the list
+        let gone = match peer.notification("item/completed", &json!({"threadId":"t","item":{"type":"commandExecution","id":"c","status":"completed"}}), "t", None) {
+            Inbound::Notification { params, .. } => params["update"].clone(),
+            _ => Value::Null,
+        };
+        assert_eq!(gone, json!({"sessionUpdate":"background_update","background":[]}));
+    }
+
+    #[test]
+    fn file_changes_keep_each_diff() {
+        let item = json!({"type":"fileChange","id":"f","status":"completed","changes":[{"path":"/p/a.rs","kind":{"type":"add"},"diff":"+fn a() {}\n"}]});
+        let u = super::item_update(&item, true).unwrap();
+        assert_eq!(u["title"], "Add /p/a.rs");
+        assert_eq!(u["content"][0]["patch"]["text"], "+fn a() {}\n");
+        assert_eq!(u["content"][0]["changeKind"], "add");
     }
 
     #[test]

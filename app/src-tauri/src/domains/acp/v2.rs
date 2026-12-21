@@ -39,6 +39,11 @@ struct Child {
     name: String,
     status: String,
     tools: Vec<(String, String, String)>,
+    /// Tool calls seen in all, beyond the last few kept.
+    steps: usize,
+    /// What the parent asked, and what the child reported back.
+    prompt: String,
+    report: String,
 }
 
 impl Peer {
@@ -65,7 +70,23 @@ impl Peer {
         }
         let update = &params["update"];
         let kind = update["sessionUpdate"].as_str()?;
-        let id = if kind == "subagent_update" {
+        let id = if kind == "session_message" {
+            let text: String = update["content"].as_array().into_iter().flatten()
+                .filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n").chars().take(4000).collect();
+            let sender = update["senderSessionId"].as_str().filter(|s| self.children.contains_key(*s));
+            let recipient = update["recipientSessionId"].as_str().filter(|s| self.children.contains_key(*s));
+            match (sender, recipient) {
+                (Some(child), _) => {
+                    self.children.get_mut(child)?.report = text;
+                    child
+                }
+                (None, Some(child)) => {
+                    self.children.get_mut(child)?.prompt = text;
+                    child
+                }
+                _ => return None,
+            }
+        } else if kind == "subagent_update" {
             let sid = update["sessionId"].as_str()?;
             if sid == root
                 || sid.is_empty()
@@ -110,6 +131,9 @@ impl Peer {
                         return None;
                     }
                     let idx = child.tools.iter().position(|t| t.0 == tool);
+                    if idx.is_none() {
+                        child.steps += 1;
+                    }
                     let mut row = idx
                         .map(|i| child.tools.remove(i))
                         .unwrap_or_else(|| (tool.to_owned(), "Tool".to_string(), "".to_string()));
@@ -120,7 +144,7 @@ impl Peer {
                         row.2 = status.chars().take(40).collect();
                     }
                     child.tools.push(row);
-                    if child.tools.len() > 8 {
+                    if child.tools.len() > 24 {
                         child.tools.remove(0);
                     }
                 }
@@ -136,7 +160,8 @@ impl Peer {
             .collect::<Vec<_>>();
         Some(
             json!({"sessionId":root,"update":{"sessionUpdate":"child_update","toolCallId":format!("child:{id}"),
-            "title":"Delegated work","children":[{"id":id,"name":self.path(id).join(" › "),"status":c.status,"tools":tools}]}}),
+            "title":"Delegated work","children":[{"id":id,"name":self.path(id).join(" › "),"status":c.status,"tools":tools,
+                "steps":c.steps,"prompt":c.prompt,"report":c.report}]}}),
         )
     }
 
@@ -248,6 +273,18 @@ pub fn permission(params: &mut Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subagent_prompt_and_report_join_its_card() {
+        let mut p = Peer::default();
+        p.child("root", &json!({"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"kid","title":"Explore","state":{"state":"running"}}})).unwrap();
+        let ask = p.child("root", &json!({"sessionId":"kid","update":{"sessionUpdate":"session_message","senderSessionId":"root","recipientSessionId":"kid","content":[{"type":"text","text":"Find the loader"}]}})).unwrap();
+        assert_eq!(ask["update"]["children"][0]["prompt"], "Find the loader");
+        let reply = p.child("root", &json!({"sessionId":"root","update":{"sessionUpdate":"session_message","senderSessionId":"kid","recipientSessionId":"root","content":[{"type":"text","text":"It is in src/load.ts"}]}})).unwrap();
+        assert_eq!(reply["update"]["children"][0]["report"], "It is in src/load.ts");
+        // a message between unknown sessions is not ours to show
+        assert!(p.child("root", &json!({"sessionId":"root","update":{"sessionUpdate":"session_message","recipientSessionId":"other","content":[]}})).is_none());
+    }
+
     #[test]
     fn nested_children_cannot_move_or_finish_the_parent() {
         let mut p = Peer::default();

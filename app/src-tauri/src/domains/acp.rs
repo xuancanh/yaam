@@ -117,13 +117,56 @@ fn client_capabilities() -> Value {
     json!({"elicitation":{"form":{}},"_meta":{"jetbrains":{"air":{"version":1,"capabilities":["asyncTasks","backgroundSubagents","sessionRewind"]}}}})
 }
 
+/// Account and agent-specific messages outside `session/update`, as the
+/// session updates the UI renders: Claude's plan quota, Kiro's context meter,
+/// commands, compaction and MCP sign-in links.
+fn extension_update(method: &str, p: &Value) -> Option<Value> {
+    Some(match method {
+        "quota/status_update" => {
+            let meters: Vec<Value> = p["pools"].as_array().into_iter().flatten()
+                .filter(|pool| pool["state"] != "exhausted" || pool["poolId"] == "plan")
+                .flat_map(|pool| pool["meters"].as_array().cloned().unwrap_or_default())
+                .take(8)
+                .map(|m| {
+                    let mut meter = json!({"meterId":m["meterId"],"label":m["label"],"status":m["status"]});
+                    if m["usedPercent"].is_number() {
+                        meter["usedPercent"] = m["usedPercent"].clone();
+                    }
+                    if m["resetsAt"].is_string() {
+                        meter["resetsAt"] = m["resetsAt"].clone();
+                    }
+                    meter
+                })
+                .collect();
+            json!({"sessionUpdate":"quota_update","meters":meters})
+        }
+        "_kiro.dev/metadata" => {
+            let pct = p["contextUsagePercentage"].as_f64()?;
+            json!({"sessionUpdate":"usage_update","used":(pct * 10.0).round() as i64,"size":1000})
+        }
+        "_kiro.dev/commands/available" => {
+            json!({"sessionUpdate":"available_commands_update","availableCommands":p["commands"].as_array().cloned().unwrap_or_default()})
+        }
+        "_kiro.dev/compaction/status" => {
+            let done = matches!(p["status"].as_str(), Some("completed" | "complete" | "done" | "finished"));
+            json!({"sessionUpdate":"compaction_update","compactionId":"kiro","status":if done {"completed"} else {"in_progress"},"summary":p["summary"]})
+        }
+        "_kiro.dev/mcp/oauth_request" => {
+            let url = p["url"].as_str().or(p["authorizationUrl"].as_str())?;
+            json!({"sessionUpdate":"notice","severity":"warning","title":format!("{} needs you to sign in", p["serverName"].as_str().or(p["server"].as_str()).unwrap_or("An MCP server")),
+                "description":url,"url":url})
+        }
+        _ => return None,
+    })
+}
+
 fn initialize_line() -> String {
     let info = json!({"name":"yaam","version":env!("CARGO_PKG_VERSION")});
     rpc(
         "initialize",
         Some(ID_INITIALIZE),
         json!({"protocolVersion":2,
-        "capabilities":{}, "info":info, "clientCapabilities":client_capabilities(), "clientInfo":info}),
+        "capabilities":client_capabilities(), "info":info, "clientCapabilities":client_capabilities(), "clientInfo":info}),
     )
 }
 
@@ -559,6 +602,11 @@ fn reader_loop(
                         continue;
                     }
                     let state = &params["update"];
+                    // Background shells, tool calls and subagents still running.
+                    if let Some(items) = state.get("background").filter(|b| b.is_array()) {
+                        emit(&handle.connection, json!({"kind":"update","params":{"sessionId":params["sessionId"],
+                            "update":{"sessionUpdate":"background_update","background":items}}}));
+                    }
                     // ACP v2 can resume an active turn without a local prompt.
                     if handle.turn.is_none() && v2::active(state) {
                         let id = token();
@@ -874,7 +922,9 @@ fn reader_loop(
             }
             Inbound::Notification { method, params } => {
                 if method != "session/update" {
-                    // agent extensions like _kiro.dev/* are ignored
+                    if let (Some(sid), Some(update)) = (handle.session_id.as_deref(), extension_update(&method, &params)) {
+                        emit(&handle.connection, json!({"kind":"update","params":{"sessionId":sid,"update":update}}));
+                    }
                 } else if handle.session_id.is_none() {
                     if params["update"]["sessionUpdate"] == "available_commands_update" {
                         early_commands = Some(params);
@@ -1212,6 +1262,11 @@ pub fn acp_start(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "zsh".to_string());
     let mut cmd = Command::new(&sh);
+    // Claude Code omits thinking text on recent models unless asked; the
+    // GUI shows it, and its headings, the way the terminal does.
+    if command.contains("claude") && std::env::var_os("CLAUDE_CODE_THINKING_DISPLAY").is_none() {
+        cmd.env("CLAUDE_CODE_THINKING_DISPLAY", "summarized");
+    }
     cmd.args(["-lc", &format!("exec {command}")])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1302,7 +1357,7 @@ pub fn acp_start(
         legacy_model: false,
         history,
         replay: Vec::new(),
-        codex: codex.then(codex::Codex::default),
+        codex: codex.then(codex::Codex::new),
     };
     {
         let mut sessions = state
@@ -1943,6 +1998,19 @@ pub async fn acp_stop(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn extension_messages_become_session_updates() {
+        let quota = super::extension_update("quota/status_update", &json!({"pools":[
+            {"poolId":"plan","state":"available","meters":[{"meterId":"five_hour","label":"5-hour limit","usedPercent":42.5,"resetsAt":"2026-12-21T12:00:00.000Z","status":"ok"}]},
+            {"poolId":"extra_usage","state":"exhausted","meters":[{"meterId":"monthly_cap","label":"Monthly spend limit","status":"exceeded"}]}]})).unwrap();
+        assert_eq!(quota, json!({"sessionUpdate":"quota_update","meters":[{"meterId":"five_hour","label":"5-hour limit","status":"ok","usedPercent":42.5,"resetsAt":"2026-12-21T12:00:00.000Z"}]}));
+        let kiro = super::extension_update("_kiro.dev/metadata", &json!({"contextUsagePercentage":12.5})).unwrap();
+        assert_eq!((kiro["used"].as_i64(), kiro["size"].as_i64()), (Some(125), Some(1000)));
+        let oauth = super::extension_update("_kiro.dev/mcp/oauth_request", &json!({"serverName":"github","url":"https://example.com/auth"})).unwrap();
+        assert_eq!(oauth["url"], "https://example.com/auth");
+        assert!(super::extension_update("_kiro.dev/unknown", &json!({})).is_none());
+    }
 
     #[test]
     fn past_sessions_normalize_acp_and_codex() {
