@@ -639,10 +639,14 @@ Own global navigation and overlays rather than feature data.
   opens on hover and closes when the pointer leaves; a click pins it open.
 - `WorkspaceList.tsx` is the workspace list shared by that menu and
   `WorkspaceSidebar`, a column on the left shown when `settings.workspaceSidebar`
-  is on (the menu's **Show as a sidebar**, or the command palette).
-- `IconRail.tsx` selects top-level built-in/addon views. Like the Master panel
-  (⌘B) it collapses to a slim strip: its ‹ button, ⌘⇧B, or the command palette
-  (`settings.railHidden`).
+  is on (the menu's **Show as a sidebar**, or the command palette). Its right
+  edge drags to resize (`settings.workspaceSidebarWidth`). A row's color dot
+  opens that workspace's color picker.
+- `IconRail.tsx` selects top-level built-in/addon views, and its top mark shows
+  or hides the Master panel (⌘B; hidden, Master renders nothing of its own).
+  The rail collapses (its ‹ button, ⌘⇧B, the palette; `settings.railHidden`)
+  into one slim bar shared with a hidden Master: Master on top, the way back
+  to the navigation at the bottom.
 - `ControlCenter.tsx` is the fleet ops console (stat tiles and session,
   watched-task, and chat cards). Session/task cards use the same synthesized
   Task / Now / Next contract as the Work Sidebar and never fall back to raw

@@ -949,6 +949,8 @@ export interface OrchestrationSettings {
   railHidden?: boolean
   /** Workspaces listed in a sidebar on the left instead of the title-bar menu */
   workspaceSidebar?: boolean
+  /** Width of the workspace sidebar (px, drag-resizable) */
+  workspaceSidebarWidth?: number
   /** Chat view conversation-list width (px, drag-resizable) */
   chatListWidth?: number
   /** Work view mode: tab groups & split panes, or the runs triage rail */

@@ -1,7 +1,8 @@
 // The list of workspaces, shared by the title-bar menu and the workspace
 // sidebar: switch, rename, color, archive, create, and the badges for what
 // waits in each one.
-import { useActions } from '../../store'
+import { Fragment, useState } from 'react'
+import { useActions, useConductorSelector } from '../../store'
 import { WORKSPACE_COLORS, DEFAULT_WORKSPACE_COLOR, uiTint } from '../../core/data'
 import { ColorSwatches } from '../../components/ColorSwatches'
 import { EditableName, IC, Icon } from '../../components/ui'
@@ -17,13 +18,15 @@ export function WorkspaceList({ onDone, dense }: { onDone?: () => void; dense?: 
   const s = useWorkspaces()
   const { switchWorkspace, createWorkspace, renameWorkspace, archiveWorkspace, setWorkspaceColor, setView } = useActions()
   const done = () => onDone?.()
+  // the workspace whose color picker is open (its dot was clicked)
+  const [coloring, setColoring] = useState<string>()
   return <>
     {s.visible.map(w => {
       const current = w.id === s.activeWorkspace
       const r = s.rollup.get(w.id)
       return (
+        <Fragment key={w.id}>
         <div
-          key={w.id}
           role="button"
           aria-current={current ? 'true' : undefined}
           onClick={() => { if (!current) { switchWorkspace(w.id); done() } }}
@@ -33,7 +36,16 @@ export function WorkspaceList({ onDone, dense }: { onDone?: () => void; dense?: 
           }}
           className={'ws-row' + (current ? '' : ' palette-item')}
         >
-          <span style={{ width: 7, height: 7, borderRadius: '50%', background: w.color ? uiTint(w.color) : (current ? 'var(--accent)' : 'var(--line2)'), flexShrink: 0 }} />
+          <button
+            className="ws-dot"
+            title="Workspace color"
+            aria-label={`Color of ${w.name}`}
+            aria-expanded={coloring === w.id}
+            onClick={e => { e.stopPropagation(); setColoring(c => c === w.id ? undefined : w.id) }}
+            style={{ width: 16, height: 16, margin: '0 -4px', padding: 0, border: 'none', background: 'transparent', borderRadius: 5, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, cursor: 'pointer' }}
+          >
+            <span style={{ width: 8, height: 8, borderRadius: '50%', background: w.color ? uiTint(w.color) : (current ? 'var(--accent)' : 'var(--line2)'), boxShadow: coloring === w.id ? '0 0 0 2px var(--panel), 0 0 0 3.5px var(--text2)' : 'none' }} />
+          </button>
           <div style={{ flex: 1, minWidth: 0, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {current
               ? <EditableName name={w.name} onRename={name => renameWorkspace(w.id, name)} fontSize={13} />
@@ -61,14 +73,14 @@ export function WorkspaceList({ onDone, dense }: { onDone?: () => void; dense?: 
             </button>
           )}
         </div>
+        {coloring === w.id && (
+          <div style={{ padding: '0 0 4px 6px' }}>
+            <ColorSwatches colors={WORKSPACE_COLORS} current={w.color ?? DEFAULT_WORKSPACE_COLOR} onPick={c => setWorkspaceColor(w.id, c)} />
+          </div>
+        )}
+        </Fragment>
       )
     })}
-    {s.active && (
-      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', padding: '2px 1px 0 10px', borderTop: '1px solid var(--line)', marginTop: 4 }}>
-        <span style={{ fontSize: 11, color: 'var(--dim)', marginRight: 2, paddingTop: 4 }}>Accent</span>
-        <ColorSwatches colors={WORKSPACE_COLORS} current={s.active.color ?? DEFAULT_WORKSPACE_COLOR} onPick={c => setWorkspaceColor(s.active!.id, c)} />
-      </div>
-    )}
     <button
       className="palette-item"
       onClick={() => { createWorkspace(''); done() }}
@@ -98,13 +110,52 @@ export function WorkspaceList({ onDone, dense }: { onDone?: () => void; dense?: 
 
 /** Workspaces as a column on the left, for when you switch between them often.
  *  Settings → workspaceSidebar; the header button puts them back in the title bar. */
+export const WS_SIDEBAR_MIN = 160
+export const WS_SIDEBAR_MAX = 420
+const clampWidth = (w: number) => Math.max(WS_SIDEBAR_MIN, Math.min(WS_SIDEBAR_MAX, Math.round(w)))
+
 export function WorkspaceSidebar() {
   const { updateSettings } = useActions()
+  const width = clampWidth(useConductorSelector(s => s.settings.workspaceSidebarWidth ?? 212))
+  // Drag the right edge; double-click puts it back to the default width.
+  const startResize = (e: React.PointerEvent) => {
+    e.preventDefault()
+    const startX = e.clientX
+    const move = (ev: PointerEvent) => updateSettings({ workspaceSidebarWidth: clampWidth(width + ev.clientX - startX) })
+    const up = () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      document.body.style.cursor = ''
+    }
+    document.body.style.cursor = 'col-resize'
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+  }
   return (
     <nav aria-label="Workspaces" style={{
-      width: 212, flexShrink: 0, background: 'var(--panel)', borderRight: '1px solid var(--line)',
-      display: 'flex', flexDirection: 'column', minHeight: 0,
+      width, flexShrink: 0, background: 'var(--panel)', borderRight: '1px solid var(--line)',
+      display: 'flex', flexDirection: 'column', minHeight: 0, position: 'relative',
     }}>
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize workspaces"
+        aria-valuenow={width}
+        aria-valuemin={WS_SIDEBAR_MIN}
+        aria-valuemax={WS_SIDEBAR_MAX}
+        tabIndex={0}
+        title="Drag to resize, double-click to reset"
+        onPointerDown={startResize}
+        onDoubleClick={() => updateSettings({ workspaceSidebarWidth: undefined })}
+        onKeyDown={e => {
+          if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+            e.preventDefault()
+            updateSettings({ workspaceSidebarWidth: clampWidth(width + (e.key === 'ArrowRight' ? 16 : -16)) })
+          }
+        }}
+        className="ws-resize"
+        style={{ position: 'absolute', top: 0, right: -3, bottom: 0, width: 7, cursor: 'col-resize', zIndex: 5 }}
+      />
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '12px 10px 6px 14px' }}>
         <span className="mono" style={{ flex: 1, fontSize: 10.5, letterSpacing: 0.8, color: 'var(--dim)', fontWeight: 600 }}>WORKSPACES</span>
         <button className="icon-btn" title="Show workspaces as a menu in the title bar" aria-label="Show workspaces as a menu"

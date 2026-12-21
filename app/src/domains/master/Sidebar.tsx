@@ -1,4 +1,5 @@
-// The docked Master panel: header, collapse rail, drag-resize — the
+// The docked Master panel: header and drag-resize (hidden, it is a button on
+// the navigation rail) — the
 // conversation itself lives in MasterChat (shared with Mission Control).
 import { hasCreds } from '../../master'
 import { useActions, useConductorSelector, shallowEqual } from '../../store'
@@ -38,30 +39,8 @@ export function Sidebar() {
 
   const runningCount = s.runningCount
 
-  if (s.settings.sidebarHidden) {
-    return (
-      <button
-        title="Show Master chat"
-        onClick={() => updateSettings({ sidebarHidden: false })}
-        style={{
-          width: 30, flexShrink: 0, background: 'var(--panel)', borderRight: '1px solid var(--line)',
-          border: 'none', display: 'flex', flexDirection: 'column', alignItems: 'center',
-          padding: '12px 0', gap: 10, cursor: 'pointer',
-        }}
-      >
-        <MasterMark size={20} glow={false} />
-        {s.masterBusy && (
-          <span style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--accent)', animation: 'cpulse 0.9s ease-in-out infinite' }} />
-        )}
-        <span style={{
-          writingMode: 'vertical-rl', fontSize: 10, fontWeight: 600, letterSpacing: 0.6,
-          color: 'var(--dim)', marginTop: 2,
-        }}>
-          MASTER
-        </span>
-      </button>
-    )
-  }
+  // Hidden, Master lives on the navigation rail (or the collapsed bar).
+  if (s.settings.sidebarHidden) return null
 
   return (
     <div style={{
@@ -112,7 +91,7 @@ export function Sidebar() {
         )}
         <button
           className="icon-btn"
-          title="Hide Master chat"
+          title="Hide Master chat (⌘B)"
           style={{ width: 26, height: 26, borderRadius: 7, flexShrink: 0 }}
           onClick={() => updateSettings({ sidebarHidden: true })}
         >

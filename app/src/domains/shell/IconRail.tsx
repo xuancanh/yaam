@@ -17,25 +17,49 @@ const NAV: Array<{ id: View; label: string; title?: string; paths: string[] }> =
 
 /** Render primary navigation plus enabled addon views for the active workspace. */
 export function IconRail() {
-  const s = useConductorSelector(x => ({ view: x.view, addons: x.addons, activeAddon: x.activeAddon, missionBeta: x.settings.missionControlBeta === true, hidden: x.settings.railHidden === true }), shallowEqual)
+  const s = useConductorSelector(x => ({ view: x.view, addons: x.addons, activeAddon: x.activeAddon, missionBeta: x.settings.missionControlBeta === true, hidden: x.settings.railHidden === true, masterHidden: x.settings.sidebarHidden === true, masterBusy: x.masterBusy }), shallowEqual)
   const { setView, openAddon, updateSettings } = useActions()
   const nav = NAV.filter(n => n.id !== 'mission' || s.missionBeta)
 
-  // Collapsed like the Master panel: a slim strip that brings it back.
+  const toggleMaster = () => updateSettings({ sidebarHidden: !s.masterHidden })
+  const masterTitle = `${s.masterHidden ? 'Show' : 'Hide'} Master chat (⌘B)`
+  const busyDot = s.masterHidden && s.masterBusy && (
+    <span aria-label="Master is thinking" style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--accent)', animation: 'cpulse 0.9s ease-in-out infinite' }} />
+  )
+
+  // Collapsed, the rail and a collapsed Master share one slim bar: Master on
+  // top, the way back to the navigation at the bottom.
   if (s.hidden) {
     return (
-      <button
-        className="rail-strip"
-        title="Show navigation (⌘⇧B)"
-        aria-label="Show navigation"
-        onClick={() => updateSettings({ railHidden: false })}
-        style={{
-          width: 14, flexShrink: 0, background: 'var(--panel)', border: 'none', borderRight: '1px solid var(--line)',
-          display: 'flex', flexDirection: 'column', alignItems: 'center', padding: '14px 0', cursor: 'pointer', color: 'var(--dim)',
-        }}
-      >
-        <Icon paths={['M9 6l6 6-6 6']} size={11} stroke={2} />
-      </button>
+      <div className="collapse-bar" style={{
+        width: 30, flexShrink: 0, background: 'var(--panel)', borderRight: '1px solid var(--line)',
+        display: 'flex', flexDirection: 'column', alignItems: 'center', padding: '10px 0 8px',
+      }}>
+        <button
+          className="collapse-bar-btn"
+          title={masterTitle}
+          aria-label={masterTitle}
+          aria-pressed={!s.masterHidden}
+          onClick={toggleMaster}
+          style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10, padding: '4px 0 8px' }}
+        >
+          <MasterMark size={20} glow={false} />
+          {busyDot}
+          {s.masterHidden && (
+            <span style={{ writingMode: 'vertical-rl', fontSize: 10, fontWeight: 600, letterSpacing: 0.6, color: 'var(--dim)', marginTop: 2 }}>MASTER</span>
+          )}
+        </button>
+        <div style={{ flex: 1 }} />
+        <button
+          className="collapse-bar-btn"
+          title="Show navigation (⌘⇧B)"
+          aria-label="Show navigation"
+          onClick={() => updateSettings({ railHidden: false })}
+          style={{ height: 30, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--dim)' }}
+        >
+          <Icon paths={['M9 6l6 6-6 6']} size={14} stroke={2} />
+        </button>
+      </div>
     )
   }
 
@@ -44,9 +68,17 @@ export function IconRail() {
       width: 62, flexShrink: 0, background: 'var(--panel)', borderRight: '1px solid var(--line)',
       display: 'flex', flexDirection: 'column', alignItems: 'center', padding: '12px 0', gap: 4,
     }}>
-      <div style={{ marginBottom: 8 }}>
+      <button
+        className="collapse-bar-btn"
+        title={masterTitle}
+        aria-label={masterTitle}
+        aria-pressed={!s.masterHidden}
+        onClick={toggleMaster}
+        style={{ width: 48, marginBottom: 8, padding: '2px 0', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 5 }}
+      >
         <MasterMark size={34} />
-      </div>
+        {busyDot}
+      </button>
       {nav.map(n => {
         const active = n.id === s.view
         return (
