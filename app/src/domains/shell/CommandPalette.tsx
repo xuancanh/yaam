@@ -81,6 +81,8 @@ function PaletteBody() {
       { id: 'zoom-out', label: 'Zoom out', hint: '⌘−', icon: 'go', run: () => zoom(-1) },
       { id: 'zoom-reset', label: 'Reset zoom', hint: '⌘0', icon: 'go', run: () => zoom(0) },
       { id: 'master', label: `${s.settings.sidebarHidden ? 'Show' : 'Hide'} Master panel`, hint: '⌘B', icon: 'split', run: () => a.updateSettings({ sidebarHidden: !s.settings.sidebarHidden }) },
+      { id: 'rail', label: `${s.settings.railHidden ? 'Show' : 'Hide'} navigation rail`, hint: '⌘⇧B', icon: 'split', run: () => a.updateSettings({ railHidden: !s.settings.railHidden }) },
+      { id: 'workspace-sidebar', label: s.settings.workspaceSidebar ? 'Show workspaces as a title-bar menu' : 'Show workspaces as a sidebar', hint: '', icon: 'split', run: () => a.updateSettings({ workspaceSidebar: !s.settings.workspaceSidebar }) },
       ...(master
         ? [{ id: 'build', label: 'Build a tool or panel', hint: 'compose', icon: 'build', run: a.focusComposer }]
         : [{ id: 'brain', label: 'Set up the Master Brain…', hint: 'settings', icon: 'build', run: () => a.setView('settings') }]),

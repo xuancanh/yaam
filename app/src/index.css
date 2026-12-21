@@ -1188,3 +1188,8 @@ span.gui-file { cursor: default; }
 }
 @keyframes gui-shimmer { from { background-position: 100% 0; } to { background-position: 0 0; } }
 @media (prefers-reduced-motion: reduce) { .gui-shimmer { animation: none; color: var(--accent) !important; background: none; } }
+
+/* Workspace rows: archive appears on hover; the collapsed nav strip */
+.ws-row .ws-archive { opacity: 0; transition: opacity .12s; }
+.ws-row:hover .ws-archive, .ws-row .ws-archive:focus-visible { opacity: 1; }
+.rail-strip:hover { background: var(--panel2) !important; color: var(--text2) !important; }

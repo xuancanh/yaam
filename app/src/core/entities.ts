@@ -929,6 +929,10 @@ export interface OrchestrationSettings {
   sidebarWidth?: number
   /** Master chat panel collapsed to a slim rail */
   sidebarHidden?: boolean
+  /** Navigation icon rail collapsed to a slim strip (⌘⇧B) */
+  railHidden?: boolean
+  /** Workspaces listed in a sidebar on the left instead of the title-bar menu */
+  workspaceSidebar?: boolean
   /** Chat view conversation-list width (px, drag-resizable) */
   chatListWidth?: number
   /** Work view mode: tab groups & split panes, or the runs triage rail */

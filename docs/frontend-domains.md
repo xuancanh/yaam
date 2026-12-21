@@ -635,8 +635,14 @@ Own global navigation and overlays rather than feature data.
 
 - `actions.ts` handles view navigation, palette, notifications, inspector,
   drawer, new-session dialog, and needs-attention navigation.
-- `TitleBar.tsx` hosts workspace and appearance controls.
-- `IconRail.tsx` selects top-level built-in/addon views.
+- `TitleBar.tsx` hosts workspace and appearance controls. The workspace menu
+  opens on hover and closes when the pointer leaves; a click pins it open.
+- `WorkspaceList.tsx` is the workspace list shared by that menu and
+  `WorkspaceSidebar`, a column on the left shown when `settings.workspaceSidebar`
+  is on (the menu's **Show as a sidebar**, or the command palette).
+- `IconRail.tsx` selects top-level built-in/addon views. Like the Master panel
+  (⌘B) it collapses to a slim strip: its ‹ button, ⌘⇧B, or the command palette
+  (`settings.railHidden`).
 - `ControlCenter.tsx` is the fleet ops console (stat tiles and session,
   watched-task, and chat cards). Session/task cards use the same synthesized
   Task / Now / Next contract as the Work Sidebar and never fall back to raw

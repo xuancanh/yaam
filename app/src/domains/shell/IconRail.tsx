@@ -17,9 +17,27 @@ const NAV: Array<{ id: View; label: string; title?: string; paths: string[] }> =
 
 /** Render primary navigation plus enabled addon views for the active workspace. */
 export function IconRail() {
-  const s = useConductorSelector(x => ({ view: x.view, addons: x.addons, activeAddon: x.activeAddon, missionBeta: x.settings.missionControlBeta === true }), shallowEqual)
-  const { setView, openAddon } = useActions()
+  const s = useConductorSelector(x => ({ view: x.view, addons: x.addons, activeAddon: x.activeAddon, missionBeta: x.settings.missionControlBeta === true, hidden: x.settings.railHidden === true }), shallowEqual)
+  const { setView, openAddon, updateSettings } = useActions()
   const nav = NAV.filter(n => n.id !== 'mission' || s.missionBeta)
+
+  // Collapsed like the Master panel: a slim strip that brings it back.
+  if (s.hidden) {
+    return (
+      <button
+        className="rail-strip"
+        title="Show navigation (⌘⇧B)"
+        aria-label="Show navigation"
+        onClick={() => updateSettings({ railHidden: false })}
+        style={{
+          width: 14, flexShrink: 0, background: 'var(--panel)', border: 'none', borderRight: '1px solid var(--line)',
+          display: 'flex', flexDirection: 'column', alignItems: 'center', padding: '14px 0', cursor: 'pointer', color: 'var(--dim)',
+        }}
+      >
+        <Icon paths={['M9 6l6 6-6 6']} size={11} stroke={2} />
+      </button>
+    )
+  }
 
   return (
     <div style={{
@@ -78,6 +96,15 @@ export function IconRail() {
         )
       })}
       <div style={{ flex: 1 }} />
+      <button
+        className="rail-btn"
+        title="Hide navigation (⌘⇧B)"
+        aria-label="Hide navigation"
+        onClick={() => updateSettings({ railHidden: true })}
+        style={{ width: 44, height: 30, background: 'transparent', color: 'var(--dim)' }}
+      >
+        <Icon paths={['M15 6l-6 6 6 6']} size={16} stroke={1.8} />
+      </button>
       <button
         className="rail-btn"
         title="Settings"

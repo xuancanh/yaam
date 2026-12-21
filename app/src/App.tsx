@@ -5,6 +5,7 @@ import { lazy, Suspense } from 'react'
 import { ConductorProvider, useConductorSelector } from './store'
 import { TitleBar } from './domains/shell/TitleBar'
 import { IconRail } from './domains/shell/IconRail'
+import { WorkspaceSidebar } from './domains/shell/WorkspaceList'
 import { Sidebar } from './domains/master/Sidebar'
 import { Workspace } from './domains/session/Workspace'
 import { SlideOver } from './domains/shell/SlideOver'
@@ -66,6 +67,8 @@ function MainArea() {
 /** Compose the persistent title bar, navigation, Master sidebar, and active view. */
 function Shell() {
   const ready = useConductorSelector(s => s.satelliteReady)
+  // A satellite window shows one workspace, so it has no list to show.
+  const workspaceSidebar = useConductorSelector(s => s.settings.workspaceSidebar === true) && !isSatelliteWindow()
   if (isTauri && isSatelliteWindow() && !ready) return <div role="status" style={{ margin: 'auto', padding: 48 }}>
     Connecting to workspace…<Toast />
   </div>
@@ -75,6 +78,7 @@ function Shell() {
       <SaveErrorBanner />
       <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
         <IconRail />
+        {workspaceSidebar && <WorkspaceSidebar />}
         <Sidebar />
         <MainArea />
       </div>

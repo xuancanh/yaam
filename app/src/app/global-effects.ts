@@ -198,6 +198,9 @@ export function useGlobalEffects(actions?: Pick<ConductorActions, 'jumpToAttenti
       } else if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'b') {
         e.preventDefault() // ⌘B — toggle the Master chat panel
         dispatch(s => ({ ...s, settings: { ...s.settings, sidebarHidden: !s.settings.sidebarHidden } }))
+      } else if (mod && !e.altKey && e.shiftKey && e.key.toLowerCase() === 'b') {
+        e.preventDefault() // ⌘⇧B — toggle the navigation rail
+        dispatch(s => ({ ...s, settings: { ...s.settings, railHidden: !s.settings.railHidden } }))
       } else if (mod && !e.altKey && !e.shiftKey && /^[1-9]$/.test(e.key) && useAppStore.getState().view === 'workspace') {
         // ⌘1–9 — jump to the nth session tab (Mission Control owns these on the board)
         jumpTab(Number(e.key) - 1)
