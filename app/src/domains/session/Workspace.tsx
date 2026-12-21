@@ -8,6 +8,7 @@ import type { Agent, BoardTask, TabGroup } from '../../core/types'
 import { IC, Icon } from '../../components/ui'
 import { ContextMenu } from '../../components/ContextMenu'
 import { ColorSwatches } from '../../components/ColorSwatches'
+import { WorkModeSwitch, NewWorkButtons } from './WorkModeSwitch'
 import { RunControl } from '../board/RunControl'
 import { NewSessionDialog } from './NewSessionDialog'
 import { Divider } from './Divider'
@@ -365,7 +366,7 @@ function EmptySlot({ index }: { index: number }) {
  *  and the dock — or, in Runs mode, the triage rail + session pane. */
 export function Workspace() {
   const s = useConductorSelector(x => ({ agents: x.agents, tasks: x.tasks, activeWorkspace: x.activeWorkspace, groups: x.groups, activeGroup: x.activeGroup, minimizedIds: x.minimizedIds, newSessionOpen: x.newSessionOpen, newSessionCwd: x.newSessionCwd, workMode: x.settings.workMode ?? 'tabs', brainConfigured: brainOn(x.settings) }), shallowEqualIgnoringOutput)
-  const { focusTab, activateGroup, closeGroup, openNewSession, newThread, closeNewSession, restoreSession, setRowSplit, setColSplit, updateSettings, dismissNeeds } = useActions()
+  const { focusTab, activateGroup, closeGroup, openNewSession, newThread, closeNewSession, restoreSession, setRowSplit, setColSplit, dismissNeeds } = useActions()
   const runsMode = s.workMode === 'runs'
   const [tabMenu, setTabMenu] = useState<TabMenuState | null>(null)
   const closeTabMenu = useCallback(() => setTabMenu(null), [])
@@ -479,28 +480,15 @@ export function Workspace() {
 
   return (
     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
-      <div style={{
+      {/* Sidebar mode carries the switch and new buttons in its run list,
+          so the content starts at the top instead of under an empty bar. */}
+      {!runsMode && <div style={{
         height: 46, flexShrink: 0, background: 'var(--panel)', borderBottom: '1px solid var(--line)',
         display: 'flex', alignItems: 'center', gap: 6, padding: '0 10px',
       }}>
-        <div style={{ display: 'flex', gap: 2, background: 'var(--bg2)', border: '1px solid var(--line)', borderRadius: 9, padding: 2, flexShrink: 0, marginRight: 4 }}>
-          {([['tabs', 'Tabs'], ['runs', 'Sidebar']] as const).map(([id, label]) => (
-            <button
-              key={id}
-              title={id === 'tabs' ? 'Tab groups & split panes' : 'Every run in one triage list — tasks and sessions, urgent first (⌘1–9 jumps)'}
-              onClick={() => updateSettings({ workMode: id })}
-              style={{
-                border: 'none', borderRadius: 7, padding: '4px 12px', fontSize: 11.5, fontWeight: 600, cursor: 'pointer',
-                background: s.workMode === id ? 'var(--panel2)' : 'transparent',
-                color: s.workMode === id ? 'var(--accent)' : 'var(--mut)',
-              }}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <WorkModeSwitch mode={s.workMode} />
         <div style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 6, overflowX: 'auto' }}>
-          {!runsMode && <>
+          <>
           {s.groups.map(g => {
             const members = g.slots
               .map((id, slot) => ({ agent: id ? byId.get(id) : undefined, slot }))
@@ -596,16 +584,11 @@ export function Workspace() {
             </button>
             </SessionHoverPreview>
           ))}
-          </>}
+          </>
         </div>
-        {!runsMode && <LayoutMenu group={ag} />}
-        <button className="icon-btn" title="New thread (⌘T)" aria-label="New thread" onClick={() => newThread()} style={{ width: 30, height: 30, flexShrink: 0, color: 'var(--mut2)' }}>
-          <Icon paths={['M4 5h16v11H9l-5 4z', 'M12 8v5', 'M9.5 10.5h5']} size={16} stroke={1.6} />
-        </button>
-        <button className="icon-btn" title="New terminal session (⌘⇧T)" aria-label="New terminal session" onClick={() => openNewSession()} style={{ width: 30, height: 30, flexShrink: 0, color: 'var(--mut2)' }}>
-          <Icon paths={['M4 5h16v14H4z', 'M7.5 9.5l3 2.5-3 2.5', 'M12.5 15h4']} size={16} stroke={1.6} />
-        </button>
-      </div>
+        <LayoutMenu group={ag} />
+        <NewWorkButtons />
+      </div>}
 
       {runsMode ? <RunControl /> : (
       <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', background: 'var(--line)' }}>

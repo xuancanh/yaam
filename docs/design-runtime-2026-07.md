@@ -57,6 +57,14 @@ screen snapshot (or the persisted log tail when no rendered screen exists) as
 separate evidence; it never attaches or moves the registry-owned terminal DOM,
 so previewing a session cannot disturb its active pane.
 
+Both layouts share one selection: picking a run in Sidebar mode makes it the
+active tab, and a tab focused from anywhere else selects its run, so switching
+layouts never changes which session you are looking at. Sidebar mode has no tab
+bar; its run list carries the layout switch and the new-run buttons in a header
+level with the session header, then a single filter row (what to show, group by
+status or folder). The list is drag-resizable (`settings.runListWidth`), and
+while it shows, ⌘1–9 and ⌘⇧[ / ] move through runs instead of tabs.
+
 ## 3. Terminal, files, and preview pipeline
 
 PTY bytes are emitted by Rust, registered in the module-level xterm registry,

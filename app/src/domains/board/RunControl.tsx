@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { MouseEvent } from 'react'
 import { useActions, useConductorSelector, shallowEqual } from '../../store'
 import { indicatorColor } from '../../core/data'
@@ -16,6 +16,7 @@ import { brainOn } from '../../llm/client'
 import { groupRuns, groupRunsByFolder, runCwdOf, runNeedsUserAction, runStatusLabel } from './run-state'
 import type { RunFilter, RunRef } from './run-state'
 import { WatcherChat } from './WatcherChat'
+import { NewWorkButtons, WorkModeSwitch } from '../session/WorkModeSwitch'
 import { pageHidden } from '../../shared/visibility'
 
 // Runs: the Work view's triage mode (toggle at the top left of the tab bar).
@@ -27,19 +28,6 @@ import { pageHidden } from '../../shared/visibility'
 const TONE: Record<string, string> = {
   amber: 'var(--amber)', green: 'var(--green)', red: 'var(--red-soft)', mut: 'var(--dim)',
 }
-
-const SEG_WRAP = {
-  display: 'flex', gap: 2, background: 'var(--bg2)', border: '1px solid var(--line)',
-  borderRadius: 9, padding: 2,
-} as const
-
-const segBtn = (active: boolean) => ({
-  flex: 1, minWidth: 0, height: 22, display: 'flex', alignItems: 'center', justifyContent: 'center',
-  gap: 5, border: 'none', borderRadius: 7, padding: '0 4px', fontSize: 11, fontWeight: 600,
-  cursor: 'pointer', whiteSpace: 'nowrap', overflow: 'hidden',
-  background: active ? 'var(--panel2)' : 'transparent',
-  color: active ? 'var(--accent)' : 'var(--dim)',
-} as const)
 
 /** Sticky group header shell: keeps its label readable while rows scroll under. */
 const HEADER_STYLE = {
@@ -61,7 +49,7 @@ function runTitle(run: RunRef): string {
 
 /** One selectable run row: status dot, title, working folder, live diff stats,
  *  and an inline start for unstarted tasks (backlog). */
-function RunRow({ run, linkedTask, stats, selected, shortcut, showDetails, briefsOn, showFolder = true, approval, onSelect }: {
+function RunRow({ run, linkedTask, stats, selected, shortcut, showDetails, briefsOn, showFolder = true, showStatus = true, approval, onSelect }: {
   run: RunRef
   linkedTask?: BoardTask
   stats?: { add: number; del: number; files: number }
@@ -72,6 +60,8 @@ function RunRow({ run, linkedTask, stats, selected, shortcut, showDetails, brief
   briefsOn: boolean
   /** off when the rail already groups rows under a folder header */
   showFolder?: boolean
+  /** off when the rail already groups rows under a status header */
+  showStatus?: boolean
   /** the session's pending escalation, answerable inline */
   approval?: Escalation
   onSelect: () => void
@@ -118,10 +108,10 @@ function RunRow({ run, linkedTask, stats, selected, shortcut, showDetails, brief
             <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5l11 7-11 7z" /></svg>
           </span>
         )}
-        {shortcut != null && <span className="mono" style={{ fontSize: 9, color: 'var(--faint)', flexShrink: 0 }}>⌘{shortcut}</span>}
+        {shortcut != null && <span className="mono reveal-on-hover" style={{ fontSize: 9, color: 'var(--faint)', flexShrink: 0 }}>⌘{shortcut}</span>}
       </div>
       <div className="mono" style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', fontSize: 10, paddingLeft: 15, minWidth: 0 }}>
-        <span style={{ color: TONE[st.tone], flexShrink: 0 }}>{st.label}</span>
+        {(showStatus || st.tone === 'amber' || st.tone === 'red') && <span style={{ color: TONE[st.tone], flexShrink: 0 }}>{st.label}</span>}
         {folder && (
           <span title={cwd} style={{ color: 'var(--dim)', minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
             {folder}
@@ -239,11 +229,16 @@ function TaskPreview({ task }: { task: BoardTask }) {
 }
 
 const FILTERS: Array<{ id: RunFilter; label: string }> = [
-  { id: 'all', label: 'All' },
+  { id: 'all', label: 'All runs' },
   { id: 'task', label: 'Tasks' },
   { id: 'session', label: 'Sessions' },
   { id: 'scheduled', label: 'Scheduled' },
 ]
+
+/** Run list width: drag-resizable, persisted in settings.runListWidth. */
+const RAIL_MIN = 220
+const RAIL_MAX = 480
+const RAIL_DEFAULT = 280
 
 /** The Work view's Runs mode: triage rail + the standard session pane. */
 export function RunControl() {
@@ -252,8 +247,11 @@ export function RunControl() {
     runListMode: x.settings.runListMode ?? 'compact',
     runGroupMode: x.settings.runGroupMode ?? 'status',
     briefsOn: brainOn(x.settings),
+    listWidth: x.settings.runListWidth,
+    // the session the Tabs layout shows, so both layouts point at one session
+    activeId: (() => { const g = x.groups.find(g => g.id === x.activeGroup); return g?.slots[g.activePane] ?? null })(),
   }), shallowEqual)
-  const { updateSettings, unarchiveSession, openNewSession, adoptExternalSession } = useActions()
+  const { updateSettings, unarchiveSession, openNewSession, adoptExternalSession, focusTab } = useActions()
   const [filter, setFilter] = useState<RunFilter>('all')
   const byFolder = s.runGroupMode === 'folder'
   const groups = useMemo(
@@ -272,7 +270,7 @@ export function RunControl() {
   useEffect(() => {
     let alive = true
     const refresh = () => {
-      void discoverSessions(Date.now() - 6 * 3600_000).then(d => { if (alive) setDiscovered(d) })
+      void discoverSessions(Date.now() - 6 * 3600_000).then(d => { if (alive) setDiscovered(Array.isArray(d) ? d : []) })
     }
     refresh()
     const timer = window.setInterval(() => { if (!pageHidden()) refresh() }, 45_000)
@@ -291,8 +289,25 @@ export function RunControl() {
     }
     return map
   }, [s.tasks])
-  const [selKey, setSelKey] = useState<string | null>(null)
+  const keyOf = (agentId: string | null) => agentId ? flat.find(r => r.agent?.id === agentId)?.key ?? null : null
+  const [selKey, setSelKeyState] = useState<string | null>(() => keyOf(s.activeId))
   const selected = flat.find(r => r.key === selKey) ?? flat[0]
+  // Picking a run also makes it the active tab, so switching back to Tabs
+  // lands on the same session; a tab focused elsewhere (a notification, the
+  // palette) selects its run here.
+  const setSelKey = (key: string | null) => {
+    setSelKeyState(key)
+    const agent = flat.find(r => r.key === key)?.agent
+    if (agent && !agent.archived && agent.kind !== 'chat') focusTab(agent.id)
+  }
+  const followed = useRef(s.activeId)
+  useEffect(() => {
+    if (s.activeId === followed.current) return
+    followed.current = s.activeId
+    const key = keyOf(s.activeId)
+    if (key && key !== selected?.key) setSelKeyState(key)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [s.activeId])
 
   // live +/− stats for every run that has something to diff
   const statSources = useMemo(() => flat
@@ -301,26 +316,62 @@ export function RunControl() {
     .map(a => ({ id: a.id, cwd: a.cwd, machine: a.machine, worktree: a.worktree })), [flat])
   const stats = useDiffStats(statSources)
 
-  // ⌘1–9 jumps to the nth run in triage order
+  // ⌘1–9 jumps to the nth run in triage order; ⌘⇧[ / ⌘⇧] step through the
+  // list (the tab shortcuts stand down while this layout is showing)
+  const selectRef = useRef(setSelKey)
+  selectRef.current = setSelKey
+  const selectedKey = selected?.key
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return
+      if (e.shiftKey && (e.key === ']' || e.key === '}' || e.key === '[' || e.key === '{')) {
+        const at = flat.findIndex(r => r.key === selectedKey)
+        const next = flat[(at + (e.key === ']' || e.key === '}' ? 1 : -1) + flat.length) % flat.length]
+        if (next) { e.preventDefault(); selectRef.current(next.key) }
+        return
+      }
+      if (e.shiftKey) return
       const n = Number(e.key)
       if (!Number.isInteger(n) || n < 1 || n > 9) return
       const run = flat[n - 1]
-      if (run) { e.preventDefault(); setSelKey(run.key) }
+      if (run) { e.preventDefault(); selectRef.current(run.key) }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [flat])
+  }, [flat, selectedKey])
+
+  const width = Math.max(RAIL_MIN, Math.min(RAIL_MAX, s.listWidth ?? RAIL_DEFAULT))
+  const startResize = (e: React.PointerEvent) => {
+    e.preventDefault()
+    const startX = e.clientX
+    const move = (ev: PointerEvent) => updateSettings({ runListWidth: Math.max(RAIL_MIN, Math.min(RAIL_MAX, Math.round(width + ev.clientX - startX))) })
+    const up = () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      document.body.style.cursor = ''
+    }
+    document.body.style.cursor = 'col-resize'
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+  }
+  const header = (
+    <div className="run-rail-head">
+      <WorkModeSwitch mode="runs" />
+      <div style={{ flex: 1 }} />
+      <NewWorkButtons size={28} />
+    </div>
+  )
 
   // in folder mode an all-archived workspace still has history worth showing
   const hasArchived = folderGroups.some(g => g.archived.length > 0)
   if (!flat.length && filter === 'all' && !(byFolder && hasArchived)) {
     return (
-      <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', flexDirection: 'column', gap: 10, background: 'var(--bg2)' }}>
-        <div className="grotesk" style={{ fontSize: 15, fontWeight: 600, color: 'var(--mut)' }}>Nothing in flight</div>
-        <div style={{ fontSize: 12, color: 'var(--dim)' }}>Create a task or launch a session — every run lands here.</div>
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0, background: 'var(--bg2)' }}>
+        <div style={{ background: 'var(--panel)', borderBottom: '1px solid var(--line)' }}>{header}</div>
+        <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', flexDirection: 'column', gap: 10 }}>
+          <div className="grotesk" style={{ fontSize: 15, fontWeight: 600, color: 'var(--mut)' }}>Nothing in flight</div>
+          <div style={{ fontSize: 12, color: 'var(--dim)' }}>Create a task or launch a session: every run lands here.</div>
+        </div>
       </div>
     )
   }
@@ -346,6 +397,7 @@ export function RunControl() {
       showDetails={s.runListMode === 'full'}
       briefsOn={s.briefsOn}
       showFolder={showFolder}
+      showStatus={!showFolder}
       approval={run.agent?.status === 'needs' ? pendingEscalation(s.messages, run.agent.id) : undefined}
       onSelect={() => setSelKey(run.key)}
     />
@@ -353,54 +405,47 @@ export function RunControl() {
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
       <div style={{
-        width: 'clamp(248px, 26vw, 312px)', flexShrink: 0, borderRight: '1px solid var(--line)',
+        width, flexShrink: 0, borderRight: '1px solid var(--line)', position: 'relative',
         background: 'var(--panel)', display: 'flex', flexDirection: 'column', minHeight: 0,
       }}>
-        <div style={{ flexShrink: 0, padding: '8px 8px 7px', borderBottom: '1px solid var(--line-soft)', display: 'flex', flexDirection: 'column', gap: 5 }}>
-          <div style={SEG_WRAP}>
-            {FILTERS.map(f => (
-              <button key={f.id} onClick={() => setFilter(f.id)} style={segBtn(filter === f.id)}>
-                {f.label}
-              </button>
-            ))}
+        <div role="separator" aria-orientation="vertical" aria-label="Resize the run list" tabIndex={0}
+          aria-valuenow={width} aria-valuemin={RAIL_MIN} aria-valuemax={RAIL_MAX}
+          className="ws-resize" title="Drag to resize, double-click to reset"
+          onPointerDown={startResize}
+          onDoubleClick={() => updateSettings({ runListWidth: undefined })}
+          onKeyDown={e => {
+            if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+            e.preventDefault()
+            updateSettings({ runListWidth: Math.max(RAIL_MIN, Math.min(RAIL_MAX, width + (e.key === 'ArrowRight' ? 16 : -16))) })
+          }}
+          style={{ position: 'absolute', top: 0, right: -3, bottom: 0, width: 7, cursor: 'col-resize', zIndex: 5 }} />
+        {header}
+        <div className="run-rail-filters">
+          <select className="run-filter" aria-label="Show" value={filter} onChange={e => setFilter(e.target.value as RunFilter)}>
+            {FILTERS.map(f => <option key={f.id} value={f.id}>{f.label}</option>)}
+          </select>
+          <div style={{ flex: 1 }} />
+          <div className="run-group-toggle" role="group" aria-label="Group by">
+            <button title="Group by status: what needs you first" aria-pressed={!byFolder} onClick={() => updateSettings({ runGroupMode: 'status' })}>
+              <Icon paths={['M4 6h16', 'M4 12h11', 'M4 18h7']} size={12} stroke={1.8} />
+            </button>
+            <button title="Group by folder: archived sessions stay one click away" aria-pressed={byFolder} onClick={() => updateSettings({ runGroupMode: 'folder' })}>
+              <FolderGlyph color="currentColor" size={12} />
+            </button>
           </div>
-          <div style={{ display: 'flex', gap: 5 }}>
-            <div style={{ ...SEG_WRAP, flex: 1 }}>
-              <button
-                title="Group by what each run needs from you — urgent first"
-                onClick={() => updateSettings({ runGroupMode: 'status' })}
-                style={segBtn(!byFolder)}
-              >
-                <Icon paths={['M4 6h16', 'M4 12h11', 'M4 18h7']} size={11} stroke={1.8} />
-                Status
-              </button>
-              <button
-                title="Group by working folder — archived sessions stay one click away"
-                onClick={() => updateSettings({ runGroupMode: 'folder' })}
-                style={segBtn(byFolder)}
-              >
-                <FolderGlyph color="currentColor" size={11} />
-                Folder
-              </button>
-            </div>
-            {s.briefsOn && (
-              <button
-                className="icon-btn"
-                title={s.runListMode === 'full'
-                  ? 'Hide the Task / Now / Next briefs (rows expand only when action is needed)'
-                  : 'Show Task / Now / Next briefs on every row'}
-                aria-pressed={s.runListMode === 'full'}
-                onClick={() => updateSettings({ runListMode: s.runListMode === 'full' ? 'compact' : 'full' })}
-                style={{
-                  width: 30, flexShrink: 0, borderRadius: 8,
-                  background: s.runListMode === 'full' ? 'var(--accent-soft)' : 'transparent',
-                  color: s.runListMode === 'full' ? 'var(--accent)' : 'var(--dim)',
-                }}
-              >
-                <Icon paths={['M5 7h14', 'M5 12h14', 'M5 17h8']} size={13} stroke={1.8} />
-              </button>
-            )}
-          </div>
+          {s.briefsOn && (
+            <button
+              className="icon-btn"
+              title={s.runListMode === 'full'
+                ? 'Hide the Task / Now / Next briefs (rows expand only when action is needed)'
+                : 'Show Task / Now / Next briefs on every row'}
+              aria-pressed={s.runListMode === 'full'}
+              onClick={() => updateSettings({ runListMode: s.runListMode === 'full' ? 'compact' : 'full' })}
+              style={{ width: 24, height: 24, borderRadius: 6, border: 'none', color: s.runListMode === 'full' ? 'var(--accent)' : 'var(--dim)' }}
+            >
+              <Icon paths={['M5 7h14', 'M5 12h14', 'M5 17h8']} size={12} stroke={1.8} />
+            </button>
+          )}
         </div>
         <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 6px 12px' }}>
           {!flat.length && !(byFolder && hasArchived) && (

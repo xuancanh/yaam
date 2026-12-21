@@ -998,6 +998,8 @@ export interface OrchestrationSettings {
   chatListWidth?: number
   /** Work view mode: tab groups & split panes, or the runs triage rail */
   workMode?: 'tabs' | 'runs'
+  /** Width of the Sidebar layout's run list (px, drag-resizable) */
+  runListWidth?: number
   /** How much of a GUI turn's tool work to show: folded recaps (default), every step, or none. */
   guiSteps?: 'summary' | 'all' | 'hidden'
   /** Show the session details rail beside GUI threads (hidden in narrow panes) */

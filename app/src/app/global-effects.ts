@@ -201,6 +201,8 @@ export function useGlobalEffects(actions?: Pick<ConductorActions, 'jumpToAttenti
       } else if (mod && !e.altKey && e.shiftKey && e.key.toLowerCase() === 'b') {
         e.preventDefault() // ⌘⇧B — toggle the navigation rail
         dispatch(s => ({ ...s, settings: { ...s.settings, railHidden: !s.settings.railHidden } }))
+      } else if (mod && !e.altKey && /^[1-9[\]{}]$/.test(e.key) && useAppStore.getState().view === 'workspace' && useAppStore.getState().settings.workMode === 'runs') {
+        // the Sidebar layout's run list owns ⌘1–9 and ⌘⇧[ / ] (RunControl)
       } else if (mod && !e.altKey && !e.shiftKey && /^[1-9]$/.test(e.key) && useAppStore.getState().view === 'workspace') {
         // ⌘1–9 — jump to the nth session tab (Mission Control owns these on the board)
         jumpTab(Number(e.key) - 1)

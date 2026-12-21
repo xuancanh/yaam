@@ -1244,3 +1244,23 @@ span.gui-file { cursor: default; }
 .ws-dot > span { transition: transform .12s; }
 .ws-resize:hover, .ws-resize:focus-visible { background: linear-gradient(90deg, transparent 2px, var(--accent-border) 2px, var(--accent-border) 4px, transparent 4px); outline: none; }
 
+/* Work view layout switch (Tabs / Sidebar), the same in both layouts */
+.work-mode { display: inline-flex; gap: 2px; padding: 2px; border-radius: 9px; background: var(--bg2); border: 1px solid var(--line); flex: none; }
+.work-mode button { display: inline-flex; align-items: center; gap: 5px; border: none; border-radius: 7px; padding: 4px 10px; font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer; background: transparent; color: var(--mut); }
+.work-mode button:hover { color: var(--text2); }
+.work-mode button[aria-pressed="true"] { background: var(--panel2); color: var(--accent); }
+.work-mode button:focus-visible { outline: 2px solid var(--accent-border); outline-offset: 0; }
+/* Sidebar layout: one header row level with the session header beside it, one quiet filter row */
+.run-rail-head { height: 42px; flex: none; display: flex; align-items: center; gap: 4px; padding: 0 8px 0 10px; border-bottom: 1px solid var(--line-soft); }
+.run-rail-head .icon-btn { border-color: transparent; }
+.run-rail-filters { flex: none; display: flex; align-items: center; gap: 4px; padding: 6px 8px 4px 10px; }
+.run-filter { appearance: none; -webkit-appearance: none; background: transparent; border: none; color: var(--text2); font: inherit; font-size: 11.5px; font-weight: 600; padding: 3px 18px 3px 4px; border-radius: 6px; cursor: pointer;
+  background-image: linear-gradient(45deg, transparent 50%, var(--dim) 50%), linear-gradient(135deg, var(--dim) 50%, transparent 50%);
+  background-position: calc(100% - 9px) 52%, calc(100% - 5px) 52%; background-size: 4px 4px; background-repeat: no-repeat; }
+.run-filter:hover { background-color: var(--hover); }
+.run-filter:focus-visible { outline: 2px solid var(--accent-border); }
+.run-filter option { background: var(--panel); color: var(--text); }
+.run-group-toggle { display: inline-flex; gap: 1px; }
+.run-group-toggle button { width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; border: none; border-radius: 6px; background: transparent; color: var(--dim); cursor: pointer; }
+.run-group-toggle button:hover { color: var(--text2); background: var(--hover); }
+.run-group-toggle button[aria-pressed="true"] { color: var(--accent); background: var(--accent-faint); }
