@@ -31,5 +31,7 @@ export async function startGuiAgent(port: SessionProcessPort, agent: Agent, cwd:
     ...(machine && { remote: true }),
     // experimental: the agent keeps running when YAAM quits (local ACP threads)
     ...(!machine && !codex && useAppStore.getState().settings?.guiKeepRunning && { persist: true }),
+    // Claude's predicted next message (off: the agent is never asked for one)
+    ...(useAppStore.getState().settings?.guiPromptSuggestions === false && { suggestions: false }),
   })
 }

@@ -661,6 +661,11 @@ button.card.slim:active { background: var(--panel2); }
 .guinote.tool, .guinote.plan { padding: 9px 12px; background: var(--panel2); border: 1px solid var(--line); border-radius: 12px; }
 .guinote.tool strong { font-weight: 600; color: var(--text); }
 .guinote.failed, .guierror { color: var(--red-soft); }
+.guinote.subagents { padding: 9px 12px; background: var(--panel2); border: 1px solid var(--line); border-radius: 12px; white-space: normal; }
+.guinote.subagents summary { min-height: 44px; cursor: pointer; }
+.subdot { display: inline-block; width: 7px; height: 7px; border-radius: 4px; background: var(--green); vertical-align: middle; }
+.subdot.live { background: var(--accent); animation: cpulse 1.1s ease-in-out infinite; }
+.subdot.failed { background: var(--red-soft); }
 .guierror { padding: 8px 14px; overflow-wrap: anywhere; max-height: 15dvh; overflow-y: auto; font-size: 13px; }
 .guidecision { max-height: 46dvh; overflow-y: auto; margin-bottom: calc(10px + env(safe-area-inset-bottom)); }
 .guidetail { font: 12px/1.5 var(--font-mono); color: var(--text2); }

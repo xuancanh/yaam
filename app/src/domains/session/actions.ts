@@ -26,7 +26,7 @@ import { disposeQuickShell } from './QuickShell'
 import { sandboxLocalWrap, sandboxRemoteWrap } from './sandbox'
 import { probeRemoteCliSession } from './remote-probe'
 import { worktreeBusy } from './worktree-users'
-import { execCommand, worktreeMerge, worktreeRemove } from '../../core/native'
+import { acpFork, execCommand, worktreeMerge, worktreeRemove } from '../../core/native'
 import { realSessionProcessPort } from './ports'
 import type { LaunchOpts } from './launch'
 import type { SessionProcessPort } from './ports'
@@ -75,6 +75,8 @@ export interface SessionActions {
   sideThread: (id: string) => string | null
   /** Switch a GUI thread to one of its agent's past conversations. */
   resumeConversation: (id: string, sessionId: string) => Promise<void>
+  /** Copy a GUI thread's conversation into a new thread beside it, to try another direction. */
+  forkThread: (id: string) => Promise<string | null>
   /** Start a draft thread's agent with `text` as its opening message. */
   startThread: (id: string, text: string) => boolean
   /** user-initiated full terminal reset (modes + scrollback) — the manual fix
@@ -531,6 +533,22 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
           : a),
       }))
       actions.resume(id, false)
+    },
+
+    forkThread: async id => {
+      const main = stateRef.current.agents.find(a => a.id === id)
+      if (!main?.acp || main.guiDraft || !main.acpLive?.ready) { flash('Start the thread before forking it.'); return null }
+      let sessionId: string
+      try { sessionId = await acpFork(id) } catch (err) { flash(String(err).replace(/^Error: /, '')); return null }
+      const draft = draftThread(stateRef.current, { cwd: main.cwd, typeId: main.typeId })
+      if (!draft || !sessionId) return null
+      // A stopped thread that holds the fork: resuming it shows the copied conversation.
+      const forked: Agent = { ...draft, guiDraft: undefined, name: 'Fork · ' + main.name, short: 'FK', nameIsDefault: false, cwd: main.cwd,
+        cliSessionId: sessionId, acpCanResume: true, acpFeed: [], status: 'idle' }
+      dispatch(s => ({ ...besideIn({ ...s, agents: s.agents.concat([forked]) }, id, forked.id), newSessionOpen: false }))
+      logEvent('route', forked.id, 'Forked thread · ' + main.name)
+      actions.resume(forked.id, false)
+      return forked.id
     },
 
     startThread: (id, text) => {

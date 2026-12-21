@@ -362,6 +362,16 @@ export function SettingsView() {
                 {[[0, 'Never'], [15, 'After 15 min'], [30, 'After 30 min'], [60, 'After 1 hour'], [240, 'After 4 hours']].map(([v, l]) => <option key={v} value={String(v)}>{l}</option>)}
               </select>
             </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '14px 0', borderBottom: '1px solid var(--line-soft)' }}>
+              <div style={{ flex: 1 }}>
+                <div style={{ fontSize: 13.5, fontWeight: 600 }}>Suggest the next prompt</div>
+                <div style={{ fontSize: 12, color: 'var(--mut)', marginTop: 2 }}>
+                  Claude predicts your next message after each turn; Tab takes it into the composer. Costs one small request per turn. New threads pick it up.
+                </div>
+              </div>
+              <Switch on={s.settings.guiPromptSuggestions !== false}
+                onToggle={() => updateSettings({ guiPromptSuggestions: s.settings.guiPromptSuggestions === false })} />
+            </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '14px 0' }}>
               <div style={{ flex: 1 }}>
                 <div style={{ fontSize: 13.5, fontWeight: 600 }}>Desktop notifications</div>

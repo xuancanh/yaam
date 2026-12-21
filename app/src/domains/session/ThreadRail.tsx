@@ -7,6 +7,10 @@ import { PrCard } from './PrCard'
 import { BackgroundCard } from './BackgroundCard'
 import { detectServers } from './dev-servers'
 import { setPreview } from './preview-state'
+import type { GuiChild } from '../../core/types'
+import { acpChildStop } from '../../core/native'
+import { childRunning, childStep, childTokens, childTree } from './child-sessions'
+import { openChildView, threadChildren, useElapsed } from './child-view'
 
 const formatTokens = (n: number) => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n)
 
@@ -109,9 +113,44 @@ function ServersCard({ id, feed }: { id: string; feed: AcpItem[] }) {
   </Card>
 }
 
+/** One subagent: what it is, how long it has run, what it is doing now. */
+function ChildRow({ agentId, child, depth }: { agentId: string; child: GuiChild; depth: number }) {
+  const running = childRunning(child)
+  const elapsed = useElapsed(child, running)
+  const step = childStep(child)
+  const used = childTokens(child)
+  const meta = [child.role, child.model].filter(Boolean).join(' · ')
+  return <div style={{ display: 'grid', gap: 2, paddingLeft: depth * 12 }}>
+    <div style={row}>
+      <span style={{ width: 7, height: 7, borderRadius: 4, flex: 'none', background: child.status === 'failed' ? 'var(--red-soft)' : running ? 'var(--accent)' : 'var(--green)',
+        animation: running ? 'cpulse 1.1s ease-in-out infinite' : undefined }} title={child.status} />
+      <button className="link-btn" title={'Open ' + child.name} onClick={() => openChildView(agentId, child.id)}
+        style={{ ...ellipsis, flex: 1, textAlign: 'left', fontSize: 12.5, color: running ? 'var(--text)' : 'var(--text2)' }}>{child.name}</button>
+      {elapsed && <span className="mono" style={{ fontSize: 10.5, color: 'var(--dim)', flex: 'none' }}>{elapsed}</span>}
+    </div>
+    {(meta || used) && <div style={{ ...ellipsis, fontSize: 11, color: 'var(--dim)', paddingLeft: 15 }}>{[meta, used ? formatTokens(used) + ' tokens' : ''].filter(Boolean).join(' · ')}</div>}
+    {step && <div className="mono" style={{ ...ellipsis, fontSize: 11, color: 'var(--mut)', paddingLeft: 15 }}>{step}</div>}
+    {running && (child.canStop || child.source === 'codex') && <div style={{ paddingLeft: 15 }}>
+      <button className="link-btn" style={{ fontSize: 11.5, color: 'var(--red-soft)' }}
+        onClick={() => void acpChildStop(agentId, child.id).catch(err => guiError(agentId, err))}>Stop</button>
+    </div>}
+  </div>
+}
+
+/** Every subagent of the thread, running ones first, each under its parent. */
+function SubagentsCard({ agent }: { agent: Agent }) {
+  const tree = childTree(threadChildren(agent))
+  if (!tree.length) return null
+  const running = tree.filter(t => childRunning(t.child)).length
+  return <Card title="SUBAGENTS" aside={<span className="mono">{running ? running + ' running' : tree.length}</span>}>
+    {tree.slice(0, 24).map(({ child, depth }) => <ChildRow key={child.id} agentId={agent.id} child={child} depth={depth} />)}
+    {tree.length > 24 && <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>and {tree.length - 24} more</span>}
+  </Card>
+}
+
 /** What a person checks while an agent works, in one glance: where it runs,
  * what it changed, where it is in its plan, and how much context is left. */
-export function ThreadRail({ agent, onReview, onReviewTurn, onHide, onSide, onPast }: { agent: Agent; onReview: () => void; onReviewTurn: () => void; onHide: () => void; onSide: () => void; onPast: () => void }) {
+export function ThreadRail({ agent, onReview, onReviewTurn, onHide, onSide, onPast, onFork }: { agent: Agent; onReview: () => void; onReviewTurn: () => void; onHide: () => void; onSide: () => void; onPast: () => void; onFork?: () => void }) {
   const live = agent.acpLive
   const feed = agent.acpFeed ?? []
   const changes = useChanges(agent.machine ? undefined : agent.cwd, !!live?.busy)
@@ -144,6 +183,8 @@ export function ThreadRail({ agent, onReview, onReviewTurn, onHide, onSide, onPa
         style={{ fontSize: 12, color: 'var(--accent)', textAlign: 'left' }}>Ask on the side ›</button>
       {live?.ready && <button className="link-btn" onClick={onPast} title="Continue one of this agent's past conversations here (/resume)"
         style={{ fontSize: 12, color: 'var(--accent)', textAlign: 'left' }}>Past conversations ›</button>}
+      {live?.ready && onFork && <button className="link-btn" onClick={onFork} title="Copy this conversation into a new thread beside it, to try another direction (/fork)"
+        style={{ fontSize: 12, color: 'var(--accent)', textAlign: 'left' }}>Fork conversation ›</button>}
     </Card>
 
     {live?.goal && <GoalCard id={agent.id} goal={live.goal} Card={Card} />}
@@ -163,6 +204,8 @@ export function ThreadRail({ agent, onReview, onReviewTurn, onHide, onSide, onPa
         </li>)}
       </ol>
     </Card>}
+
+    <SubagentsCard agent={agent} />
 
     <BackgroundCard agent={agent} Card={Card} />
 

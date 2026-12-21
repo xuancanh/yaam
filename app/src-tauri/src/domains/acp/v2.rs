@@ -44,7 +44,17 @@ struct Child {
     /// What the parent asked, and what the child reported back.
     prompt: String,
     report: String,
+    description: String,
+    model: String,
+    /// The agent lets the client cancel this child (`session/cancel`).
+    cancel: bool,
 }
+
+/// What a child session sends that belongs in its own conversation view.
+const CONVERSATION: [&str; 9] = [
+    "agent_message_chunk", "agent_thought_chunk", "agent_message", "agent_thought",
+    "tool_call", "tool_call_update", "plan", "usage_update", "notice",
+];
 
 impl Peer {
     fn path(&self, sid: &str) -> Vec<String> {
@@ -61,15 +71,23 @@ impl Peer {
         labels
     }
 
+    pub fn is_child(&self, id: &str) -> bool {
+        self.children.contains_key(id)
+    }
+
     // Only a known parent can introduce a child. Child updates cannot
     // complete the parent turn or append text to the parent's transcript.
-    pub fn child(&mut self, root: &str, params: &Value) -> Option<Value> {
+    // Returns the updates for the root: the card's summary (`child_update`)
+    // when the card changed, and the child's own `child_session` update.
+    pub fn child(&mut self, root: &str, params: &Value) -> Option<Vec<Value>> {
         let source = params["sessionId"].as_str()?;
         if source != root && !self.children.contains_key(source) {
             return None;
         }
         let update = &params["update"];
         let kind = update["sessionUpdate"].as_str()?;
+        let mut summary = true;
+        let mut inner = None;
         let id = if kind == "session_message" {
             let text: String = update["content"].as_array().into_iter().flatten()
                 .filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n").chars().take(4000).collect();
@@ -110,6 +128,12 @@ impl Peer {
             if let Some(title) = update["title"].as_str().filter(|s| !s.is_empty()) {
                 child.name = title.chars().take(120).collect();
             }
+            if let Some(text) = update["description"].as_str() {
+                child.description = text.chars().take(200).collect();
+            }
+            if let Some(caps) = update.get("capabilities").filter(|c| c.is_object()) {
+                child.cancel = caps["cancel"].is_object();
+            }
             if let Some(state) = update.get("state") {
                 child.status = state["state"]
                     .as_str()
@@ -124,6 +148,13 @@ impl Peer {
             match kind {
                 "state_update" => {
                     child.status = update["state"].as_str()?.chars().take(40).collect()
+                }
+                "config_option_update" => {
+                    summary = false;
+                    let model = update["configOptions"].as_array().into_iter().flatten()
+                        .find(|o| o["id"] == "model" || o["category"] == "model")
+                        .and_then(|o| o["currentValue"].as_str());
+                    child.model = model?.chars().take(120).collect();
                 }
                 "tool_call_update" => {
                     let tool = update["toolCallId"].as_str()?;
@@ -147,28 +178,48 @@ impl Peer {
                     if child.tools.len() > 24 {
                         child.tools.remove(0);
                     }
+                    inner = Some(update.clone());
+                }
+                k if CONVERSATION.contains(&k) => {
+                    summary = false;
+                    inner = Some(update.clone());
                 }
                 _ => return None,
             }
             source
         };
         let c = self.children.get(id)?;
-        let tools = c
-            .tools
-            .iter()
-            .map(|(_, title, status)| json!({"name":title,"status":status}))
-            .collect::<Vec<_>>();
-        Some(
-            json!({"sessionId":root,"update":{"sessionUpdate":"child_update","toolCallId":format!("child:{id}"),
-            "title":"Delegated work","children":[{"id":id,"name":self.path(id).join(" › "),"status":c.status,"tools":tools,
-                "steps":c.steps,"prompt":c.prompt,"report":c.report}]}}),
-        )
+        let mut out = vec![];
+        if summary {
+            let tools = c
+                .tools
+                .iter()
+                .map(|(_, title, status)| json!({"name":title,"status":status}))
+                .collect::<Vec<_>>();
+            out.push(json!({"sessionId":root,"update":{"sessionUpdate":"child_update","toolCallId":format!("child:{id}"),
+                "title":"Delegated work","children":[{"id":id,"name":self.path(id).join(" › "),"status":c.status,"tools":tools,
+                    "steps":c.steps,"prompt":c.prompt,"report":c.report}]}}));
+        }
+        let mut session = json!({"sessionUpdate":"child_session","childId":id,
+            "parentId":if c.parent == root { Value::Null } else { json!(c.parent) },
+            "name":c.name,"status":c.status,"source":"acp","canStop":c.cancel});
+        for (key, value) in [("description", &c.description), ("model", &c.model), ("prompt", &c.prompt), ("report", &c.report)] {
+            if !value.is_empty() {
+                session[key] = json!(value);
+            }
+        }
+        if let Some(inner) = inner {
+            session["update"] = inner;
+        }
+        out.push(json!({"sessionId":root,"update":session}));
+        Some(out)
     }
 
     pub fn address_permission(&self, root: &str, params: &mut Value) -> bool {
-        let Some(id) = params["sessionId"].as_str() else {
+        let Some(id) = params["sessionId"].as_str().map(str::to_owned) else {
             return false;
         };
+        let id = id.as_str();
         if id == root {
             return true;
         }
@@ -180,6 +231,7 @@ impl Peer {
             self.path(id).join(" › "),
             params["title"].as_str().unwrap_or("Permission requested")
         ));
+        params["_child"] = json!({"id":id,"name":self.children[id].name});
         params["sessionId"] = json!(root);
         true
     }
@@ -278,9 +330,10 @@ mod tests {
         let mut p = Peer::default();
         p.child("root", &json!({"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"kid","title":"Explore","state":{"state":"running"}}})).unwrap();
         let ask = p.child("root", &json!({"sessionId":"kid","update":{"sessionUpdate":"session_message","senderSessionId":"root","recipientSessionId":"kid","content":[{"type":"text","text":"Find the loader"}]}})).unwrap();
-        assert_eq!(ask["update"]["children"][0]["prompt"], "Find the loader");
+        assert_eq!(ask[0]["update"]["children"][0]["prompt"], "Find the loader");
+        assert_eq!(ask[1]["update"]["prompt"], "Find the loader");
         let reply = p.child("root", &json!({"sessionId":"root","update":{"sessionUpdate":"session_message","senderSessionId":"kid","recipientSessionId":"root","content":[{"type":"text","text":"It is in src/load.ts"}]}})).unwrap();
-        assert_eq!(reply["update"]["children"][0]["report"], "It is in src/load.ts");
+        assert_eq!(reply[0]["update"]["children"][0]["report"], "It is in src/load.ts");
         // a message between unknown sessions is not ours to show
         assert!(p.child("root", &json!({"sessionId":"root","update":{"sessionUpdate":"session_message","recipientSessionId":"other","content":[]}})).is_none());
     }
@@ -296,14 +349,26 @@ mod tests {
         assert!(p.child("root", &announce("second", "root")).is_none());
         let call = json!({"sessionId":"second","update":{"sessionUpdate":"tool_call_update","toolCallId":"t","title":"Test","status":"completed","content":"private"}});
         let row = p.child("root", &call).unwrap();
-        assert!(!row.to_string().contains("private"));
-        assert_eq!(row["update"]["children"][0]["name"], "first › second");
+        // the card's summary keeps only titles; the child's own view gets the call
+        assert!(!row[0].to_string().contains("private"));
+        assert_eq!(row[0]["update"]["children"][0]["name"], "first › second");
+        assert_eq!(row[1]["update"]["sessionUpdate"], "child_session");
+        assert_eq!(row[1]["update"]["parentId"], "first");
+        assert_eq!(row[1]["update"]["update"]["content"], "private");
         let idle = p.child("root",&json!({"sessionId":"second","update":{"sessionUpdate":"state_update","state":"idle"}})).unwrap();
-        assert_eq!(idle["update"]["sessionUpdate"], "child_update");
-        assert_eq!(idle["update"]["children"][0]["tools"][0]["name"], "Test");
+        assert_eq!(idle[0]["update"]["sessionUpdate"], "child_update");
+        assert_eq!(idle[0]["update"]["children"][0]["tools"][0]["name"], "Test");
+        assert_eq!(idle[1]["update"]["status"], "idle");
+        // its text streams to its own view only, never the parent's transcript
+        let text = p.child("root", &json!({"sessionId":"second","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}})).unwrap();
+        assert_eq!(text.len(), 1);
+        assert_eq!(text[0]["sessionId"], "root");
+        assert_eq!(text[0]["update"]["childId"], "second");
+        assert_eq!(text[0]["update"]["update"]["content"]["text"], "hi");
         let mut request = json!({"sessionId":"second","title":"Allow?"});
         assert!(p.address_permission("root", &mut request));
         assert_eq!(request["title"], "first › second · Allow?");
+        assert_eq!(request["_child"]["id"], "second");
         assert!(!p.address_permission("root", &mut json!({"sessionId":"other"})));
     }
 

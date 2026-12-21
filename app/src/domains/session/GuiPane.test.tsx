@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, within } from '@testing-library/react'
 import { ActionsCtx } from '../../core/context'
 import { useAppStore } from '../../core/store'
 import type { ConductorActions } from '../../app/actions'
@@ -246,8 +246,29 @@ it('nests a subagent’s calls under its task with the live step', () => {
     <GuiPane agent={agent} active changesOpen={false} toggleChanges={() => {}} />
   </ActionsCtx.Provider>)
   const summary = view.container.querySelector('.gui-subagent > summary')!
-  expect(summary.textContent).toBe('Explore checkout · 2 steps · Grep coupon')
+  expect(summary.textContent).toBe('Explore checkout · 2 steps · Grep couponOpen')
   expect(view.container.querySelectorAll('.gui-subagent .gui-subagent').length).toBe(0)
+  // the subagent opens over the thread, with its own steps
+  fireEvent.click(within(summary as HTMLElement).getByText('Open'))
+  const dialog = view.getByRole('dialog', { name: 'Subagent Explore checkout' })
+  expect(within(dialog).getAllByText('Grep coupon').length).toBeGreaterThan(0)
+  fireEvent.keyDown(dialog, { key: 'Escape' })
+  expect(view.queryByRole('dialog', { name: 'Subagent Explore checkout' })).toBeNull()
+})
+
+it('shows a delegated "think" call (Gemini) as a subagent that reports when it finishes', () => {
+  const { agent } = buildLaunch({ command: 'gemini --experimental-acp', typeId: 'gemini-acp', cwd: '/repo' }, [], 'ws')!
+  agent.acpLive = { connection: 'live', ready: true, busy: true }
+  agent.status = 'running'
+  agent.acpFeed = [
+    { id: 'u', kind: 'user', text: 'Map the auth flow' },
+    { id: 't', kind: 'tool', callId: 'g1', text: 'codebase_investigator', tool: 'think', status: 'in_progress' },
+  ]
+  useAppStore.setState({ agents: [agent] })
+  const view = render(<ActionsCtx.Provider value={{} as unknown as ConductorActions}>
+    <GuiPane agent={agent} active changesOpen={false} toggleChanges={() => {}} />
+  </ActionsCtx.Provider>)
+  expect(view.container.querySelector('.gui-subagent > summary')?.textContent).toContain('Subagent · codebase_investigator · reports when it finishes')
 })
 
 it('edits an earlier message: rewinds the agent, drops the rest, then sends', async () => {

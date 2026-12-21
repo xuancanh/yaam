@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { GuiQuestion } from '../../core/types'
-import { acpAnswerQuestion } from '../../core/native'
+import { acpAnswerQuestion, openExternal } from '../../core/native'
 import { answered, type QuestionAnswer } from './gui-question'
 import { guiError } from './acp-events'
 
@@ -29,12 +29,28 @@ export function QuestionCard({ agentId, question, onDone }: { agentId: string; q
     for (const [id, text] of Object.entries(other)) if (text.trim() && !out[id]) out[id] = text.trim()
     return out
   }
-  return <div ref={box} role="group" aria-label="Question from the agent" tabIndex={-1} style={{ ...card, outline: 'none' }}
+  const who = question.from ? question.from + ' asks' : question.server ? question.server + ' asks' : undefined
+  if (question.source === 'url') {
+    // An MCP server needs you on a web page (sign-in, consent), then says go on.
+    return <div ref={box} role="group" aria-label={(who ?? 'The agent') + ': open a link'} tabIndex={-1} style={{ ...card, outline: 'none' }}>
+      {who && <div style={{ fontSize: 11.5, color: 'var(--dim)', fontWeight: 600 }}>{who}</div>}
+      <div style={{ fontWeight: 600, fontSize: 13.5 }}>{question.message || 'Open this link to continue.'}</div>
+      <div className="mono" style={{ fontSize: 11.5, color: 'var(--mut)', overflowWrap: 'anywhere' }}>{question.url}</div>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        <button className="link-btn" style={{ fontSize: 12.5, color: 'var(--accent)' }} onClick={() => void openExternal(question.url!)}>Open link</button>
+        <span style={{ flex: 1 }} />
+        <button className="deny-btn" style={{ padding: '6px 12px', fontSize: 12.5 }} disabled={sending} onClick={() => send(null)}>Decline</button>
+        <button className="approve-btn" style={{ padding: '6px 14px', fontSize: 12.5 }} disabled={sending} onClick={() => send({})}>Done</button>
+      </div>
+    </div>
+  }
+  return <div ref={box} role="group" aria-label={who ? 'Question · ' + who : 'Question from the agent'} tabIndex={-1} style={{ ...card, outline: 'none' }}
     onKeyDown={e => {
       const f = question.fields[0]
       const pick = quick && !e.metaKey && !e.ctrlKey && !e.altKey ? f.options?.[Number(e.key) - 1] : undefined
       if (pick && !sending && !(e.target instanceof HTMLInputElement)) { e.preventDefault(); send({ [f.id]: pick.value }) }
     }}>
+    {who && <div style={{ fontSize: 11.5, color: 'var(--dim)', fontWeight: 600 }}>{who}</div>}
     {question.message && <div style={{ fontWeight: 600, fontSize: 13.5 }}>{question.message}</div>}
     {question.fields.map(f => <div key={f.id} style={{ display: 'grid', gap: 7 }}>
       <div>

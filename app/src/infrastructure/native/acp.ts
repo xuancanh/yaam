@@ -27,6 +27,8 @@ export interface AcpEvent {
   mcp?: string[]
   resumed?: boolean
   canResume?: boolean
+  /** answered: the agent settled the request itself (Codex serverRequest/resolved) */
+  resolved?: boolean
   text?: string
   optionId?: string
   sessionId?: string
@@ -48,7 +50,7 @@ export async function guiInstall(executable: string, shell: string): Promise<voi
 }
 
 /** Spawn an ACP agent for a session and run the handshake. */
-export async function acpStart(agent: string, command: string, cwd: string, shell?: string, options?: { connection: string; resume?: string; history?: boolean; codex?: boolean; mcpServers?: GuiMcpServer[]; approval?: 'safe' | 'edits' | 'full'; remote?: boolean; persist?: boolean }): Promise<void> {
+export async function acpStart(agent: string, command: string, cwd: string, shell?: string, options?: { connection: string; resume?: string; history?: boolean; codex?: boolean; mcpServers?: GuiMcpServer[]; approval?: 'safe' | 'edits' | 'full'; remote?: boolean; persist?: boolean; suggestions?: boolean }): Promise<void> {
   if (!isTauri) throw new Error('ACP sessions require the desktop app')
   await invoke('acp_start', { agent, command, cwd, shell: shell || null, ...options })
 }
@@ -124,7 +126,7 @@ export async function acpRewind(agent: string, target: string): Promise<void> {
   await invoke('acp_rewind', { agent, target })
 }
 
-export interface PastSession { id: string; title: string; updatedAt?: string | number | null; cwd?: string }
+export interface PastSession { id: string; title: string; updatedAt?: string | number | null; cwd?: string; worktree?: boolean; archived?: boolean }
 
 /** Past conversations the running agent can resume, newest first. */
 export async function acpListSessions(agent: string, cwd?: string): Promise<PastSession[]> {
@@ -134,4 +136,30 @@ export async function acpListSessions(agent: string, cwd?: string): Promise<Past
 /** Pause, resume or clear a Codex thread's goal. */
 export async function acpGoal(agent: string, action: 'pause' | 'resume' | 'clear'): Promise<void> {
   await invoke('acp_goal', { agent, action })
+}
+
+/** A subagent's earlier conversation as session updates (Codex child threads).
+ *  ACP children have none to read: their live feed is all there is. */
+export async function acpChildHistory(agent: string, child: string): Promise<unknown[]> {
+  return await invoke<unknown[]>('acp_child_history', { agent, child })
+}
+
+/** Stop one subagent: ACP session/cancel on the child, Codex turn/interrupt on its thread. */
+export async function acpChildStop(agent: string, child: string): Promise<void> {
+  await invoke('acp_child_stop', { agent, child })
+}
+
+/** Stop one background item the agent listed (ACP v2 terminal/cancel, tool_call/cancel). */
+export async function acpBackgroundStop(agent: string, target: { toolCallId?: string; terminalId?: string; sessionId?: string }): Promise<void> {
+  await invoke('acp_background_stop', { agent, ...target })
+}
+
+/** Fork the conversation; resolves to the new session (or Codex thread) id. */
+export async function acpFork(agent: string): Promise<string> {
+  return await invoke<string>('acp_fork', { agent })
+}
+
+/** Tell the agent the thread's new name, so its own session list matches. */
+export async function acpSetTitle(agent: string, title: string): Promise<void> {
+  await invoke('acp_set_title', { agent, title })
 }

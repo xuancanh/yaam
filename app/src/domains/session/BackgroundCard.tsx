@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { Agent, GuiTask } from '../../core/types'
 import { backgroundEntries } from './background-entries'
-import { acpTaskStop, readTextFile } from '../../core/native'
+import { acpBackgroundStop, acpTaskStop, readTextFile } from '../../core/native'
 import { guiError } from './acp-events'
 
 const row = { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, fontSize: 12.5, color: 'var(--text2)' } as const
@@ -10,7 +10,8 @@ const dot = (on: boolean) => ({ width: 7, height: 7, borderRadius: 4, flex: 'non
   animation: on ? 'cpulse 1.1s ease-in-out infinite' : undefined }) as const
 
 export function BackgroundCard({ agent, Card }: { agent: Agent; Card: (p: { title: string; aside?: React.ReactNode; children: React.ReactNode }) => React.ReactNode }) {
-  const entries = backgroundEntries(agent)
+  // Subagents have their own card above, where they open.
+  const entries = backgroundEntries(agent).filter(e => !e.child)
   const [open, setOpen] = useState<string>()
   const [output, setOutput] = useState('')
   if (!entries.length) return null
@@ -36,7 +37,7 @@ export function BackgroundCard({ agent, Card }: { agent: Agent; Card: (p: { titl
         {e.task.outputFile && <button className="link-btn" style={{ fontSize: 11.5, color: 'var(--accent)' }} onClick={() => void show(e.task!)}>
           {open === e.task.id ? 'Hide output' : 'Output'}</button>}
         {e.live && e.task.canStop !== false && <button className="link-btn" style={{ fontSize: 11.5, color: 'var(--red-soft)' }}
-          onClick={() => void acpTaskStop(agent.id, e.task!.id).catch(err => guiError(agent.id, err))}>Stop</button>}
+          onClick={() => void (e.task!.stop ? acpBackgroundStop(agent.id, e.task!.stop) : acpTaskStop(agent.id, e.task!.id)).catch(err => guiError(agent.id, err))}>Stop</button>}
       </div>}
       {e.task && open === e.task.id && <pre className="mono" style={{ margin: 0, fontSize: 10.5, maxHeight: 180, overflow: 'auto', whiteSpace: 'pre-wrap',
         background: 'var(--bg)', border: '1px solid var(--line)', borderRadius: 6, padding: 6, color: 'var(--text2)' }}>{output}</pre>}

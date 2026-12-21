@@ -1,4 +1,4 @@
-import { memo, useId, useLayoutEffect, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, memo, useContext, useId, useLayoutEffect, useEffect, useMemo, useRef, useState } from 'react'
 import type { AcpItem, Agent } from '../../core/types'
 import { useActions, useConductorSelector } from '../../store'
 import { guiSandboxStatus } from './sandbox'
@@ -31,6 +31,14 @@ import { failedItem, turnEndLabel, workSummary } from './gui-work'
 import { ActivityLine, EventRow, FoldedSteps, LimitMeters, PlanCard, Step } from './GuiSteps'
 import { StepCwd, liveActivity, stepDone, toolColor, tokens, withoutHeading } from './gui-steps'
 import { readThreadHistory, searchThreadHistory } from './thread-history'
+import { closeChildView, openChildView, threadChildren, useElapsed, useOpenChild } from './child-view'
+import { childRunning, childTokens } from './child-sessions'
+import { acpChildHistory, acpChildStop } from '../../core/native'
+import { applyChildHistory } from './acp-events'
+import type { GuiChild } from '../../core/types'
+
+/** Opens a subagent's conversation over the thread (set by the pane). */
+const OpenChild = createContext<((childId: string) => void) | undefined>(undefined)
 
 const row = { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } as const
 const card = { background: 'var(--panel)', border: '1px solid var(--line2)', borderRadius: 12, padding: '10px 12px' }
@@ -57,6 +65,7 @@ function UserBubble({ id, text, onEdit }: { id?: string; text: string; onEdit?: 
 }
 
 const Item = memo(function Item({ item, name, compact, onEdit }: { item: AcpItem; name: string; compact?: boolean; onEdit?: (item: AcpItem) => void }) {
+  const openChild = useContext(OpenChild)
   switch (item.kind) {
     case 'correction':
       return <>
@@ -81,11 +90,19 @@ const Item = memo(function Item({ item, name, compact, onEdit }: { item: AcpItem
         <summary style={{ cursor: 'pointer' }}><ToolTitle item={item} /> · {item.children.length === 1 ? item.children[0].name || 'Subagent' : item.children.length + ' subagents'}</summary>
         {item.children.map(child => <div key={child.id} style={{ marginTop: 6, paddingLeft: 12, borderLeft: '2px solid var(--line2)', display: 'grid', gap: 3 }}>
           <div><span style={{ color: 'var(--text2)' }}>{child.name || 'Subagent'}</span> · {child.status || 'running'}
-            {(child.steps ?? child.tools?.length ?? 0) > 0 && ' · ' + (child.steps ?? child.tools!.length) + ' step' + ((child.steps ?? child.tools!.length) === 1 ? '' : 's')}</div>
+            {(child.steps ?? child.tools?.length ?? 0) > 0 && ' · ' + (child.steps ?? child.tools!.length) + ' step' + ((child.steps ?? child.tools!.length) === 1 ? '' : 's')}
+            {openChild && <button className="link-btn" style={{ marginLeft: 8, fontSize: 12, color: 'var(--accent)' }} onClick={() => openChild(child.id)}>Open</button>}</div>
           {child.prompt && <details className="gui-step"><summary style={{ cursor: 'pointer' }}>Task</summary><div style={{ whiteSpace: 'pre-wrap', maxHeight: 160, overflow: 'auto' }}>{child.prompt}</div></details>}
           {child.tools?.map((tool, i) => <div key={i} className="mono"><span style={{ color: toolColor(tool.status) }}>●</span> {tool.name}</div>)}
           {child.report && <div className="gui-prose" style={{ ...card, color: 'var(--text2)', fontSize: 13 }}><Markdown text={child.report} /></div>}
         </div>)}
+      </details>
+      // Gemini (and OpenCode without child sessions) run a subagent as a
+      // "think" tool call that reports only when it finishes.
+      if (item.tool === 'think' && item.text && !/^(thinking|think)\b/i.test(item.text)) return <details className="gui-step gui-subagent" style={secondary} open={item.status === 'failed'}>
+        <summary style={{ cursor: 'pointer' }}><ToolTitle item={{ ...item, text: 'Subagent · ' + item.text }} />
+          {!['completed', 'failed'].includes(item.status ?? '') && <span> · reports when it finishes</span>}</summary>
+        {item.detail && <div className="gui-prose" style={{ ...card, color: 'var(--text2)', fontSize: 13, marginTop: 6 }}><Markdown text={item.detail} /></div>}
       </details>
       return <Step item={item} />
     }
@@ -150,18 +167,20 @@ function TurnEnd({ item, started, edited, onReview }: { item: AcpItem; started?:
 
 /** A subagent: its task call, with the tool calls it made folded inside and
  * its current step on the line while it runs. */
-const Subagent = memo(function Subagent({ item, steps, name }: { item: AcpItem; steps: AcpItem[]; name: string }) {
+const Subagent = memo(function Subagent({ item, steps, name, onOpen }: { item: AcpItem; steps: AcpItem[]; name: string; onOpen?: () => void }) {
   const running = !['completed', 'failed'].includes(item.status ?? '')
-  const current = running ? steps.findLast(s => !['completed', 'failed'].includes(s.status ?? '')) ?? steps.at(-1) : undefined
+  const tools = steps.filter(s => s.kind === 'tool')
+  const current = running ? tools.findLast(s => !['completed', 'failed'].includes(s.status ?? '')) ?? tools.at(-1) : undefined
   const failed = steps.filter(failedItem).length
   return <details className="gui-work gui-subagent" style={secondary}>
     <summary style={{ cursor: 'pointer' }}>
       <span style={{ display: 'inline-block', width: 7, height: 7, borderRadius: 4, marginRight: 7, verticalAlign: 'middle', background: toolColor(item.status),
         animation: running ? 'cpulse 1.1s ease-in-out infinite' : undefined }} />
       <span style={{ color: 'var(--text2)', fontWeight: 600 }}>{item.text || 'Subagent'}</span>
-      <span> · {steps.length} step{steps.length === 1 ? '' : 's'}</span>
+      <span> · {tools.length} step{tools.length === 1 ? '' : 's'}</span>
       {current && <span className="mono"> · {current.text}</span>}
       {failed > 0 && <span style={{ color: 'var(--red-soft)' }}> · {failed} failed</span>}
+      {onOpen && <button className="link-btn" style={{ marginLeft: 8, fontSize: 12, color: 'var(--accent)' }} onClick={e => { e.preventDefault(); onOpen() }}>Open</button>}
     </summary>
     <div style={{ display: 'grid', gap: 6, marginTop: 6, paddingLeft: 12, borderLeft: '2px solid var(--line2)' }}>
       {item.detail && <div style={{ whiteSpace: 'pre-wrap', maxHeight: 160, overflow: 'auto' }}>{item.detail}</div>}
@@ -171,6 +190,7 @@ const Subagent = memo(function Subagent({ item, steps, name }: { item: AcpItem; 
 })
 
 const Transcript = memo(function Transcript({ feed: all, name, busy, onReview, steps, railPlan, lastTurnFiles, onEdit }: { feed: AcpItem[]; name: string; busy: boolean; onReview?: () => void; steps: Steps; railPlan: boolean; lastTurnFiles: number; onEdit?: (item: AcpItem) => void }) {
+  const openChild = useContext(OpenChild)
   // Calls a subagent made render inside it, not in the main flow.
   const calls = new Set(all.filter(i => i.kind === 'tool').map(i => i.callId))
   const nested = new Map<string, AcpItem[]>()
@@ -195,7 +215,7 @@ const Transcript = memo(function Transcript({ feed: all, name, busy, onReview, s
       return end
     }
     const sub = nested.get(first.callId ?? '')
-    if (sub) return steps === 'hidden' ? null : <Subagent key={first.id} item={first} steps={sub} name={name} />
+    if (sub) return steps === 'hidden' ? null : <Subagent key={first.id} item={first} steps={sub} name={name} onOpen={openChild && first.callId ? () => openChild(first.callId!) : undefined} />
     if (work(first) && steps === 'hidden') return null
     if (work(first) && steps === 'all') return <FoldedSteps key={first.id} items={group} render={item => <Item key={item.id} item={item} name={name} />} />
     return group.length < 2 || !work(first)
@@ -303,10 +323,80 @@ function EarlierMessages({ id, feed, scroller, name, steps, railPlan, handle }: 
 
 /** A local coding thread in the regular Work pane. File review and a separate
  * shell stay available through the surrounding pane, including in splits. */
+/** A subagent's own conversation, over the thread: read-only, live while it
+ *  runs, with what it is, how long it has taken and a way to stop it. */
+function SubagentView({ agent, child, steps, onClose }: { agent: Agent; child: GuiChild; steps: Steps; onClose: () => void }) {
+  const running = childRunning(child)
+  const elapsed = useElapsed(child, running)
+  const [loading, setLoading] = useState(false)
+  const [stopping, setStopping] = useState(false)
+  const box = useRef<HTMLDivElement>(null)
+  const scroller = useRef<HTMLDivElement>(null)
+  const follow = useRef(true)
+  useEffect(() => { box.current?.focus() }, [child.id])
+  // A Codex child thread can be read whole; an ACP child only streams.
+  useEffect(() => {
+    if (child.source !== 'codex' || child.feed.length) return
+    let live = true
+    setLoading(true)
+    acpChildHistory(agent.id, child.id)
+      .then(updates => { if (live) applyChildHistory(agent.id, child.id, updates) })
+      .catch(() => {})
+      .finally(() => { if (live) setLoading(false) })
+    return () => { live = false }
+  }, [agent.id, child.id, child.source, child.feed.length])
+  useEffect(() => {
+    const el = scroller.current
+    if (el && follow.current) el.scrollTop = el.scrollHeight
+  }, [child.feed])
+  const tokensUsed = childTokens(child)
+  const canStop = running && (child.canStop || child.source === 'codex')
+  const stop = () => {
+    setStopping(true)
+    acpChildStop(agent.id, child.id).catch(err => guiError(agent.id, err)).finally(() => setStopping(false))
+  }
+  const meta = [child.role, child.model, child.description && child.description !== child.role ? child.description : undefined].filter(Boolean).join(' · ')
+  const reported = child.report && !child.feed.some(i => i.kind === 'assistant' && i.text.trim() === child.report!.trim())
+  return <div ref={box} role="dialog" aria-label={'Subagent ' + child.name} tabIndex={-1} className="gui-child-view"
+    onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); onClose() } }}
+    style={{ position: 'absolute', inset: 0, zIndex: 7, display: 'flex', flexDirection: 'column', background: 'var(--gui-bg, var(--bg))', outline: 'none' }}>
+    <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px clamp(12px, 3%, 30px)', borderBottom: '1px solid var(--line)', background: 'var(--panel)' }}>
+      <button className="icon-btn" aria-label="Back to the thread" title="Back to the thread (Esc)" onClick={onClose} style={{ width: 26, height: 26, borderRadius: 7, flex: 'none' }}>
+        <Icon size={14} stroke={2} paths={['M15 6l-6 6 6 6']} />
+      </button>
+      <span style={{ width: 8, height: 8, borderRadius: 4, flex: 'none', background: child.status === 'failed' ? 'var(--red-soft)' : running ? 'var(--accent)' : 'var(--green)',
+        animation: running ? 'cpulse 1.1s ease-in-out infinite' : undefined }} />
+      <div style={{ minWidth: 0, flex: 1 }}>
+        <div style={{ fontWeight: 600, fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{child.name}</div>
+        <div style={{ ...secondary, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {[meta || 'Subagent', child.status, elapsed, tokensUsed ? tokens(tokensUsed) + ' tokens' : undefined].filter(Boolean).join(' · ')}
+        </div>
+      </div>
+      {canStop && <button className="deny-btn" style={button} disabled={stopping} onClick={stop}>{stopping ? 'Stopping…' : 'Stop'}</button>}
+    </div>
+    <div ref={scroller} onScroll={e => { const el = e.currentTarget; follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 50 }}
+      style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '16px clamp(12px, 3%, 30px)' }}>
+      <div className="selectable" style={{ ...column, display: 'flex', flexDirection: 'column', gap: 14, fontSize: 'var(--gui-size)', fontFamily: 'var(--gui-font)', lineHeight: 1.65 }}>
+        {child.prompt && !child.feed.some(i => i.kind === 'user') && <details className="gui-step" style={secondary} open={!child.feed.length}>
+          <summary style={{ cursor: 'pointer' }}>Task from {agent.name}</summary>
+          <div style={{ whiteSpace: 'pre-wrap', marginTop: 6, color: 'var(--text2)' }}>{child.prompt}</div>
+        </details>}
+        <StepCwd.Provider value={agent.cwd ?? ''}>
+          <Transcript feed={child.feed} name={child.name} busy={running} steps={steps === 'hidden' ? 'summary' : steps} railPlan={false} lastTurnFiles={0} />
+        </StepCwd.Provider>
+        {reported && <div className="gui-prose" aria-label={child.name + ' report'} style={{ ...card, color: 'var(--text2)' }}><Markdown text={child.report!} /></div>}
+        {!child.feed.length && !reported && <div role="status" style={{ ...secondary, textAlign: 'center' }}>
+          {loading ? 'Loading its conversation…' : running ? 'Waiting for its first step…' : 'Nothing to show from this subagent.'}
+        </div>}
+      </div>
+    </div>
+  </div>
+}
+
 export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, openShell }: {
   agent: Agent; active: boolean; toggleChanges: () => void; changesOpen: boolean; openShell?: () => void
 }) {
-  const { sendPrompt, updateSettings, newThread, sideThread, resume } = useActions()
+  const { sendPrompt, updateSettings, newThread, sideThread, resume, forkThread } = useActions()
   const steps = useConductorSelector(s => s.settings.guiSteps) ?? 'summary'
   const look = useGuiLook()
   const rail = useConductorSelector(s => s.settings.guiRail) ?? true
@@ -482,10 +572,22 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
     { name: 'new', description: 'New thread with this agent in this folder', run: () => { newThread(agent.worktree?.base ?? agent.cwd, agent.typeId) } },
     { name: 'resume', description: 'Continue one of this agent’s past conversations here', run: () => setPast(true) },
     { name: 'side', description: 'Ask a side question in a new thread beside this one', run: () => { sideThread(id) } },
+    ...(ready ? [{ name: 'fork', description: 'Copy this conversation into a new thread beside it', run: () => { void forkThread(id) } }] : []),
     { name: 'diff', description: changesOpen ? 'Hide the changes panel' : 'Review the changes in this folder', run: toggleChanges },
     ...(settings.length ? [{ name: 'model', description: 'Change the model or mode', run: () => document.getElementById(id + '-setting-0')?.focus() }] : []),
   ]
   const [away, setAway] = useState(false)
+  const openId = useOpenChild(id)
+  const children = useMemo(() => threadChildren(agent), [agent])
+  const openChild = useMemo(() => (childId: string) => {
+    // A Codex child a step names, before any update of its own: start it from the step.
+    if (!threadChildren(useAppStore.getState().agents.find(a => a.id === id) ?? agent)[childId]) {
+      const named = (agent.acpFeed ?? []).flatMap(i => i.children ?? []).find(c => c.id === childId)
+      applyChildHistory(id, childId, [], { name: named?.name || 'Subagent', status: named?.status || 'completed', source: agent.typeId === 'codex-app-server' ? 'codex' : 'acp' })
+    }
+    openChildView(id, childId)
+  }, [id, agent])
+  const shownChild = openId ? children[openId] : undefined
   return (
     <div {...guiSurfaceProps(agent.paneTheme ? { ...look, theme: agent.paneTheme } : look)} role="region" aria-label={agent.name + ' in ' + agent.cwd}
       onKeyDown={e => {
@@ -494,6 +596,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
       }}>
     <div style={{ position: 'relative', display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: 0, flex: 1, overflowWrap: 'anywhere' }}>
       {past && <PastConversations agent={agent} onClose={() => { setPast(false); text.current?.focus() }} />}
+      {shownChild && <OpenChild.Provider value={openChild}><SubagentView agent={agent} child={shownChild} steps={steps} onClose={() => { closeChildView(id); text.current?.focus() }} /></OpenChild.Provider>}
       {finding && <ThreadFind root={scroller} onClose={() => { setFinding(false); text.current?.focus() }} earlier={agent.acpHistoryClipped ? {
         search: async query => {
           const from = earlier.current?.loadedFrom()
@@ -512,7 +615,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
             <div style={{ ...secondary, marginTop: 4 }}>{agent.name} in {agent.cwd?.split('/').filter(Boolean).at(-1) ?? agent.cwd}</div>
           </div>}
           {agent.acpHistoryClipped && <EarlierMessages key={id + ':' + (agent.cliSessionId ?? '')} id={id} feed={feed} scroller={scroller} name={agent.name} steps={steps} railPlan={rail} handle={earlier} />}
-          <StepCwd.Provider value={agent.cwd ?? ''}><Transcript feed={feed} name={agent.name} busy={busy} onReview={reviewTurn} steps={steps} railPlan={rail} onEdit={startEdit} lastTurnFiles={agent.acpTurnDiff?.files ?? 0} /></StepCwd.Provider>
+          <OpenChild.Provider value={openChild}><StepCwd.Provider value={agent.cwd ?? ''}><Transcript feed={feed} name={agent.name} busy={busy} onReview={reviewTurn} steps={steps} railPlan={rail} onEdit={startEdit} lastTurnFiles={agent.acpTurnDiff?.files ?? 0} /></StepCwd.Provider></OpenChild.Provider>
           {boot && <>
             <UserBubble text={boot} />
             <span role="status" style={{ ...secondary, color: 'var(--accent)' }}>Starting {agent.name}…</span>
@@ -562,6 +665,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
               }}
               style={{ ...card, borderColor: 'var(--accent-border)', outline: 'none' }}>
               <div id={requestDescription}>
+                {decision.from && <div style={{ ...secondary, fontWeight: 600, marginBottom: 2 }}>From {decision.from}</div>}
                 <div role="alert" style={{ fontWeight: 600, fontSize: 13.5 }}>
                   {decision.question}{pending.length > 1 && <span style={{ ...secondary, fontWeight: 400 }}> · 1 of {pending.length}</span>}
                 </div>
@@ -612,7 +716,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
                     })
                   }}>
                   {!option.options.some(o => o.value === option.current) && <option value={option.current}>{option.current || 'Default'}</option>}
-                  {option.options.map(o => <option key={o.value} value={o.value}>{option.boolean ? option.label + ' ' + o.name.toLowerCase() : o.name}</option>)}
+                  {option.options.map(o => <option key={o.value} value={o.value}>{option.boolean ? option.label + ' ' + o.name.toLowerCase() : o.name + (o.recommended ? ' · Recommended' : '')}</option>)}
                 </select>)}
                 {decision && <button className="open-btn" style={button} onClick={() => permission.current?.focus()}>Review request ↑</button>}
                 {state && <span role="status" style={{ ...secondary, whiteSpace: 'nowrap' }}>{state}</span>}
@@ -649,7 +753,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
     </div>
     {preview && <PreviewPanel id={id} url={preview} />}
     {rail
-      ? <ThreadRail agent={agent} onPast={() => setPast(true)} onSide={() => sideThread(id)} onReview={() => { if (!changesOpen) toggleChanges() }} onReviewTurn={reviewTurn} onHide={() => updateSettings({ guiRail: false })} />
+      ? <ThreadRail agent={agent} onPast={() => setPast(true)} onSide={() => sideThread(id)} onFork={() => void forkThread(id)} onReview={() => { if (!changesOpen) toggleChanges() }} onReviewTurn={reviewTurn} onHide={() => updateSettings({ guiRail: false })} />
       : <button className="icon-btn gui-rail-toggle" aria-label="Show session details" title="Show session details"
           onClick={() => updateSettings({ guiRail: true })}
           style={{ position: 'absolute', top: 8, right: 10, width: 26, height: 26, borderRadius: 7 }}>

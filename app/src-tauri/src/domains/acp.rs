@@ -62,7 +62,9 @@ struct AcpHandle {
     turn: Option<i64>,
     cancelling: bool,
     initialized: bool,
-    permissions: HashMap<i64, (Value, Vec<String>)>,
+    /// Open approvals: our token -> (the agent's request id, its option ids,
+    /// and for a Codex permissions request what it asked for).
+    permissions: HashMap<i64, (Value, Vec<String>, Option<Value>)>,
     /// Open questions (ACP form elicitations, Codex request_user_input):
     /// our token -> (the agent's request id, from Codex).
     questions: HashMap<i64, (Value, bool)>,
@@ -84,6 +86,10 @@ struct AcpHandle {
     history: bool,
     /// ACP `session/load` replays history before it answers; held until then.
     replay: Vec<Value>,
+    /// The thread's working directory, for requests that need it (fork).
+    cwd: String,
+    /// Asked the agent to predict the next prompt.
+    suggestions: bool,
 }
 
 /// Updates kept from one history replay; older ones are dropped.
@@ -112,9 +118,20 @@ fn rpc(method: &str, id: Option<i64>, params: serde_json::Value) -> String {
 }
 
 /// Extensions YAAM renders. `asyncTasks` makes Claude Code report its
-/// background shells and tasks so the session rail can list and stop them.
-fn client_capabilities() -> Value {
-    json!({"elicitation":{"form":{}},"_meta":{"jetbrains":{"air":{"version":1,"capabilities":["asyncTasks","backgroundSubagents","sessionRewind"]}}}})
+/// background shells and tasks so the session rail can list and stop them;
+/// `sessionFailure` sends failures as structured notices, `recommendedValue`
+/// marks the recommended model and effort, `sessionIndex` adds row details
+/// (worktree, archived, model) to the past-conversation list. OpenCode sends
+/// its subagents as child sessions when asked. `suggestions` asks Claude to
+/// predict the next prompt (one small request per turn).
+fn client_capabilities(suggestions: bool) -> Value {
+    let mut caps = json!({"elicitation":{"form":{}},"_meta":{
+        "jetbrains":{"air":{"version":1,"capabilities":["asyncTasks","backgroundSubagents","sessionRewind","sessionFailure","recommendedValue","sessionIndex"]}},
+        "opencode/child-session-updates":true}});
+    if suggestions {
+        caps["session"] = json!({"promptSuggestions":{}});
+    }
+    caps
 }
 
 /// Account and agent-specific messages outside `session/update`, as the
@@ -140,6 +157,26 @@ fn extension_update(method: &str, p: &Value) -> Option<Value> {
                 .collect();
             json!({"sessionUpdate":"quota_update","meters":meters})
         }
+        // OpenCode's subagents, when the client opts in to child sessions.
+        "opencode/session/child_update" | "_opencode/session/child_update" => {
+            let child = p["childSessionId"].as_str().filter(|c| !c.is_empty() && c.len() <= 512)?;
+            let parent = p["parentSessionId"].as_str().filter(|s| *s != p["rootSessionId"].as_str().unwrap_or_default());
+            let mut out = json!({"sessionUpdate":"child_session","childId":child,"parentId":parent,"source":"opencode"});
+            if let Some(title) = p["title"].as_str().filter(|t| !t.is_empty()) {
+                out["name"] = json!(title.chars().take(120).collect::<String>());
+            }
+            match p["type"].as_str()? {
+                "update" => out["update"] = p["update"].clone(),
+                "status" => {
+                    out["status"] = json!(match p["status"].as_str()? { "created" => "pending", other => other });
+                    if let Some(message) = p["error"]["message"].as_str() {
+                        out["report"] = json!(message.chars().take(2000).collect::<String>());
+                    }
+                }
+                _ => return None,
+            }
+            out
+        }
         "_kiro.dev/metadata" => {
             let pct = p["contextUsagePercentage"].as_f64()?;
             json!({"sessionUpdate":"usage_update","used":(pct * 10.0).round() as i64,"size":1000})
@@ -160,17 +197,32 @@ fn extension_update(method: &str, p: &Value) -> Option<Value> {
     })
 }
 
-fn initialize_line() -> String {
+/// Claude's structured session failure (`sessionFailure`) as a notice that
+/// says what went wrong and what would recover it.
+fn failure_notice(update: &Value) -> Option<Value> {
+    if update["sessionUpdate"] != "session_info_update" {
+        return None;
+    }
+    let f = &update["_meta"]["jetbrains"]["air"]["sessionFailure"];
+    let title = f["title"].as_str().filter(|t| !t.is_empty())?;
+    let detail = [f["details"].as_str(), f["reason"].as_str()].into_iter().flatten().collect::<Vec<_>>().join("\n");
+    let severity = if matches!(f["severity"].as_str(), Some("info" | "advisory")) { "info" } else { "warning" };
+    let actions: Vec<Value> = f["actions"].as_array().into_iter().flatten().filter(|a| a.is_string()).take(4).cloned().collect();
+    Some(json!({"sessionUpdate":"notice","severity":severity,"title":title.chars().take(300).collect::<String>(),
+        "description":detail.chars().take(2000).collect::<String>(),"actions":actions}))
+}
+
+fn initialize_line(suggestions: bool) -> String {
     let info = json!({"name":"yaam","version":env!("CARGO_PKG_VERSION")});
     rpc(
         "initialize",
         Some(ID_INITIALIZE),
         json!({"protocolVersion":2,
-        "capabilities":client_capabilities(), "info":info, "clientCapabilities":client_capabilities(), "clientInfo":info}),
+        "capabilities":client_capabilities(suggestions), "info":info, "clientCapabilities":client_capabilities(suggestions), "clientInfo":info}),
     )
 }
 
-fn v1_initialize() -> String {
+fn v1_initialize(suggestions: bool) -> String {
     // no fs/terminal capabilities: the agent must fall back to its own file
     // and process access, so nothing needs implementing client-side yet
     rpc(
@@ -178,7 +230,7 @@ fn v1_initialize() -> String {
         Some(ID_V1_INITIALIZE),
         serde_json::json!({
             "protocolVersion": 1,
-            "clientCapabilities": client_capabilities(),
+            "clientCapabilities": client_capabilities(suggestions),
             "clientInfo": { "name": "yaam", "version": env!("CARGO_PKG_VERSION") }
         }),
     )
@@ -408,7 +460,7 @@ fn reader_loop(
                     ..
                 } if !fallback && e["code"] == -32602 => {
                     fallback = true;
-                    let _ = writer.send(v1_initialize());
+                    let _ = writer.send(v1_initialize(handle.suggestions));
                     continue;
                 }
                 Inbound::Response {
@@ -513,6 +565,18 @@ fn reader_loop(
                     emit(&handle.connection, json!({"kind":"update","params":{"sessionId":sid,"update":{"sessionUpdate":"goal_update","goal":goal}}}));
                     continue;
                 }
+                // An approval or question settled without us (auto-review, interrupt).
+                Inbound::Notification { method, params } if method == "serverRequest/resolved" => {
+                    let native = &params["requestId"];
+                    let mut gone: Vec<i64> = handle.permissions.iter().filter(|(_, p)| p.0 == *native).map(|(k, _)| *k).collect();
+                    gone.extend(handle.questions.iter().filter(|(_, (n, _))| n == native).map(|(k, _)| *k));
+                    for request in gone {
+                        handle.permissions.remove(&request);
+                        handle.questions.remove(&request);
+                        emit(&handle.connection, json!({"kind":"answered","requestId":request,"resolved":true}));
+                    }
+                    continue;
+                }
                 Inbound::Notification { method, params } => {
                     // A turn Codex starts on its own (an active goal) becomes a
                     // tracked turn, so its work shows and its end is reported.
@@ -523,16 +587,42 @@ fn reader_loop(
                     }
                     peer.notification(&method, &params, sid, handle.turn)
                 }
-                Inbound::Request { id, method, params } if method == "item/tool/requestUserInput" && params["threadId"] == sid => {
+                Inbound::Request { id, method, mut params } if method == "item/tool/requestUserInput"
+                    && (params["threadId"] == sid || params["threadId"].as_str().is_some_and(|t| peer.children.contains_key(t))) =>
+                {
+                    if let Some(name) = params["threadId"].as_str().filter(|t| *t != sid).and_then(|t| peer.child_name(t)) {
+                        params["_child"] = json!({"id":params["threadId"],"name":name});
+                    }
                     let request = token();
                     handle.questions.insert(request, (id, true));
                     emit(&handle.connection, json!({"kind":"question","requestId":request,"source":"codex","params":params}));
                     continue;
                 }
+                // An MCP server asks you something: a form, or a page to open (sign-in).
+                Inbound::Request { id, method, params } if method == "mcpServer/elicitation/request"
+                    && (params["threadId"] == sid || params["threadId"].as_str().is_some_and(|t| peer.children.contains_key(t))) =>
+                {
+                    let Some((source, mut question)) = codex::elicitation(&params) else {
+                        let _ = writer.send(json!({"jsonrpc":"2.0","id":id,"result":{"action":"decline","content":null}}).to_string());
+                        continue;
+                    };
+                    if let Some(name) = params["threadId"].as_str().filter(|t| *t != sid).and_then(|t| peer.child_name(t)) {
+                        question["_child"] = json!({"id":params["threadId"],"name":name});
+                    }
+                    let request = token();
+                    handle.questions.insert(request, (id, false));
+                    emit(&handle.connection, json!({"kind":"question","requestId":request,"source":source,"params":question}));
+                    continue;
+                }
                 Inbound::Request { id, method, params } => {
-                    match codex::approval(&method, &params, sid).filter(|_| {
-                        handle.turn.is_some() && peer.turn.as_deref() == params["turnId"].as_str()
-                    }) {
+                    // The root's approvals belong to its running turn; a
+                    // subagent's to whatever its thread is doing.
+                    let current = match params["threadId"].as_str() {
+                        Some(t) if t == sid => handle.turn.is_some() && peer.turn.as_deref() == params["turnId"].as_str(),
+                        Some(t) => peer.children.contains_key(t),
+                        None => false,
+                    };
+                    match peer.approval(&method, &params, sid).filter(|_| current) {
                         Some(approval) => Inbound::Request {
                             id,
                             method: "session/request_permission".into(),
@@ -555,11 +645,13 @@ fn reader_loop(
             if let Inbound::Notification { method, params } = &incoming {
                 let sid = handle.session_id.as_deref().or(handle.resume.as_deref());
                 if let Some(sid) = sid.filter(|_| method == "session/update") {
-                    if let Some(update) = peer.child(sid, params) {
-                        if handle.session_id.is_some() {
-                            emit(&handle.connection, json!({"kind":"update","params":update}));
-                        } else if peer.buffered.len() < 128 {
-                            peer.buffered.push(update);
+                    if let Some(updates) = peer.child(sid, params) {
+                        for update in updates {
+                            if handle.session_id.is_some() {
+                                emit(&handle.connection, json!({"kind":"update","params":update}));
+                            } else if peer.buffered.len() < 128 {
+                                peer.buffered.push(update);
+                            }
                         }
                         continue;
                     }
@@ -604,6 +696,15 @@ fn reader_loop(
                     let state = &params["update"];
                     // Background shells, tool calls and subagents still running.
                     if let Some(items) = state.get("background").filter(|b| b.is_array()) {
+                        // v2 stops a listed terminal or tool call (`terminal/cancel`,
+                        // `tool_call/cancel`) and a subagent (`session/cancel`).
+                        let items: Vec<Value> = items.as_array().into_iter().flatten().map(|item| {
+                            let mut item = item.clone();
+                            if matches!(item["type"].as_str(), Some("terminal" | "tool_call" | "subagent")) {
+                                item["cancel"] = json!(true);
+                            }
+                            item
+                        }).collect();
                         emit(&handle.connection, json!({"kind":"update","params":{"sessionId":params["sessionId"],
                             "update":{"sessionUpdate":"background_update","background":items}}}));
                     }
@@ -649,7 +750,7 @@ fn reader_loop(
                     let expired = handle
                         .permissions
                         .iter()
-                        .find(|(_, (native, _))| *native == params["id"])
+                        .find(|(_, (native, ..))| *native == params["id"])
                         .map(|(n, _)| *n);
                     if let Some(request) = expired {
                         handle.permissions.remove(&request);
@@ -890,7 +991,7 @@ fn reader_loop(
                 if handle
                     .permissions
                     .values()
-                    .any(|(existing, _)| existing == &id)
+                    .any(|(existing, ..)| existing == &id)
                 {
                     continue;
                 }
@@ -903,6 +1004,7 @@ fn reader_loop(
                 if let Some(tool) = params.get_mut("toolCall") {
                     approval_inputs.enrich(tool);
                 }
+                let grant = params.as_object_mut().and_then(|o| o.remove("_grant"));
                 let request = token();
                 let options = params["options"]
                     .as_array()
@@ -910,7 +1012,7 @@ fn reader_loop(
                     .flatten()
                     .filter_map(|o| o["optionId"].as_str().map(str::to_owned))
                     .collect();
-                handle.permissions.insert(request, (id, options));
+                handle.permissions.insert(request, (id, options, grant));
                 if handle.session_id.is_none() {
                     deferred.push((request, params));
                 } else {
@@ -938,6 +1040,9 @@ fn reader_loop(
                 } else if params["sessionId"].as_str() == handle.session_id.as_deref() {
                     if handle.turn.is_some() && handle.v2.is_none() && handle.codex.is_none() {
                         approval_inputs.update(&params["update"]);
+                    }
+                    if let Some(notice) = failure_notice(&params["update"]) {
+                        emit(&handle.connection, json!({"kind":"update","params":{"sessionId":params["sessionId"],"update":notice}}));
                     }
                     emit(&handle.connection, json!({"kind":"update","params":params}));
                 }
@@ -1181,7 +1286,13 @@ fn past_sessions(result: &Value, codex: bool) -> Vec<Value> {
                 .or(r["title"].as_str())
                 .or(r["preview"].as_str())
                 .unwrap_or("Untitled");
-            Some(json!({"id":id,"title":title.chars().take(200).collect::<String>(),"updatedAt":r["updatedAt"],"cwd":r["cwd"]}))
+            let mut row = json!({"id":id,"title":title.chars().take(200).collect::<String>(),"updatedAt":r["updatedAt"],"cwd":r["cwd"]});
+            // Claude's session index adds row details under `_meta.jetbrains.air`.
+            let air = &r["_meta"]["jetbrains"]["air"];
+            if air["agentWorktree"] == true { row["worktree"] = json!(true); }
+            if air["archived"] == true { row["archived"] = json!(true); }
+            if let Some(model) = air["model"].as_str() { row["model"] = json!(model); }
+            Some(row)
         })
         .take(100)
         .collect()
@@ -1200,6 +1311,154 @@ pub fn acp_goal(state: State<AcpManager>, agent: String, action: String) -> Resu
     }
     let sid = handle.session_id.as_deref().ok_or("The agent is still starting")?;
     let line = codex::goal_request(token(), sid, &action).ok_or("Expected pause, resume or clear")?;
+    handle.writer.send(line).map_err(|_| "acp writer closed".to_string())
+}
+
+/// Send one request to the thread's agent and wait for its answer.
+async fn ask(
+    state: &State<'_, AcpManager>,
+    agent: &str,
+    build: impl FnOnce(&mut AcpHandle, i64) -> Result<String, String>,
+) -> Result<Value, String> {
+    let reply = {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "acp lock poisoned".to_string())?;
+        let handle = sessions.get_mut(agent).ok_or("no acp session")?;
+        if handle.session_id.is_none() {
+            return Err("The agent is still starting.".into());
+        }
+        let id = token();
+        let line = build(handle, id)?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        handle.waiters.insert(id, tx);
+        handle.writer.send(line).map_err(|_| "acp writer closed".to_string())?;
+        rx
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), reply)
+        .await
+        .map_err(|_| "The agent did not answer".to_string())?
+        .map_err(|_| "The agent closed".to_string())?
+        .map_err(|e| if e["code"] == -32601 { "This agent does not support that.".to_string() } else { e["message"].as_str().unwrap_or("The agent refused").to_string() })
+}
+
+/// A subagent's past conversation, as session updates for its own view.
+/// Codex keeps each subagent as a thread it can read back; ACP agents stream
+/// a child's conversation only while it runs (or in a replay).
+#[tauri::command]
+pub async fn acp_child_history(state: State<'_, AcpManager>, agent: String, child: String) -> Result<Vec<Value>, String> {
+    let result = ask(&state, &agent, |handle, id| {
+        let peer = handle.codex.as_ref().ok_or("history not available")?;
+        if !peer.children.contains_key(&child) {
+            return Err("Unknown subagent".into());
+        }
+        Ok(rpc("thread/read", Some(id), json!({"threadId":child,"includeTurns":true})))
+    })
+    .await?;
+    Ok(codex::history(&result))
+}
+
+/// Stop one subagent: ACP cancels its child session, Codex interrupts the
+/// subagent thread's turn. The parent keeps working.
+#[tauri::command]
+pub fn acp_child_stop(state: State<AcpManager>, agent: String, child: String) -> Result<(), String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "acp lock poisoned".to_string())?;
+    let handle = sessions.get(&agent).ok_or("no acp session")?;
+    let line = if let Some(peer) = &handle.codex {
+        let turn = peer.child_turn(&child).ok_or("This subagent is not running.")?;
+        rpc("turn/interrupt", Some(token()), json!({"threadId":child,"turnId":turn}))
+    } else if handle.v2.as_ref().is_some_and(|p| p.is_child(&child)) {
+        rpc("session/cancel", None, json!({"sessionId":child}))
+    } else {
+        return Err("Unknown subagent".into());
+    };
+    handle.writer.send(line).map_err(|_| "acp writer closed".to_string())
+}
+
+/// Stop one background shell, tool call or subagent the agent listed as
+/// still running (ACP v2 `terminal/cancel`, `tool_call/cancel`).
+#[tauri::command]
+pub async fn acp_background_stop(
+    state: State<'_, AcpManager>,
+    agent: String,
+    tool_call_id: Option<String>,
+    terminal_id: Option<String>,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    if let Some(child) = session_id {
+        return acp_child_stop(state, agent, child);
+    }
+    ask(&state, &agent, |handle, id| {
+        if handle.v2.is_none() {
+            return Err("This agent cannot stop background work from here.".into());
+        }
+        let sid = handle.session_id.clone().unwrap_or_default();
+        Ok(match (tool_call_id, terminal_id) {
+            (Some(call), _) => rpc("tool_call/cancel", Some(id), json!({"sessionId":sid,"toolCallId":call})),
+            (None, Some(terminal)) => rpc("terminal/cancel", Some(id), json!({"sessionId":sid,"terminalId":terminal})),
+            _ => return Err("Expected a tool call or a terminal".into()),
+        })
+    })
+    .await
+    .map(|_| ())
+}
+
+/// Copy the conversation into a new one and return its id; a new thread
+/// resumes it. The copy is closed here so only that thread runs it.
+#[tauri::command]
+pub async fn acp_fork(state: State<'_, AcpManager>, agent: String) -> Result<String, String> {
+    let mut codex = false;
+    let result = ask(&state, &agent, |handle, id| {
+        let sid = handle.session_id.clone().unwrap_or_default();
+        codex = handle.codex.is_some();
+        Ok(if codex {
+            rpc("thread/fork", Some(id), json!({"threadId":sid}))
+        } else {
+            rpc("session/fork", Some(id), json!({"sessionId":sid,"cwd":handle.cwd,"mcpServers":[]}))
+        })
+    })
+    .await
+    .map_err(|e| if e.contains("does not support") { "This agent cannot fork conversations.".into() } else { e })?;
+    let fork = if codex { result["thread"]["id"].as_str() } else { result["sessionId"].as_str() }
+        .ok_or("The agent did not return the new conversation")?
+        .to_owned();
+    if let Ok(sessions) = state.sessions.lock() {
+        if let Some(handle) = sessions.get(&agent) {
+            let line = if codex {
+                rpc("thread/unsubscribe", Some(token()), json!({"threadId":fork}))
+            } else {
+                rpc("session/close", Some(token()), json!({"sessionId":fork}))
+            };
+            let _ = handle.writer.send(line);
+        }
+    }
+    Ok(fork)
+}
+
+/// Keep the agent's own name for the conversation in step with the thread's.
+#[tauri::command]
+pub fn acp_set_title(state: State<AcpManager>, agent: String, title: String) -> Result<(), String> {
+    let title: String = title.trim().chars().take(200).collect();
+    if title.is_empty() {
+        return Err("Expected a title".into());
+    }
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "acp lock poisoned".to_string())?;
+    let handle = sessions.get(&agent).ok_or("no acp session")?;
+    let sid = handle.session_id.as_deref().ok_or("The agent is still starting")?;
+    let line = if handle.codex.is_some() {
+        rpc("thread/name/set", Some(token()), json!({"threadId":sid,"name":title}))
+    } else if handle.v2.is_some() {
+        rpc("session/set_title", Some(token()), json!({"sessionId":sid,"title":title}))
+    } else {
+        rpc("_session/rename", Some(token()), json!({"sessionId":sid,"title":title}))
+    };
     handle.writer.send(line).map_err(|_| "acp writer closed".to_string())
 }
 
@@ -1248,6 +1507,7 @@ pub fn acp_start(
     remote: Option<bool>,
     history: Option<bool>,
     persist: Option<bool>,
+    suggestions: Option<bool>,
 ) -> Result<(), String> {
     let approval = approval.filter(|a| matches!(a.as_str(), "safe" | "edits" | "full"));
     // An agent on another machine (over ssh): `cwd` is its folder there, so
@@ -1355,6 +1615,8 @@ pub fn acp_start(
     let child = Arc::new(Mutex::new(child));
     let stopped = Arc::new(AtomicBool::new(false));
     let handle = AcpHandle {
+        cwd: cwd.clone(),
+        suggestions: suggestions.unwrap_or(true),
         stopped: stopped.clone(),
         connection: connection.clone(),
         closing: None,
@@ -1393,7 +1655,7 @@ pub fn acp_start(
     let _ = tx.send(if codex {
         codex::initialize()
     } else {
-        initialize_line()
+        initialize_line(suggestions.unwrap_or(true))
     });
     {
         let app = app.clone();
@@ -1880,10 +2142,12 @@ pub fn acp_cancel(
     for (_, (id, codex)) in handle.questions.drain() {
         let _ = handle.writer.send(question_reply(&id, codex, None));
     }
-    for (_, (id, _)) in handle.permissions.drain() {
-        let _ = handle
-            .writer
-            .send(cancel_decision(&id, handle.codex.is_some()));
+    for (_, (id, _, grant)) in handle.permissions.drain() {
+        let line = match grant {
+            Some(_) => json!({"jsonrpc":"2.0","id":id,"result":{"permissions":{},"scope":"turn"}}).to_string(),
+            None => cancel_decision(&id, handle.codex.is_some()),
+        };
+        let _ = handle.writer.send(line);
     }
     emit_event(
         &app,
@@ -1937,18 +2201,25 @@ pub async fn acp_respond_permission(
 // cannot race the first, even while the agent's stdin is backpressured.
 fn queue_decision(
     writer: &Writer,
-    permissions: &mut HashMap<i64, (Value, Vec<String>)>,
+    permissions: &mut HashMap<i64, (Value, Vec<String>, Option<Value>)>,
     codex: bool,
     request_id: i64,
     option_id: Option<&str>,
 ) -> Result<tokio::sync::oneshot::Receiver<Result<(), String>>, String> {
-    let (native_id, options) = permissions
+    let (native_id, options, grant) = permissions
         .get(&request_id)
         .ok_or("Permission request expired")?;
     if option_id.is_some_and(|o| !options.iter().any(|v| v == o)) {
         return Err("Unknown decision".into());
     }
-    let outcome = if codex {
+    let outcome = if let (true, Some(asked)) = (codex, grant) {
+        // Codex permissions: grant what it asked for, for the turn or the
+        // conversation; declining grants nothing.
+        match option_id {
+            Some(scope @ ("turn" | "session")) => json!({"permissions":asked,"scope":scope}),
+            _ => json!({"permissions":{},"scope":"turn"}),
+        }
+    } else if codex {
         json!({"decision":option_id.unwrap_or("cancel")})
     } else {
         match option_id {
@@ -2136,7 +2407,7 @@ mod tests {
     async fn decision_is_exclusive_and_waits_for_flush() {
         let (tx, rx) = std::sync::mpsc::channel();
         let writer = Writer(tx);
-        let mut pending = HashMap::from([(1, (json!("remote"), vec!["once".to_string()]))]);
+        let mut pending = HashMap::from([(1, (json!("remote"), vec!["once".to_string()], None))]);
         assert!(queue_decision(&writer, &mut pending, false, 1, Some("always")).is_err());
         let mut ack = queue_decision(&writer, &mut pending, false, 1, Some("once")).unwrap();
         assert!(queue_decision(&writer, &mut pending, false, 1, None).is_err());
@@ -2185,11 +2456,11 @@ mod tests {
 
     #[test]
     fn handshake_prefers_v2_and_retains_a_strict_v1_fallback() {
-        let init: serde_json::Value = serde_json::from_str(&initialize_line()).unwrap();
+        let init: serde_json::Value = serde_json::from_str(&initialize_line(true)).unwrap();
         assert_eq!(init["method"], "initialize");
         assert_eq!(init["params"]["protocolVersion"], 2);
         assert_eq!(init["params"]["info"]["name"], "yaam");
-        let old: Value = serde_json::from_str(&v1_initialize()).unwrap();
+        let old: Value = serde_json::from_str(&v1_initialize(true)).unwrap();
         assert_eq!(old["params"]["protocolVersion"], 1);
         assert_eq!(old["id"], -2);
         assert_eq!(init["id"], 0);
@@ -2303,4 +2574,35 @@ mod context_tests {
         assert!(peer.configure("effort", "high").is_err());
         assert_eq!(peer.config()["configOptions"][1]["currentValue"], "low");
     }
+    #[test]
+    fn opencode_children_failures_and_index_rows_are_read() {
+        let child = extension_update("opencode/session/child_update", &json!({"rootSessionId":"r","childSessionId":"c","parentSessionId":"r","depth":1,"title":"explore","type":"update","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}})).unwrap();
+        assert_eq!(child["sessionUpdate"], "child_session");
+        assert_eq!(child["parentId"], Value::Null);
+        assert_eq!(child["update"]["content"]["text"], "hi");
+        let done = extension_update("_opencode/session/child_update", &json!({"rootSessionId":"r","childSessionId":"d","parentSessionId":"c","type":"status","status":"created"})).unwrap();
+        assert_eq!((done["parentId"].as_str(), done["status"].as_str()), (Some("c"), Some("pending")));
+        let failure = failure_notice(&json!({"sessionUpdate":"session_info_update","_meta":{"jetbrains":{"air":{"sessionFailure":{"title":"Rate limited","severity":"error","details":"Try later","actions":["retry"]}}}}})).unwrap();
+        assert_eq!((failure["title"].as_str(), failure["severity"].as_str()), (Some("Rate limited"), Some("warning")));
+        assert_eq!(failure["actions"][0], "retry");
+        assert!(failure_notice(&json!({"sessionUpdate":"session_info_update","title":"x"})).is_none());
+        let rows = past_sessions(&json!({"sessions":[{"sessionId":"s","title":"t","_meta":{"jetbrains":{"air":{"agentWorktree":true,"archived":true,"model":"opus"}}}}]}), false);
+        assert_eq!((rows[0]["worktree"].as_bool(), rows[0]["archived"].as_bool(), rows[0]["model"].as_str()), (Some(true), Some(true), Some("opus")));
+        let caps = client_capabilities(false);
+        assert!(caps.get("session").is_none());
+        assert_eq!(client_capabilities(true)["session"]["promptSuggestions"], json!({}));
+        assert_eq!(caps["_meta"]["opencode/child-session-updates"], true);
+    }
+
+    #[test]
+    fn codex_permission_grants_follow_the_chosen_scope() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let writer = Writer(tx);
+        let mut pending = HashMap::new();
+        let asked = json!({"network":{"enabled":true}});
+        pending.insert(7, (json!(41), vec!["turn".into(), "session".into(), "decline".into()], Some(asked.clone())));
+        assert!(queue_decision(&writer, &mut pending, true, 7, Some("session")).is_ok());
+        assert!(pending.is_empty());
+    }
+
 }

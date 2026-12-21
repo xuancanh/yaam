@@ -170,7 +170,33 @@ export interface SessionRuntimeState {
     wake?: string
     /** a one-shot session ended its turn and is closing; the exit is its outcome */
     finished?: 'ok' | 'failed'
+    /** Subagents the agent ran, by child session (or Codex thread) id. */
+    children?: Record<string, GuiChild>
+    /** The next message the agent predicts (Claude's prompt suggestion). */
+    suggestion?: string
   }
+}
+
+/** A subagent: a child session (Claude, OpenCode) or child thread (Codex)
+ *  with its own conversation. Runtime only; bounded per thread. */
+export interface GuiChild {
+  id: string
+  /** another child's id, or undefined for a child of the thread itself */
+  parentId?: string
+  name: string
+  role?: string
+  description?: string
+  model?: string
+  status: string
+  canStop?: boolean
+  source: 'acp' | 'codex' | 'opencode'
+  prompt?: string
+  report?: string
+  usage?: { used?: number; total?: number; size?: number }
+  /** epoch ms: first seen running, and when it stopped running */
+  startedAt: number
+  endedAt?: number
+  feed: AcpItem[]
 }
 
 /** One usage limit: how much is used and when it resets. */
@@ -196,7 +222,7 @@ export interface GuiOption {
   id: string
   label?: string
   current: string
-  options: { value: string; name: string }[]
+  options: { value: string; name: string; recommended?: boolean }[]
 }
 
 export type GuiAttachment = { id: string; label: string } & (
@@ -226,6 +252,8 @@ export interface AcpDecision {
   question: string
   sending?: boolean
   options: { num: number; optionId: string; label: string; kind: string }[]
+  /** the subagent asking, when it is not the thread's own agent */
+  from?: string
 }
 
 export interface AcpItem {
@@ -296,7 +324,18 @@ export interface QuestionField {
   other?: boolean
   secret?: boolean
 }
-export interface GuiQuestion { requestId: number; source: 'acp' | 'codex'; message: string; fields: QuestionField[] }
+export interface GuiQuestion {
+  requestId: number
+  source: 'acp' | 'codex' | 'url'
+  message: string
+  fields: QuestionField[]
+  /** url: the page an MCP server asks you to open (sign-in, consent) */
+  url?: string
+  /** the MCP server asking */
+  server?: string
+  /** the subagent asking */
+  from?: string
+}
 /** One piece of background work an agent reported. */
 export interface GuiTask {
   id: string
@@ -309,6 +348,8 @@ export interface GuiTask {
   outputFile?: string
   toolCallId?: string
   canStop?: boolean
+  /** how to stop it: an async task (Claude AIR), or a listed ACP v2 item */
+  stop?: { toolCallId?: string; terminalId?: string; sessionId?: string }
   at: number
 }
 
@@ -905,6 +946,8 @@ export interface OrchestrationSettings {
   guiKeepRunning?: boolean
   /** minutes a GUI thread may sit idle before its agent sleeps; 0 = never (default 30) */
   guiHibernateMinutes?: number
+  /** Claude predicts your next message after each turn (one small request per turn); default on */
+  guiPromptSuggestions?: boolean
   /** terminal detection rules downloaded from the registry (newer than the
    *  built-in set); see domains/session/detection-rules.ts */
   detectionRules?: { version: number; rules: { id: string; kind: string; pattern: string; flags?: string; note?: string }[] }

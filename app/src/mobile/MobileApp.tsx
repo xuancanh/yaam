@@ -20,7 +20,7 @@ import { useSessionWatch } from './useSessionWatch'
 import { GuiAlertTarget } from './GuiAlertTarget'
 import { readGuiLink } from '../domains/remote/gui-link'
 import { PushCard } from './PushCard'
-import { CardWork, GuiWork, RunStrip, TasksSheet, groupGuiRows, isWorkRow, turnEnd } from './RunViews'
+import { CardWork, GuiWork, RunStrip, Subagents, TasksSheet, groupGuiRows, isWorkRow, turnEnd } from './RunViews'
 import { useInstallOffer } from './pwa'
 import { IconAgents, IconBack, IconChat, IconClose, IconDownload, IconInbox, IconKeys, IconMaster, IconMic, IconPhoto, IconPlus, IconSend, IconShare, IconStop, IconTasks } from './icons'
 import { RECLAIM_EVENT, RECLAIM_AFTER_MS } from './reclaim'
@@ -877,6 +877,7 @@ function GuiConversation({ session, workspace, gui, onTasks }: { session: Sessio
               </div>
             )
           })}
+          {gui.subagents?.length ? <Subagents list={gui.subagents} /> : null}
           <div ref={endRef} />
         </div>
       </div>
@@ -884,6 +885,7 @@ function GuiConversation({ session, workspace, gui, onTasks }: { session: Sessio
       {(failure || gui.error) && <div className="guierror" role="alert">{failure || gui.error}</div>}
       {gui.pending > 0 && requestId != null && gui.history && (
         <div className="decisionbar guidecision" role="group" aria-label="Permission request" key={requestId}>
+          {decision?.from && <div className="guidetail" style={{ fontWeight: 600 }}>From {decision.from}</div>}
           <div className="dtext" role="alert">{gui.pending > 1 && '1 of ' + gui.pending + ' · '}{decision?.question || 'Open desktop to review the full request.'}</div>
           <div className="guidetail">{[cwd, decision?.detail].filter(Boolean).join('\n')}</div>
           {decision?.proposal ? <ProposedChanges changes={decision.proposal} />

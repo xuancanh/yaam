@@ -87,6 +87,11 @@ function PaletteBody() {
         ? [{ id: 'build', label: 'Build a tool or panel', hint: 'compose', icon: 'build', run: a.focusComposer }]
         : [{ id: 'brain', label: 'Set up the Master Brain…', hint: 'settings', icon: 'build', run: () => a.setView('settings') }]),
     ]
+    // the focused GUI thread: fork its conversation into a new thread beside it
+    {
+      const focused = s.agents.find(x => x.id === activeSessionId({ groups: s.groups, activeGroup: s.activeGroup }))
+      if (focused?.acp && focused.acpLive?.ready) cmds.push({ id: 'fork', label: 'Fork conversation · ' + focused.name, hint: 'thread', icon: 'plus', run: () => { void a.forkThread(focused.id) } })
+    }
     // terminal navigation: jump to any session by name (⌘1–9 order), or cycle
     const order = workspaceTabOrder({ agents: s.agents, groups: s.groups, activeWorkspace: s.activeWorkspace })
     const byId = new Map(s.agents.map(x => [x.id, x]))

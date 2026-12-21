@@ -17,13 +17,24 @@ function acpOptions(schema: Record<string, unknown>): QuestionOption[] | undefin
 }
 
 export function readQuestion(requestId: number, source: string, params: Record<string, unknown>): GuiQuestion | undefined {
+  // who asks, when it is not the thread's own agent: a subagent, or an MCP server
+  const who = {
+    ...(str(rec(params._child).name) && { from: str(rec(params._child).name).slice(0, 120) }),
+    ...(str(params.serverName) && { server: str(params.serverName).slice(0, 120) }),
+  }
+  if (source === 'url') {
+    // An MCP server asks you to open a page (sign-in, consent) and say when done.
+    const url = str(params.url)
+    if (!/^https?:\/\//i.test(url)) return undefined
+    return { requestId, source: 'url', message: str(params.message).slice(0, 2000), fields: [], url: url.slice(0, 4096), ...who }
+  }
   if (source === 'codex') {
     const fields = arr(params.questions).map(rec).filter(q => str(q.id)).slice(0, 8).map((q): QuestionField => {
       const options = arr(q.options).map(rec).map(o => ({ value: str(o.label), label: str(o.label), ...(str(o.description) && { description: str(o.description) }) })).filter(o => o.value)
       return { id: str(q.id), title: str(q.question) || str(q.header), description: str(q.header) && str(q.question) ? str(q.header) : undefined,
         kind: options.length ? 'single' : 'text', ...(options.length && { options }), required: true, other: !!q.isOther, secret: !!q.isSecret }
     })
-    return fields.length ? { requestId, source: 'codex', message: fields.length === 1 ? '' : 'The agent has a few questions.', fields } : undefined
+    return fields.length ? { requestId, source: 'codex', message: fields.length === 1 ? '' : 'The agent has a few questions.', fields, ...who } : undefined
   }
   const schema = rec(params.requestedSchema)
   const required = new Set(arr(schema.required).map(str))
@@ -36,10 +47,11 @@ export function readQuestion(requestId: number, source: string, params: Record<s
     const options = acpOptions(p)
     return options ? { ...base, kind: 'single', options } : { ...base, kind: 'text' }
   })
-  return { requestId, source: 'acp', message: str(params.message), fields }
+  return { requestId, source: 'acp', message: str(params.message), fields, ...who }
 }
 
 /** Whether the answer fills every required field. */
 export function answered(q: GuiQuestion, a: QuestionAnswer) {
+  if (q.source === 'url') return true
   return q.fields.every(f => !f.required || (Array.isArray(a[f.id]) ? (a[f.id] as string[]).length > 0 : a[f.id] !== undefined && a[f.id] !== ''))
 }

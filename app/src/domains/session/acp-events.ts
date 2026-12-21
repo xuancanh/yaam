@@ -13,6 +13,7 @@ import { mkId } from '../../shared/id'
 import { terminalUpdates } from './acp-terminal'
 import { markHookNeedsFlag } from './needs-provenance'
 import { noteTyping } from '../../core/typing'
+import { applyChildSession } from './child-sessions'
 import { meters, piTerminal, planEntries, stepActions, stepDiffs, stepLocations, stepTitle, thoughtTitle, turnUsage } from './acp-shape'
 
 const str = (v: unknown): string => typeof v === 'string' ? v : ''
@@ -105,7 +106,8 @@ export function guiError(id: string, err: unknown) {
 
 export function setGuiDraft(id: string, text: string) {
   noteTyping(id)
-  change(id, a => ({ ...a, acpDraft: text }))
+  // Typing your own message drops the predicted one, as Claude's terminal does.
+  change(id, a => ({ ...a, acpDraft: text, ...(text && a.acpLive?.suggestion && { acpLive: { ...a.acpLive, suggestion: undefined } }) }))
 }
 
 export function reviewInterrupted(agent: Agent, index: number, restore: boolean) {
@@ -147,8 +149,22 @@ function modelConfig(params: Record<string, unknown> | undefined) {
   const option = list(params?.configOptions).map(record).find(o => o.category === 'model' || (o.configId ?? o.id) === 'model')
   const legacy = record(params?.models)
   const opts = list(option?.options ?? legacy.availableModels).map(record).flatMap(o => o.options ? list(o.options).map(record) : [o])
-  const options = opts.map(o => ({ value: str(o.value ?? o.modelId), name: str(o.name ?? o.value ?? o.modelId) })).filter(o => o.value)
+  const recommended = airRecommended(option)
+  const options = opts.map(o => ({ value: str(o.value ?? o.modelId), name: str(o.name ?? o.value ?? o.modelId),
+    ...((recommended ? str(o.value ?? o.modelId) === recommended : airRecommended(o) === str(o.value ?? o.modelId)) && { recommended: true }) })).filter(o => o.value)
   if (options.length) return { id: str(option?.configId ?? option?.id) || 'model', current: str(option?.currentValue ?? legacy.currentModelId), options }
+}
+
+/** The value an agent recommends for a config option (Claude's AIR
+ *  `recommendedValue`, on the option or on one of its values). */
+function airRecommended(o: Record<string, unknown> | undefined): string {
+  const v = record(record(record(o?._meta).jetbrains).air).recommendedValue
+  return typeof v === 'string' ? v : typeof v === 'number' ? String(v) : ''
+}
+
+const NOTICE_ACTIONS: Record<string, string> = {
+  retry: 'Retry the last message.', new_session: 'Start a new thread.', login: 'Sign in again with the agent’s CLI.',
+  reauthenticate: 'Sign in again with the agent’s CLI.', upgrade: 'Update the agent.', wait: 'Wait a moment, then retry.',
 }
 
 /** The user message a replay is still adding chunks to, per thread. */
@@ -178,13 +194,13 @@ function append(a: Agent, item: AcpItem, replace = false, replaceOutput = false)
       return { ...a, acpFeed: next }
     }
   }
-  if ((item.kind === 'assistant' || item.kind === 'thought') && last?.kind === item.kind && !item.callId && !last.callId && last.phase === item.phase) {
+  if ((item.kind === 'assistant' || item.kind === 'thought') && last?.kind === item.kind && !item.callId && !last.callId && last.phase === item.phase && last.parent === item.parent) {
     return { ...a, acpFeed: [...feed.slice(0, -1), textOf(last, item, false)] }
   }
   // An id-less tail right after the turn ended belongs to the answer before it.
   const before = feed.at(-2)
-  if (item.kind === 'assistant' && !item.callId && last?.kind === 'notice' && last.callId !== 'foreground' && before?.kind === 'assistant'
-      && !before.callId && Date.now() - (last.at ?? 0) < LATE_TAIL_MS) {
+  if (item.kind === 'assistant' && !item.callId && !item.parent && last?.kind === 'notice' && last.callId !== 'foreground' && before?.kind === 'assistant'
+      && !before.callId && !before.parent && Date.now() - (last.at ?? 0) < LATE_TAIL_MS) {
     return { ...a, acpFeed: [...feed.slice(0, -2), textOf(before, item, false), last] }
   }
   if (item.kind === 'tool' || item.kind === 'plan') {
@@ -204,6 +220,29 @@ function append(a: Agent, item: AcpItem, replace = false, replaceOutput = false)
   }
   const stamped = item.at == null && ['user', 'notice', 'error'].includes(item.kind) ? { ...item, at: Date.now() } : item
   return { ...a, acpFeed: [...feed.slice(-199), stamped], acpHistoryClipped: a.acpHistoryClipped || feed.length >= 200 || undefined }
+}
+
+/** `append` for a feed that is not the thread's own (a subagent's). */
+function appendFeed(feed: AcpItem[], item: AcpItem, replace: boolean, replaceOutput: boolean): AcpItem[] {
+  return append({ acpFeed: feed } as Agent, item, replace, replaceOutput).acpFeed ?? feed
+}
+
+/** Load a subagent's earlier conversation (Codex child threads) into its feed.
+ *  `seed` names a child the thread's steps know but no update reported yet. */
+export function applyChildHistory(id: string, childId: string, updates: unknown[], seed?: { name?: string; status?: string; source?: 'acp' | 'codex' | 'opencode' }) {
+  change(id, a => {
+    let children = a.acpLive?.children
+    const existing = children?.[childId]
+    if (!existing) children = applyChildSession(children, { childId, parentId: null, ...seed }, { item: updateItem, append: appendFeed, key: mkId('acp') })
+    // a history replaces what the live feed had: it is the whole conversation
+    if (updates.length && children?.[childId]) children = { ...children, [childId]: { ...children[childId], feed: [] } }
+    for (const raw of updates.slice(-2000)) {
+      const update = record(raw)
+      if (!str(update.sessionUpdate)) continue
+      children = applyChildSession(children, { childId, update }, { item: updateItem, append: appendFeed, key: mkId('acp') })
+    }
+    return children === a.acpLive?.children ? a : { ...a, acpLive: { ...a.acpLive, children } }
+  })
 }
 
 /** Fold one async_task_* update into the task list (newest 30 kept). */
@@ -242,8 +281,10 @@ function updateItem(update: Record<string, unknown>, id: string): AcpItem | unde
       if (text && update.sessionUpdate === 'agent_message_chunk' && Object.keys(notify).length) {
         return { id, kind: 'event', text: clip(text.trim(), 2000), severity: str(notify.level) === 'error' || str(notify.level) === 'warning' ? 'warning' : 'info' }
       }
+      // A Claude subagent's words (ACP v1) carry the task call they belong to.
+      const parent = str(record(record(update._meta).claudeCode).parentToolUseId)
       if (text) return { id, ...(str(update.messageId) ? { callId: str(update.messageId) } : {}), kind: update.sessionUpdate === 'agent_message_chunk' ? 'assistant' : 'thought', text: boundedMessage(text),
-        ...(update.phase === 'commentary' && { phase: 'commentary' as const }) }
+        ...(update.phase === 'commentary' && { phase: 'commentary' as const }), ...(parent && { parent: clip(parent, 128) }) }
       break
     }
     case 'child_update':
@@ -451,7 +492,7 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
       change(id, a => ({
         ...append(a, { id: key, kind: 'user', text: clip(e.text ?? ''), hadContext: e.hadContext, draftLength: e.draftLength ?? undefined }),
         responding: true, attention: false,
-        acpLive: { ...a.acpLive, busy: true, turnId: e.id, delivery: 'queued', error: undefined },
+        acpLive: { ...a.acpLive, busy: true, turnId: e.id, delivery: 'queued', error: undefined, suggestion: undefined },
       }))
       break
     case 'update': {
@@ -473,6 +514,19 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
             ...(typeof total === 'number' && Number.isSafeInteger(total) && total >= 0 && { used: total }),
           }))
         }
+        break
+      }
+      if (update.sessionUpdate === 'child_session') {
+        change(id, a => {
+          const children = applyChildSession(a.acpLive?.children, update, { item: updateItem, append: appendFeed, key })
+          return children === a.acpLive?.children ? a : { ...a, acpLive: { ...a.acpLive, children } }
+        })
+        break
+      }
+      if (update.sessionUpdate === 'prompt_suggestions_update') {
+        const first = record(list(update.suggestions)[0])
+        const text = list(first.prompt).map(b => str(record(b).text)).join('').trim() || str(first.text).trim()
+        patchGui(id, { suggestion: text && !agent.acpLive?.busy ? clip(text, 2000) : undefined })
         break
       }
       // A point before a user message that the agent can rewind to: it belongs
@@ -546,10 +600,11 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
           const ref = str(b.toolCallId) || str(b.terminalId) || str(b.sessionId)
           if (!ref) return []
           const call = feed.findLast(i => i.kind === 'tool' && (i.callId === b.toolCallId || i.callId === b.terminalId))
-          const child = feed.flatMap(i => i.children ?? []).find(c => c.id === b.sessionId)
+          const child = agent.acpLive?.children?.[str(b.sessionId)] ?? feed.flatMap(i => i.children ?? []).find(c => c.id === b.sessionId)
           const name = str(b.title) || call?.command || call?.text || child?.name || (b.type === 'subagent' ? 'Subagent' : b.type === 'terminal' ? 'Terminal' : 'Background task')
-          // Listed for awareness; the agent offers no way to stop them from here.
-          return [{ id: clip(ref, 200), name: clip(name, 200), type: str(b.type) || 'terminal', state: 'running', canStop: false, ...(call && { toolCallId: call.callId }), at: Date.now() }]
+          // Stoppable when the agent says so (ACP v2 terminal/cancel, tool_call/cancel, a child's session/cancel).
+          const stop = b.cancel === true ? (str(b.terminalId) ? { terminalId: clip(str(b.terminalId), 200) } : str(b.toolCallId) ? { toolCallId: clip(str(b.toolCallId), 200) } : { sessionId: clip(str(b.sessionId), 512) }) : undefined
+          return [{ id: clip(ref, 200), name: clip(name, 200), type: str(b.type) || 'terminal', state: 'running', canStop: !!stop, ...(stop && { stop }), ...(call && { toolCallId: call.callId }), at: Date.now() }]
         })
         patchGui(id, { tasks })
         break
@@ -580,8 +635,11 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
         const title = clip(str(update.title) || str(update.message), 300)
         if (!title) break
         const url = str(update.url)
+        // What a structured failure suggests doing next, in words.
+        const hint = list(update.actions).map(str).map(v => NOTICE_ACTIONS[v]).filter(Boolean).join(' ')
+        const detail = [str(update.description), hint].filter(Boolean).join('\n')
         change(id, a => append(a, { id: key, kind: 'event', text: title, severity: str(update.severity) === 'warning' || str(update.severity) === 'error' ? 'warning' : 'info',
-          ...(str(update.description) && { detail: clip(str(update.description), 4000) }), ...(/^https?:\/\//.test(url) && { url }) }))
+          ...(detail && { detail: clip(detail, 4000) }), ...(/^https?:\/\//.test(url) && { url }) }))
         break
       }
       if (update.sessionUpdate === 'plan_removed') {
@@ -679,7 +737,8 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
       // OpenCode sends an edit's diff in its input. null means too large to show.
       const shown = proposalFor(tool)
       const proposal = shown !== undefined ? shown : str(raw.diff) && str(raw.filepath) ? [{ path: str(raw.filepath), patch: str(raw.diff).slice(0, 65536) }] : undefined
-      const decision = { requestId: e.requestId, question: question === 'Permission needed · tool call' && call?.text ? 'Permission needed · ' + call.text : question, options, detail, proposal }
+      const from = clip(str(record(e.params?._child).name), 120)
+      const decision = { requestId: e.requestId, question: question === 'Permission needed · tool call' && call?.text ? 'Permission needed · ' + call.text : question, options, detail, proposal, ...(from && { from }) }
       patchGui(id, { pending: [...pending, decision], delivery: 'responding' })
       if (!pending.length) showDecision(deps, id, decision)
       break
@@ -688,7 +747,8 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
       const question = readQuestion(Number(e.requestId), str(e.source), record(e.params))
       if (!question || !Number.isSafeInteger(question.requestId)) return
       patchGui(id, { questions: [...(agent.acpLive?.questions ?? []).filter(q => q.requestId !== question.requestId), question] })
-      deps.setNeedsInput(id, question.message || question.fields[0]?.title || 'The agent has a question')
+      const asks = question.message || question.fields[0]?.title || (question.url ? 'Open a link to continue' : 'The agent has a question')
+      deps.setNeedsInput(id, (question.from ? question.from + ' asks · ' : question.server ? question.server + ' asks · ' : '') + asks)
       break
     }
     case 'answered': {
@@ -696,13 +756,13 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
       if (open.some(q => q.requestId === e.requestId)) {
         const rest = open.filter(q => q.requestId !== e.requestId)
         patchGui(id, { questions: rest.length ? rest : undefined })
-        if (!rest.length && !pending.length) deps.clearNeeds(id, 'Answered')
+        if (!rest.length && !pending.length) deps.clearNeeds(id, e.resolved ? 'Settled by the agent' : 'Answered')
         return
       }
       const decision = pending.find(d => d.requestId === e.requestId)
       if (!decision) return
       const rest = pending.filter(d => d !== decision)
-      const label = decision.options.find(o => o.optionId === e.optionId)?.label ?? 'Cancelled'
+      const label = decision.options.find(o => o.optionId === e.optionId)?.label ?? (e.resolved ? 'Settled by the agent' : 'Cancelled')
       change(id, a => ({
         ...append(a, { id: key, kind: 'decision', text: decision.question + ' · ' + label }),
         acpLive: { ...a.acpLive, pending: rest, error: undefined },

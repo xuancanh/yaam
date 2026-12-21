@@ -95,6 +95,8 @@ export function GuiInput({ agent, field, sending, loading, onReading, onSubmit, 
 }) {
   const skills = useConductorSelector(s => s.skills)
   const { id, acpLive: live, acpDraft: draft = '', cwd = '' } = agent
+  // The message the agent predicts you send next, while the composer is empty.
+  const suggested = !live?.busy && !draft && live?.suggestion ? live.suggestion : undefined
   const [caret, setCaret] = useState(-1)
   const [index, setIndex] = useState(0)
   const [composing, setComposing] = useState(false)
@@ -199,9 +201,10 @@ export function GuiInput({ agent, field, sending, loading, onReading, onSubmit, 
       </div>
     </div>}
     {(over || loading) && <div role="status" style={{ color: 'var(--accent)', fontSize: 12 }}>{over ? 'Drop project files here' : 'Attaching file…'}</div>}
-    <textarea ref={field} aria-label={'Message ' + agent.name} rows={2} value={draft}
+    {suggested && <span id={id + '-suggestion'} hidden>Suggested next message: {suggested}. Press Tab to use it.</span>}
+    <textarea ref={field} aria-label={'Message ' + agent.name} rows={2} value={draft} aria-describedby={suggested ? id + '-suggestion' : undefined}
       aria-controls={popup ? list : undefined} aria-activedescendant={popup && active ? optionId : undefined} aria-autocomplete="list"
-      readOnly={sending || loading} placeholder={live?.busy ? (live.steering ? 'Add to the running turn · ⌘Enter interrupts' : 'Queue a follow-up · ⌘Enter interrupts') : agent.acpFeed?.length ? 'Reply to ' + agent.name + '…' : 'Describe a task · @ to add files' + (skills?.length || live?.commands?.length ? ' · / for commands' : '')}
+      readOnly={sending || loading} placeholder={suggested ? suggested + '   ⇥ Tab' : live?.busy ? (live.steering ? 'Add to the running turn · ⌘Enter interrupts' : 'Queue a follow-up · ⌘Enter interrupts') : agent.acpFeed?.length ? 'Reply to ' + agent.name + '…' : 'Describe a task · @ to add files' + (skills?.length || live?.commands?.length ? ' · / for commands' : '')}
       onPaste={e => {
         const file = Array.from(e.clipboardData.files).find(f => f.type.startsWith('image/'))
         if (!file || !enabled) return
@@ -228,6 +231,10 @@ export function GuiInput({ agent, field, sending, loading, onReading, onSubmit, 
           if (loading) return
           if ((e.metaKey || e.ctrlKey) && onForce) onForce()
           else onSubmit()
+        } else if ((e.key === 'Tab' || e.key === 'ArrowRight') && suggested && !e.altKey && !e.metaKey && !e.ctrlKey && !e.currentTarget.readOnly) {
+          // Take the predicted message, as Claude's terminal does.
+          e.preventDefault()
+          setGuiDraft(id, suggested)
         } else if (e.key === 'ArrowUp' && !draft && !e.altKey && !e.metaKey && !e.ctrlKey && !e.currentTarget.readOnly) {
           // Recall the last message, like shell history in the CLI.
           const last = agent.acpFeed?.findLast(item => item.kind === 'user')?.text

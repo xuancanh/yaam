@@ -22,7 +22,26 @@ pub(super) struct Codex {
     skills: Vec<(String, String, String)>,
     /// Live output of running commands, by item id: the tail the UI shows.
     output: std::collections::HashMap<String, String>,
+    /// Subagent threads this thread spawned (and theirs), by thread id. Each
+    /// keeps its own translation state; its updates reach the UI wrapped as
+    /// `child_session` updates of the root thread.
+    pub children: std::collections::HashMap<String, ChildThread>,
 }
+
+/// A subagent thread: who spawned it, what it is called, and its own peer.
+#[derive(Default)]
+pub(super) struct ChildThread {
+    /// The spawning thread when it is another subagent; None for the root.
+    pub parent: Option<String>,
+    pub name: String,
+    pub role: Option<String>,
+    pub model: Option<String>,
+    pub status: String,
+    pub peer: Box<Codex>,
+}
+
+/// Subagents remembered per thread; spawns past this are shown only as steps.
+const MAX_CHILDREN: usize = 64;
 
 const OUTPUT_TAIL: usize = 4000;
 
@@ -182,6 +201,102 @@ pub(super) fn skills_request(id: i64, cwd: &str) -> String {
 impl Codex {
     pub fn new() -> Self {
         Self { summaries: summaries_default(), ..Default::default() }
+    }
+
+    /// Remember a subagent thread whose parent is the root or a known
+    /// subagent. Returns whether it is (now) known.
+    pub fn adopt(&mut self, root: &str, id: &str, parent: &str) -> bool {
+        if id.is_empty() || id == root || id.len() > 200 {
+            return false;
+        }
+        if self.children.contains_key(id) {
+            return true;
+        }
+        if (parent != root && !self.children.contains_key(parent)) || self.children.len() >= MAX_CHILDREN {
+            return false;
+        }
+        let number = self.children.len() + 1;
+        self.children.insert(id.to_owned(), ChildThread {
+            parent: (parent != root).then(|| parent.to_owned()),
+            name: format!("Subagent {number}"),
+            status: "pending".into(),
+            peer: Box::new(Codex { summaries: self.summaries, ..Default::default() }),
+            ..Default::default()
+        });
+        true
+    }
+
+    /// The display name of a subagent thread.
+    pub fn child_name(&self, id: &str) -> Option<&str> {
+        self.children.get(id).map(|c| c.name.as_str())
+    }
+
+    /// The running turn of a subagent thread, to interrupt it.
+    pub fn child_turn(&self, id: &str) -> Option<&str> {
+        self.children.get(id).and_then(|c| c.peer.turn.as_deref())
+    }
+
+    /// One subagent's state, and optionally one update of its own
+    /// conversation, as a `child_session` update of the root thread.
+    fn child_update(&self, root: &str, id: &str, update: Option<Value>) -> Inbound {
+        let Some(c) = self.children.get(id) else { return Inbound::Ignored };
+        let mut out = json!({"sessionUpdate":"child_session","childId":id,"parentId":c.parent,"name":c.name,
+            "status":c.status,"source":"codex","canStop":c.peer.turn.is_some()});
+        if let Some(role) = &c.role { out["role"] = json!(role); }
+        if let Some(model) = &c.model { out["model"] = json!(model); }
+        if let Some(update) = update { out["update"] = update; }
+        Inbound::Notification { method: "session/update".into(), params: json!({"sessionId":root,"update":out}) }
+    }
+
+    /// A notification of a subagent thread, translated by that thread's own
+    /// peer. Its turn ending sets its state; nothing of it ends the root's turn.
+    fn child_notification(&mut self, method: &str, p: &Value, root: &str, id: &str) -> Inbound {
+        let Some(child) = self.children.get_mut(id) else { return Inbound::Ignored };
+        match method {
+            "thread/status/changed" => {
+                child.status = match p["status"]["type"].as_str() {
+                    Some("idle") => "idle",
+                    Some("systemError") => "failed",
+                    Some("active") if p["status"]["activeFlags"].as_array().is_some_and(|f| !f.is_empty()) => "requires_action",
+                    Some("active") => "running",
+                    _ => return Inbound::Ignored,
+                }.into();
+                return self.child_update(root, id, None);
+            }
+            "thread/name/updated" => {
+                if let Some(name) = p["threadName"].as_str().filter(|s| !s.is_empty()) {
+                    child.name = name.chars().take(120).collect();
+                }
+                return self.child_update(root, id, None);
+            }
+            "thread/closed" => {
+                child.status = "shutdown".into();
+                return self.child_update(root, id, None);
+            }
+            "turn/started" => child.status = "running".into(),
+            _ => {}
+        }
+        // The child's peer gates on a turn; any value works, it never answers a prompt.
+        let inner = child.peer.notification(method, p, id, Some(0));
+        let update = match inner {
+            Inbound::Notification { params, .. } => {
+                let update = params["update"].clone();
+                if matches!(update["sessionUpdate"].as_str(), Some("cursor_update" | "quota_update" | "background_update")) {
+                    return Inbound::Ignored;
+                }
+                Some(update)
+            }
+            Inbound::Response { result, .. } => {
+                child.status = match result.as_ref().and_then(|r| r["stopReason"].as_str()) {
+                    Some("end_turn") => "idle",
+                    Some("cancelled") => "interrupted",
+                    _ => "failed",
+                }.into();
+                None
+            }
+            _ => return Inbound::Ignored,
+        };
+        self.child_update(root, id, update)
     }
 
     /// The commands still running in background terminals.
@@ -373,6 +488,35 @@ impl Codex {
                 params: json!({"sessionId":sid,"update":{"sessionUpdate":"quota_update","meters":meters(&p["rateLimits"])}}),
             };
         }
+        // MCP servers start per process, not per thread.
+        if method == "mcpServer/startupStatus/updated" || method == "mcpServer/oauthLogin/completed" {
+            let thread = p["threadId"].as_str();
+            if thread.is_some_and(|t| t != sid && !self.children.contains_key(t)) {
+                return Inbound::Ignored;
+            }
+            let Some(update) = mcp_notice(method, p) else { return Inbound::Ignored };
+            return Inbound::Notification { method: "session/update".into(), params: json!({"sessionId":sid,"update":update}) };
+        }
+        if method == "thread/started" {
+            let t = &p["thread"];
+            if let (Some(id), Some(parent)) = (t["id"].as_str(), t["parentThreadId"].as_str()) {
+                if self.adopt(sid, id, parent) {
+                    let child = self.children.get_mut(id).expect("adopted");
+                    if let Some(name) = t["agentNickname"].as_str().filter(|s| !s.is_empty()) {
+                        child.name = name.chars().take(120).collect();
+                    }
+                    child.role = t["agentRole"].as_str().map(|s| s.chars().take(80).collect());
+                    child.model = t["model"].as_str().map(str::to_owned);
+                    child.status = "running".into();
+                    return self.child_update(sid, id, None);
+                }
+            }
+            return Inbound::Ignored;
+        }
+        if let Some(thread) = p["threadId"].as_str().filter(|t| *t != sid && self.children.contains_key(*t)) {
+            let thread = thread.to_owned();
+            return self.child_notification(method, p, sid, &thread);
+        }
         if p["threadId"] != sid {
             return Inbound::Ignored;
         }
@@ -502,6 +646,16 @@ impl Codex {
                 "size":p["tokenUsage"]["modelContextWindow"],
             }),
             "turn/diff/updated" => json!({"sessionUpdate":"turn_diff","diff":p["diff"]}),
+            // An edit's diff while Codex is still writing it.
+            "item/fileChange/patchUpdated" => {
+                let item = json!({"type":"fileChange","id":p["itemId"],"changes":p["changes"],"status":"inProgress"});
+                match item_update(&item, false) {
+                    Some(update) => update,
+                    None => return Inbound::Ignored,
+                }
+            }
+            "autoApprovalReview/strictReviewRequired" => json!({"sessionUpdate":"notice","severity":"info",
+                "title":"Codex will review each remaining command of this turn before it runs"}),
             "turn/plan/updated" => {
                 let entries: Vec<_> = p["plan"].as_array().into_iter().flatten().map(|s| json!({
                     "content":s["step"],"status":if s["status"]=="inProgress" {"in_progress"} else {s["status"].as_str().unwrap_or("")}
@@ -535,8 +689,25 @@ impl Codex {
                         }
                     }
                 }
+                if item["type"] == "collabAgentToolCall" {
+                    let sender = item["senderThreadId"].as_str().unwrap_or(sid).to_owned();
+                    for id in item["receiverThreadIds"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        self.adopt(sid, id, &sender);
+                    }
+                }
                 match item_update(item, done) {
-                    Some(update) => update,
+                    Some(mut update) => {
+                        // The spawn step names its subagents the way the TUI does.
+                        for c in update["children"].as_array_mut().into_iter().flatten() {
+                            if let Some(child) = c["id"].as_str().and_then(|id| self.children.get(id)) {
+                                c["name"] = json!(child.name);
+                                if c["status"].is_null() {
+                                    c["status"] = json!(child.status);
+                                }
+                            }
+                        }
+                        update
+                    }
                     None => return Inbound::Ignored,
                 }
             }
@@ -721,30 +892,108 @@ pub(super) fn history(result: &Value) -> Vec<Value> {
     out
 }
 
-pub(super) fn approval(method: &str, p: &Value, sid: &str) -> Option<Value> {
-    if p["threadId"] != sid {
+/// An MCP server failing to start, or a sign-in finishing, as a notice.
+fn mcp_notice(method: &str, p: &Value) -> Option<Value> {
+    let name = p["name"].as_str().unwrap_or("An MCP server");
+    if method == "mcpServer/oauthLogin/completed" {
+        return Some(if p["success"] == true {
+            json!({"sessionUpdate":"notice","severity":"info","title":format!("Signed in to {name}")})
+        } else {
+            json!({"sessionUpdate":"notice","severity":"warning","title":format!("Signing in to {name} failed"),"description":p["error"]})
+        });
+    }
+    if p["status"] != "failed" {
         return None;
     }
-    let title = match method {
-        "item/commandExecution/requestApproval" => p["command"].as_str().or(p["reason"].as_str())?,
-        "item/fileChange/requestApproval" => p["reason"].as_str().unwrap_or("Apply file changes"),
-        _ => return None,
+    let title = if p["failureReason"] == "reauthenticationRequired" {
+        format!("{name} needs you to sign in again; its tools are unavailable")
+    } else {
+        format!("{name} failed to start; its tools are unavailable")
     };
-    let mut options = vec![];
-    for (id, label, kind) in [
-        ("accept", "Allow once", "allow_once"),
-        ("decline", "Decline", "reject_once"),
-    ] {
-        if p["availableDecisions"]
-            .as_array()
-            .map_or(true, |allowed| allowed.iter().any(|v| v == id))
-        {
-            options.push(json!({"optionId":id,"name":label,"kind":kind}));
+    Some(json!({"sessionUpdate":"notice","severity":"warning","title":title,"description":p["error"]}))
+}
+
+/// The pieces of an MCP elicitation the UI asks with: `("acp", params)` for a
+/// form, `("url", params)` for a link to open. Both answer `{action, content}`.
+pub(super) fn elicitation(p: &Value) -> Option<(&'static str, Value)> {
+    let server = p["serverName"].as_str().unwrap_or("An MCP server");
+    match p["mode"].as_str()? {
+        "url" => {
+            let url = p["url"].as_str().filter(|u| u.starts_with("https://") || u.starts_with("http://"))?;
+            Some(("url", json!({"message":p["message"],"url":url,"serverName":server})))
+        }
+        "form" | "openai/form" | "openaiForm" => {
+            Some(("acp", json!({"message":p["message"],"requestedSchema":p["requestedSchema"],"serverName":server})))
+        }
+        _ => None,
+    }
+}
+
+impl Codex {
+    /// A Codex approval request as an ACP permission request, for the root
+    /// thread or one of its subagents (named in the title and `_child`).
+    /// A permissions request carries what it asks for in `_grant`.
+    pub fn approval(&self, method: &str, p: &Value, sid: &str) -> Option<Value> {
+        let thread = p["threadId"].as_str()?;
+        let child = (thread != sid).then(|| self.child_name(thread)).flatten();
+        if thread != sid && child.is_none() {
+            return None;
+        }
+        let mut grant = None;
+        let title = match method {
+            "item/commandExecution/requestApproval" => p["command"].as_str().or(p["reason"].as_str())?.to_owned(),
+            "item/fileChange/requestApproval" => p["reason"].as_str().unwrap_or("Apply file changes").to_owned(),
+            "item/permissions/requestApproval" => {
+                grant = Some(p["permissions"].clone());
+                permissions_title(&p["permissions"], p["reason"].as_str())
+            }
+            _ => return None,
+        };
+        let title = match child {
+            Some(name) => format!("{name} · {title}"),
+            None => title,
+        };
+        let mut options = vec![];
+        let offered: &[(&str, &str, &str)] = if grant.is_some() {
+            &[("turn", "Allow for this turn", "allow_once"), ("session", "Allow for this conversation", "allow_always"), ("decline", "Decline", "reject_once")]
+        } else {
+            &[("accept", "Allow once", "allow_once"), ("decline", "Decline", "reject_once")]
+        };
+        for (id, label, kind) in offered {
+            if grant.is_some() || p["availableDecisions"].as_array().map_or(true, |allowed| allowed.iter().any(|v| v == id)) {
+                options.push(json!({"optionId":id,"name":label,"kind":kind}));
+            }
+        }
+        let mut request = json!({"sessionId":sid,"toolCall":{"toolCallId":p["itemId"],"title":title,"cwd":p["cwd"],"path":p["grantRoot"],"reason":p["reason"]},"options":options});
+        if let (Some(name), Some(thread)) = (child, Some(thread)) {
+            request["_child"] = json!({"id":thread,"name":name});
+        }
+        if let Some(grant) = grant {
+            request["_grant"] = grant;
+        }
+        Some(request)
+    }
+}
+
+/// What a permissions request asks for, in a line.
+fn permissions_title(asked: &Value, reason: Option<&str>) -> String {
+    let mut parts = vec![];
+    if !asked["network"].is_null() {
+        parts.push("network access".to_owned());
+    }
+    let fs = &asked["fileSystem"];
+    let paths = |key: &str| fs[key].as_array().into_iter().flatten().filter_map(Value::as_str).take(4).collect::<Vec<_>>().join(", ");
+    for (key, verb) in [("write", "write to"), ("read", "read")] {
+        let p = paths(key);
+        if !p.is_empty() {
+            parts.push(format!("{verb} {p}"));
         }
     }
-    Some(
-        json!({"sessionId":sid,"toolCall":{"toolCallId":p["itemId"],"title":title,"cwd":p["cwd"],"path":p["grantRoot"],"reason":p["reason"]},"options":options}),
-    )
+    let asked = if parts.is_empty() { "extra permissions".to_owned() } else { parts.join(" and ") };
+    match reason.filter(|r| !r.is_empty()) {
+        Some(r) => format!("Allow {asked}? {r}"),
+        None => format!("Allow {asked}?"),
+    }
 }
 
 #[cfg(test)]
@@ -946,11 +1195,76 @@ mod tests {
     #[test]
     fn no_unoffered_decisions() {
         let p = json!({"threadId":"t","command":"make","availableDecisions":["decline"]});
-        assert!(approval("item/commandExecution/requestApproval", &p, "other").is_none());
+        assert!(Codex::default().approval("item/commandExecution/requestApproval", &p, "other").is_none());
         assert_eq!(
-            approval("item/commandExecution/requestApproval", &p, "t").unwrap()["options"][0]
+            Codex::default().approval("item/commandExecution/requestApproval", &p, "t").unwrap()["options"][0]
                 ["optionId"],
             "decline"
         );
+    }
+
+    #[test]
+    fn subagent_threads_stream_into_their_own_view() {
+        let mut peer = Codex::default();
+        // the spawn names the child; its thread announces itself
+        let started = peer.notification("thread/started", &json!({"thread":{"id":"kid","parentThreadId":"t","agentNickname":"Ada","agentRole":"explorer","model":"gpt-5"}}), "t", None);
+        let Inbound::Notification { params, .. } = started else { panic!("announce") };
+        assert_eq!(params["sessionId"], "t");
+        assert_eq!(params["update"]["sessionUpdate"], "child_session");
+        assert_eq!(params["update"]["name"], "Ada");
+        assert_eq!(params["update"]["role"], "explorer");
+        // an unknown parent cannot introduce a thread
+        assert!(matches!(peer.notification("thread/started", &json!({"thread":{"id":"x","parentThreadId":"other"}}), "t", None), Inbound::Ignored));
+        // the child's turn and messages are its own, even with no root turn
+        peer.notification("turn/started", &json!({"threadId":"kid","turn":{"id":"k1"}}), "t", None);
+        assert_eq!(peer.child_turn("kid"), Some("k1"));
+        let Inbound::Notification { params, .. } = peer.notification("item/agentMessage/delta", &json!({"threadId":"kid","turnId":"k1","itemId":"m","delta":"Found it"}), "t", None) else { panic!("delta") };
+        assert_eq!(params["update"]["childId"], "kid");
+        assert_eq!(params["update"]["update"]["content"]["text"], "Found it");
+        assert_eq!(params["update"]["canStop"], true);
+        // its turn ending sets its state, never answers the root's prompt
+        let Inbound::Notification { params, .. } = peer.notification("turn/completed", &json!({"threadId":"kid","turn":{"id":"k1","status":"completed"}}), "t", None) else { panic!("end") };
+        assert_eq!(params["update"]["status"], "idle");
+        assert_eq!(peer.child_turn("kid"), None);
+        // the spawn step shows the child's name
+        peer.notification("turn/started", &json!({"threadId":"t","turn":{"id":"n"}}), "t", Some(5));
+        let Inbound::Notification { params, .. } = peer.notification("item/completed", &json!({"threadId":"t","turnId":"n","item":{"type":"collabAgentToolCall","id":"c","tool":"spawnAgent","status":"completed","senderThreadId":"t","receiverThreadIds":["kid"],"agentsStates":{"kid":{"status":"running"}}}}), "t", Some(5)) else { panic!("collab") };
+        assert_eq!(params["update"]["children"][0]["name"], "Ada");
+    }
+
+    #[test]
+    fn subagent_and_permission_requests_reach_the_user() {
+        let mut peer = Codex::default();
+        peer.adopt("t", "kid", "t");
+        let ask = json!({"threadId":"kid","turnId":"k","itemId":"i","command":"rm -rf build"});
+        let request = peer.approval("item/commandExecution/requestApproval", &ask, "t").unwrap();
+        assert_eq!(request["sessionId"], "t");
+        assert_eq!(request["toolCall"]["title"], "Subagent 1 · rm -rf build");
+        assert_eq!(request["_child"]["id"], "kid");
+        let more = json!({"threadId":"t","turnId":"n","itemId":"p","reason":"needs the registry","permissions":{"network":{"enabled":true},"fileSystem":{"write":["/tmp/x"],"read":null}}});
+        let request = peer.approval("item/permissions/requestApproval", &more, "t").unwrap();
+        assert_eq!(request["toolCall"]["title"], "Allow network access and write to /tmp/x? needs the registry");
+        assert_eq!(request["_grant"]["network"]["enabled"], true);
+        let ids: Vec<&str> = request["options"].as_array().unwrap().iter().map(|o| o["optionId"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["turn", "session", "decline"]);
+        // MCP elicitations: a form asks in place, a link only over http(s)
+        let (source, form) = elicitation(&json!({"mode":"form","serverName":"linear","message":"Which team?","requestedSchema":{"type":"object"}})).unwrap();
+        assert_eq!((source, form["serverName"].as_str()), ("acp", Some("linear")));
+        assert_eq!(elicitation(&json!({"mode":"url","url":"https://x.dev/auth","message":"Sign in"})).unwrap().0, "url");
+        assert!(elicitation(&json!({"mode":"url","url":"file:///etc/passwd","message":"x"})).is_none());
+    }
+
+    #[test]
+    fn failing_mcp_servers_and_live_patches_show() {
+        let mut peer = Codex::default();
+        let Inbound::Notification { params, .. } = peer.notification("mcpServer/startupStatus/updated", &json!({"threadId":null,"name":"github","status":"failed","error":"exit 1","failureReason":null}), "t", None) else { panic!("notice") };
+        assert_eq!(params["update"]["sessionUpdate"], "notice");
+        assert!(params["update"]["title"].as_str().unwrap().starts_with("github failed to start"));
+        assert!(matches!(peer.notification("mcpServer/startupStatus/updated", &json!({"name":"github","status":"ready"}), "t", None), Inbound::Ignored));
+        peer.notification("turn/started", &json!({"threadId":"t","turn":{"id":"n"}}), "t", Some(5));
+        let Inbound::Notification { params, .. } = peer.notification("item/fileChange/patchUpdated", &json!({"threadId":"t","turnId":"n","itemId":"f","changes":[{"path":"a.ts","kind":{"type":"update"},"diff":"@@ -1 +1 @@"}]}), "t", Some(5)) else { panic!("patch") };
+        assert_eq!(params["update"]["toolCallId"], "f");
+        assert_eq!(params["update"]["status"], "in_progress");
+        assert_eq!(params["update"]["content"][0]["type"], "diff");
     }
 }

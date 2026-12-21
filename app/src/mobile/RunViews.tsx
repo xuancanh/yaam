@@ -4,6 +4,7 @@
 import { useEffect, useState } from 'react'
 import { Markdown } from '../components/Markdown'
 import type { RemoteRun, RemoteSnapshot } from '../domains/remote/snapshot'
+import type { RemoteGui } from '../domains/remote/gui-snapshot'
 import { workSummary, turnEndLabel } from '../domains/session/gui-work'
 import type { AcpItem } from '../core/types'
 
@@ -191,4 +192,25 @@ export function turnEnd(row: GuiRow, rows: GuiRow[]): string {
   const start = rows.slice(0, i).findLast(r => r.kind === 'user')
   const used = row.usage?.total
   return turnEndLabel(row.text, start?.at, row.at) + (used ? ' · ' + (used >= 1000 ? (used / 1000).toFixed(1).replace(/\.0$/, '') + 'k' : used) + ' tokens' : '')
+}
+
+type RemoteSubagent = NonNullable<RemoteGui['subagents']>[number]
+
+/** The thread's subagents on the phone: what each is doing; a tap shows its last steps. */
+export function Subagents({ list }: { list: RemoteSubagent[] }) {
+  const running = list.filter(c => c.running).length
+  return <div className="guinote subagents" aria-label="Subagents">
+    <div style={{ fontWeight: 600, marginBottom: 4 }}>Subagents · {running ? running + ' running' : list.length}</div>
+    {list.map(c => <details key={c.id} style={{ marginLeft: c.depth * 12 }}>
+      <summary style={{ paddingBlock: 7 }}>
+        <span className={'subdot' + (c.running ? ' live' : c.status === 'failed' ? ' failed' : '')} aria-hidden /> {c.name} · {c.status}
+        {c.meta && <span style={{ display: 'block', opacity: .7, fontSize: '0.9em' }}>{c.meta}</span>}
+        {c.step && <span style={{ display: 'block', opacity: .8, fontSize: '0.9em' }}>{c.step}</span>}
+      </summary>
+      {c.recent.length ? c.recent.map(i => <div key={i.id} style={{ paddingBlock: 2, fontSize: '0.92em' }}>
+        {i.kind === 'tool' ? (i.status === 'failed' ? '✗ ' : i.status === 'completed' ? '✓ ' : '› ') : i.kind === 'user' ? 'Task · ' : ''}{i.text.slice(0, 300)}
+      </div>) : !c.report && <div style={{ opacity: .7 }}>No steps reported yet.</div>}
+      {c.report && <div className="botbody"><Markdown text={c.report} /></div>}
+    </details>)}
+  </div>
 }

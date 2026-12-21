@@ -1,5 +1,7 @@
 import { guiSandboxStatus } from '../session/sandbox'
 import type { AcpItem, Agent } from '../../core/types'
+import { childRunning, childStep, childTree } from '../session/child-sessions'
+import { threadChildren } from '../session/child-view'
 
 export type PublicItem = Pick<AcpItem, 'id' | 'kind' | 'text' | 'status' | 'exitCode' | 'draftLength' | 'hadContext' | 'retryOf' | 'authRequired' | 'tool' | 'at' | 'phase' | 'severity' | 'files' | 'ms' | 'usage'>
   & { children?: { name: string; status: string; tools?: { name: string; status: string }[]; report?: string }[] }
@@ -21,7 +23,8 @@ function recentItems(feed: AcpItem[], desktopClipped = false) {
   let clipped = false
   for (let i = feed.length - 1; i >= 0; i--) {
     const { id, kind, text } = feed[i]
-    if (kind === 'thought') continue
+    // a subagent's own steps show under it, in the subagent list
+    if (kind === 'thought' || feed[i].parent) continue
     if (items.length >= 40 || remaining <= 0) { clipped = true; break }
     if (text.length > remaining) clipped = true
     if (kind === 'user' && text.length > remaining) {
@@ -31,6 +34,20 @@ function recentItems(feed: AcpItem[], desktopClipped = false) {
     remaining -= text.length
   }
   return { items: items.reverse(), clipped, desktopClipped }
+}
+
+/** The thread's subagents for the phone: what each is and does, and its last steps. */
+function subagents(a: Agent) {
+  const tree = childTree(threadChildren(a)).slice(0, 16)
+  if (!tree.length) return undefined
+  return tree.map(({ child: c, depth }) => ({
+    id: c.id.slice(0, 200), name: c.name.slice(0, 190), status: c.status.slice(0, 40), depth, running: childRunning(c),
+    ...((c.role || c.model) && { meta: [c.role, c.model].filter(Boolean).join(' · ').slice(0, 160) }),
+    ...(childStep(c) && { step: childStep(c)!.slice(0, 200) }),
+    ...(c.startedAt && { startedAt: c.startedAt }), ...(c.endedAt && { endedAt: c.endedAt }),
+    recent: c.feed.filter(i => i.kind !== 'thought').slice(-8).map(i => publicItem(i, 600)),
+    ...(c.report && { report: c.report.slice(-2000) }),
+  }))
 }
 
 export function guiSnapshot(a: Agent, watching: boolean) {
@@ -50,7 +67,7 @@ export function guiSnapshot(a: Agent, watching: boolean) {
   const decision = head && head.proposal !== null && head.question.length <= 2048 && (head.detail?.length ?? 0) <= 4096
     && head.options.length <= 12 && head.options.every(o => o.label.length <= 160)
     ? {
-        question: head.question, detail: head.detail,
+        question: head.question, detail: head.detail, ...(head.from && { from: head.from.slice(0, 120) }),
         hasProposal: !!head.proposal,
         // Small edits travel with the request so the phone can review them inline.
         proposal: head.proposal && JSON.stringify(head.proposal).length <= 16_000 ? head.proposal : undefined,
@@ -87,6 +104,7 @@ export function guiSnapshot(a: Agent, watching: boolean) {
     canSend: !!live?.ready && !live.busy && !pending.length && !live.changingModel
       && !live.cancelling && !live.sendingQueued && !live.queue?.length,
     history: watching ? recentItems(a.acpFeed ?? [], a.acpHistoryClipped) : undefined,
+    subagents: watching ? subagents(a) : undefined,
   }
 }
 
