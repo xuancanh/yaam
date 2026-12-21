@@ -55,3 +55,13 @@ describe('what a step is, whichever agent sent it', () => {
     expect(piTerminal({ _meta: { terminal_output: { data: 'hi\n' }, terminal_exit: { exit_code: 2 } } })).toEqual({ output: 'hi\n', exitCode: 2 })
   })
 })
+
+describe('step display helpers', () => {
+  it('shows paths relative to the session and a thought body without its heading', async () => {
+    const { relative, withoutHeading } = await import('./gui-steps')
+    expect(relative('Edit /repo/src/a.ts', '/repo')).toBe('Edit src/a.ts')
+    expect(relative('Edit /repo2/a.ts', '/repo')).toBe('Edit /repo2/a.ts')
+    expect(withoutHeading('**Tracing the path**\n\nThe body.', 'Tracing the path')).toBe('The body.')
+    expect(withoutHeading('Plain text', 'Other')).toBe('Plain text')
+  })
+})

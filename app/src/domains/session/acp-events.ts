@@ -539,7 +539,8 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
           const call = feed.findLast(i => i.kind === 'tool' && (i.callId === b.toolCallId || i.callId === b.terminalId))
           const child = feed.flatMap(i => i.children ?? []).find(c => c.id === b.sessionId)
           const name = str(b.title) || call?.command || call?.text || child?.name || (b.type === 'subagent' ? 'Subagent' : b.type === 'terminal' ? 'Terminal' : 'Background task')
-          return [{ id: clip(ref, 200), name: clip(name, 200), type: str(b.type) || 'terminal', state: 'running', ...(call && { toolCallId: call.callId }), at: Date.now() }]
+          // Listed for awareness; the agent offers no way to stop them from here.
+          return [{ id: clip(ref, 200), name: clip(name, 200), type: str(b.type) || 'terminal', state: 'running', canStop: false, ...(call && { toolCallId: call.callId }), at: Date.now() }]
         })
         patchGui(id, { tasks })
         break

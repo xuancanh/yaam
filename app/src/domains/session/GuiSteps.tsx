@@ -10,7 +10,7 @@ import { Markdown, MarkdownLinks } from '../../components/Markdown'
 import { ProposedChanges } from '../../components/ProposedChanges'
 import { openExternal } from '../../infrastructure/native/open'
 import { duration } from './gui-work'
-import { isExplore, stepDone, toolColor, tokens } from './gui-steps'
+import { StepCwd, isExplore, relative, stepDone, toolColor, tokens } from './gui-steps'
 
 const secondary = { color: 'var(--mut)', fontSize: 12 }
 const card = { background: 'var(--panel)', border: '1px solid var(--line2)', borderRadius: 12, padding: '10px 12px' }
@@ -34,13 +34,13 @@ export function FileChips({ locations }: { locations?: AcpItem['locations'] }) {
   if (!locations?.length) return null
   const seen = new Set<string>()
   const unique = locations.filter(l => !seen.has(l.path + ':' + (l.line ?? '')) && seen.add(l.path + ':' + (l.line ?? '')))
-  return <span className="gui-chips" style={{ display: 'inline-flex', flexWrap: 'wrap', gap: 4, marginLeft: 6, verticalAlign: 'middle' }}>
+  return <span className="gui-files" style={{ display: 'inline-flex', flexWrap: 'wrap', gap: 4, marginLeft: 6, verticalAlign: 'middle' }}>
     {unique.slice(0, 8).map(l => {
       const label = base(l.path) + (l.line ? ':' + l.line : '')
       return links?.file
-        ? <button key={l.path + l.line} className="gui-chip mono" title={'Open ' + l.path + (l.line ? ' at line ' + l.line : '')}
+        ? <button key={l.path + l.line} className="gui-file mono" title={'Open ' + l.path + (l.line ? ' at line ' + l.line : '')}
             onClick={e => { e.stopPropagation(); e.preventDefault(); links.file!(l.path, l.line) }}>{label}</button>
-        : <span key={l.path + l.line} className="gui-chip mono" title={l.path}>{label}</span>
+        : <span key={l.path + l.line} className="gui-file mono" title={l.path}>{label}</span>
     })}
     {unique.length > 8 && <span style={{ ...secondary, fontSize: 11 }}>+{unique.length - 8}</span>}
   </span>
@@ -59,13 +59,14 @@ function Counts({ files }: { files?: AcpItem['files'] }) {
 /** The files an edit changed, each opening at its first changed line. */
 function EditedFiles({ files }: { files: NonNullable<AcpItem['files']> }) {
   const links = useContext(MarkdownLinks)
+  const cwd = useContext(StepCwd)
   return <div style={{ display: 'grid', gap: 2, marginTop: 4 }}>
     {files.map(f => <div key={f.path} className="mono" style={{ fontSize: 11.5, display: 'flex', gap: 6, alignItems: 'baseline' }}>
       <span style={{ color: 'var(--dim)', width: 52, flex: 'none' }}>{f.kind === 'add' ? 'Added' : f.kind === 'delete' ? 'Deleted' : 'Edited'}</span>
       {links?.file
         ? <button className="link-btn mono" style={{ fontSize: 11.5, color: 'var(--text2)', textAlign: 'left' }} title={'Open ' + f.path}
-            onClick={() => links.file!(f.path, f.line)}>{f.path}</button>
-        : <span style={{ color: 'var(--text2)' }}>{f.path}</span>}
+            onClick={() => links.file!(f.path, f.line)}>{relative(f.path, cwd)}</button>
+        : <span style={{ color: 'var(--text2)' }}>{relative(f.path, cwd)}</span>}
       <Counts files={[f]} />
     </div>)}
   </div>
@@ -74,24 +75,26 @@ function EditedFiles({ files }: { files: NonNullable<AcpItem['files']> }) {
 /** One step: what it did, the files it named, how long it ran, and its output
  *  or diff behind a click (open when it failed, or while a command runs). */
 export const Step = memo(function Step({ item }: { item: AcpItem }) {
+  const cwd = useContext(StepCwd)
   const running = !stepDone(item)
   const elapsed = useElapsed(running ? item.started : undefined)
   const execute = item.tool === 'execute'
-  const label = item.text || 'Tool call'
+  const label = relative(item.text || 'Tool call', cwd)
+  const command = item.command && relative(item.command, cwd)
   const time = running ? elapsed : item.ms
   const body = !!(item.detail || item.diffs?.length || (item.files?.length ?? 0) > 1)
   const head = <>
     <span style={{ display: 'inline-block', width: 6, height: 6, borderRadius: 3, marginRight: 8, verticalAlign: 'middle', background: toolColor(item.status),
       animation: running ? 'cpulse 1.1s ease-in-out infinite' : undefined }} />
     <span className={execute && !item.command ? 'mono' : undefined} style={{ color: 'var(--text2)' }}>{execute && !item.command ? '$ ' : ''}{label}</span>
-    {item.command && item.command !== label && <span className="mono" style={{ color: 'var(--dim)', fontSize: 11 }}> $ {item.command.length > 120 ? item.command.slice(0, 119) + '…' : item.command}</span>}
+    {command && command !== label && <span className="mono" style={{ color: 'var(--dim)', fontSize: 11 }}> $ {command.length > 120 ? command.slice(0, 119) + '…' : command}</span>}
     <Counts files={item.files} />
     {item.exitCode ? <span style={{ color: 'var(--red-soft)' }}> · exit {item.exitCode}</span> : null}
     {time != null && time >= 1000 && <span style={{ color: 'var(--dim)' }}> · {duration(time)}</span>}
     {running && item.progress && <span style={{ color: 'var(--dim)' }}> · {item.progress}</span>}
     {!item.files?.length && <FileChips locations={item.locations} />}
   </>
-  if (!body) return <div style={secondary}>{head}</div>
+  if (!body) return <div className="gui-step-row" style={secondary}>{head}</div>
   const open = item.status === 'failed' || (running && execute && !!item.detail)
   return <details className="gui-step" style={secondary} open={open || undefined}>
     <summary style={{ cursor: 'pointer' }}>{head}</summary>
@@ -104,6 +107,7 @@ export const Step = memo(function Step({ item }: { item: AcpItem }) {
 /** Reads, searches and listings in a row, as one "Explored" block: the
  *  question the agent was answering matters more than each command. */
 export function Explored({ items }: { items: AcpItem[] }) {
+  const cwd = useContext(StepCwd)
   const running = items.some(i => !stepDone(i))
   const files = new Set(items.flatMap(i => (i.actions?.filter(a => a.type === 'read').map(a => a.path ?? a.name ?? '') ?? []).concat(
     i.tool === 'read' && !i.actions ? i.locations?.map(l => l.path) ?? [] : []))).size
@@ -114,7 +118,7 @@ export function Explored({ items }: { items: AcpItem[] }) {
       <span style={{ color: 'var(--text2)' }}>{running ? 'Exploring' : 'Explored'}</span>{recap && ' · ' + recap}
     </summary>
     <div style={{ display: 'grid', gap: 3, marginTop: 4, paddingLeft: 12 }}>
-      {items.map(i => <div key={i.id}><span style={{ color: 'var(--dim)' }}>└ </span>{i.text}<FileChips locations={i.locations} /></div>)}
+      {items.map(i => <div key={i.id}><span style={{ color: 'var(--dim)' }}>└ </span>{relative(i.text, cwd)}<FileChips locations={i.locations} /></div>)}
     </div>
   </details>
 }
@@ -168,7 +172,7 @@ export function EventRow({ item }: { item: AcpItem }) {
     ? <details className="gui-event" style={secondary} open={warn || undefined}><summary style={{ cursor: 'pointer' }}>{head}</summary>
         <div style={{ whiteSpace: 'pre-wrap', marginTop: 4, paddingLeft: 18, maxHeight: 240, overflow: 'auto' }}>{item.detail}</div>
       </details>
-    : <div className="gui-event" style={secondary}>{head}</div>
+    : <div className="gui-event gui-step-row" style={secondary}>{head}</div>
 }
 
 const turnStarts = new Map<string, number>()
@@ -187,13 +191,15 @@ export function ActivityLine({ turn, label, heading, step, stepSince, status, wr
   const total = useElapsed(turnStarts.get(turn)) ?? 0
   const stepFor = useElapsed(stepSince)
   const now = status?.text ?? step
-  return <span role="status" className="gui-activity" style={{ ...secondary, display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', columnGap: 0, whiteSpace: 'pre-wrap' }}>
-    <span className="gui-shimmer" style={{ color: 'var(--accent)', fontWeight: 500 }}>{heading ?? label}</span>
-    {now && <span className={status ? undefined : 'mono'} style={{ color: 'var(--text2)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '60ch' }}
-      title={status?.detail ?? now}> · {now}{status?.detail ? ' · ' + status.detail : ''}{!status && stepFor != null && stepFor >= 3000 ? ' · ' + duration(stepFor) : ''}</span>}
-    <span> · {duration(total)}</span>
-    {!!written && written >= 50 && <span title="Estimated from the text streamed this turn"> · ↓ ~{tokens(written)} tokens</span>}
-    <span style={{ color: 'var(--dim)' }}> · Esc to stop</span>
+  const sep = <span style={{ color: 'var(--dim)' }}>{' · '}</span>
+  return <span role="status" className="gui-activity" style={{ ...secondary, display: 'block', lineHeight: 1.6 }}>
+    <span className="gui-shimmer" style={{ fontWeight: 500 }}>{heading ?? label}</span>
+    {now && <>{sep}<span style={{ color: 'var(--text2)', display: 'inline-block', maxWidth: '56ch', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', verticalAlign: 'bottom' }}
+      title={status?.detail ?? now}>{now}{status?.detail ? ' · ' + status.detail : ''}</span>
+      {!status && stepFor != null && stepFor >= 3000 && <span style={{ color: 'var(--dim)' }}>{' (' + duration(stepFor) + ')'}</span>}</>}
+    {sep}<span>{duration(total)}</span>
+    {!!written && written >= 50 && <>{sep}<span title="Estimated from the text streamed this turn">↓ ~{tokens(written)} tokens</span></>}
+    {sep}<span style={{ color: 'var(--dim)' }}>Esc to stop</span>
   </span>
 }
 

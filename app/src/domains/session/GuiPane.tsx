@@ -28,7 +28,7 @@ import { Icon } from '../../components/ui'
 import { deliverAcpAnswer, guiError, interruptGui, patchGui, setGuiDraft } from './acp-events'
 import { failedItem, turnEndLabel, workSummary } from './gui-work'
 import { ActivityLine, EventRow, FoldedSteps, LimitMeters, PlanCard, Step } from './GuiSteps'
-import { liveActivity, stepDone, toolColor, tokens } from './gui-steps'
+import { StepCwd, liveActivity, stepDone, toolColor, tokens, withoutHeading } from './gui-steps'
 import { readThreadHistory, searchThreadHistory } from './thread-history'
 
 const row = { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } as const
@@ -67,20 +67,21 @@ const Item = memo(function Item({ item, name, compact, onEdit }: { item: AcpItem
     case 'assistant':
       // Commentary between steps reads quieter than the answer.
       return item.phase === 'commentary'
-        ? <div className="gui-prose gui-commentary" aria-label={name + ' commentary'} style={{ color: 'var(--text2)', fontSize: '0.94em' }}><Markdown text={item.text} /></div>
+        ? <div className="gui-prose gui-commentary" aria-label={name + ' commentary'} style={{ color: 'var(--mut)', fontSize: '0.92em' }}><Markdown text={item.text} /></div>
         : <div className="gui-prose" aria-label={name}><Markdown text={item.text} /></div>
     case 'thought':
-      return <details style={secondary}><summary style={{ cursor: 'pointer' }}>{item.title ?? 'Thinking'}</summary><Markdown text={item.text} /></details>
+      return <details className="gui-step gui-thought" style={secondary}><summary style={{ cursor: 'pointer' }}>{item.title ?? 'Thinking'}</summary>
+        <div style={{ paddingLeft: 12, marginTop: 4 }}><Markdown text={item.title ? withoutHeading(item.text, item.title) : item.text} /></div></details>
     case 'event':
       return <EventRow item={item} />
     case 'tool': {
       const open = item.status === 'failed'
-      if (item.children?.length) return <details style={secondary} open={!['completed', 'failed'].includes(item.status ?? '') || open}>
+      if (item.children?.length) return <details className="gui-step" style={secondary} open={!['completed', 'failed'].includes(item.status ?? '') || open}>
         <summary style={{ cursor: 'pointer' }}><ToolTitle item={item} /> · {item.children.length === 1 ? item.children[0].name || 'Subagent' : item.children.length + ' subagents'}</summary>
         {item.children.map(child => <div key={child.id} style={{ marginTop: 6, paddingLeft: 12, borderLeft: '2px solid var(--line2)', display: 'grid', gap: 3 }}>
           <div><span style={{ color: 'var(--text2)' }}>{child.name || 'Subagent'}</span> · {child.status || 'running'}
             {(child.steps ?? child.tools?.length ?? 0) > 0 && ' · ' + (child.steps ?? child.tools!.length) + ' step' + ((child.steps ?? child.tools!.length) === 1 ? '' : 's')}</div>
-          {child.prompt && <details><summary style={{ cursor: 'pointer' }}>Task</summary><div style={{ whiteSpace: 'pre-wrap', maxHeight: 160, overflow: 'auto' }}>{child.prompt}</div></details>}
+          {child.prompt && <details className="gui-step"><summary style={{ cursor: 'pointer' }}>Task</summary><div style={{ whiteSpace: 'pre-wrap', maxHeight: 160, overflow: 'auto' }}>{child.prompt}</div></details>}
           {child.tools?.map((tool, i) => <div key={i} className="mono"><span style={{ color: toolColor(tool.status) }}>●</span> {tool.name}</div>)}
           {child.report && <div className="gui-prose" style={{ ...card, color: 'var(--text2)', fontSize: 13 }}><Markdown text={child.report} /></div>}
         </div>)}
@@ -112,7 +113,7 @@ const Work = memo(function Work({ items, live, name, open }: { items: AcpItem[];
   const step = live ? liveStep(items.at(-1)!) : undefined
   return <details className="gui-work" style={secondary} open={open}>
     <summary style={{ cursor: 'pointer', color: step ? 'var(--text2)' : undefined }}>
-      {step ? <span className="mono">{step}</span> : workSummary(items)}
+      {step ? <><span style={{ color: 'var(--text2)' }}>{step}</span><span style={{ color: 'var(--dim)' }}>{' · ' + workSummary(items)}</span></> : workSummary(items)}
       {failed > 0 && <span style={{ color: 'var(--red-soft)' }}> · {failed} failed</span>}
     </summary>
     <div style={{ display: 'grid', gap: 6, marginTop: 6, paddingLeft: 12, borderLeft: '2px solid var(--line2)' }}>
@@ -501,7 +502,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
             <div style={{ ...secondary, marginTop: 4 }}>{agent.name} in {agent.cwd?.split('/').filter(Boolean).at(-1) ?? agent.cwd}</div>
           </div>}
           {agent.acpHistoryClipped && <EarlierMessages key={id + ':' + (agent.cliSessionId ?? '')} id={id} feed={feed} scroller={scroller} name={agent.name} steps={steps} railPlan={rail} handle={earlier} />}
-          <Transcript feed={feed} name={agent.name} busy={busy} onReview={reviewTurn} steps={steps} railPlan={rail} onEdit={startEdit} lastTurnFiles={agent.acpTurnDiff?.files ?? 0} />
+          <StepCwd.Provider value={agent.cwd ?? ''}><Transcript feed={feed} name={agent.name} busy={busy} onReview={reviewTurn} steps={steps} railPlan={rail} onEdit={startEdit} lastTurnFiles={agent.acpTurnDiff?.files ?? 0} /></StepCwd.Provider>
           {boot && <>
             <UserBubble text={boot} />
             <span role="status" style={{ ...secondary, color: 'var(--accent)' }}>Starting {agent.name}…</span>

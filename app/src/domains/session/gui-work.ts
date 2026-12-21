@@ -17,6 +17,14 @@ function toolKind(item: AcpItem) {
 export function workSummary(items: AcpItem[]) {
   const count = new Map<string, number>()
   for (const item of items) if (item.kind === 'tool') {
+    // Codex parses one command into several reads and searches.
+    if (item.actions?.length) {
+      for (const a of item.actions) {
+        const key = a.type === 'read' ? 'read' : 'search'
+        count.set(key, (count.get(key) ?? 0) + 1)
+      }
+      continue
+    }
     const kind = toolKind(item)
     const key = ['edit', 'delete', 'move'].includes(kind) ? 'edit' : kind
     count.set(key, (count.get(key) ?? 0) + 1)
