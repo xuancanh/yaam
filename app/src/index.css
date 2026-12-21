@@ -1067,3 +1067,19 @@ button {
 .gui-work[open] > summary::before { transform: rotate(90deg); }
 
 .run-ticker:hover { background: var(--bg3) !important; }
+
+/* GUI thread steps: file chips, the live activity line */
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.gui-chip {
+  font-size: 10.5px; line-height: 1.5; padding: 0 6px; border-radius: 5px; border: 1px solid var(--line2);
+  background: var(--bg); color: var(--text2); cursor: pointer; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+span.gui-chip { cursor: default; }
+.gui-chip:hover { border-color: var(--accent); color: var(--text); }
+.gui-shimmer {
+  background: linear-gradient(90deg, var(--accent) 0%, var(--accent) 40%, var(--text) 50%, var(--accent) 60%, var(--accent) 100%);
+  background-size: 300% 100%; -webkit-background-clip: text; background-clip: text; color: transparent !important;
+  animation: gui-shimmer 2.4s linear infinite;
+}
+@keyframes gui-shimmer { from { background-position: 100% 0; } to { background-position: 0 0; } }
+@media (prefers-reduced-motion: reduce) { .gui-shimmer { animation: none; color: var(--accent) !important; background: none; } }

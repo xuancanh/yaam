@@ -176,7 +176,8 @@ export function GuiWork({ rows, live }: { rows: GuiRow[]; live: boolean }) {
         {rows.map(r => (
           <div key={r.id} className={`gwrow${failed(r) ? ' failed' : ''}`}>
             <span className={`rdot ${failed(r) ? 'failed' : finished(r) ? 'done' : 'running'}`} />
-            <span className="gwtext">{r.kind === 'plan' ? 'Updated the plan' : r.text}{r.exitCode ? ` · exit ${r.exitCode}` : ''}</span>
+            <span className="gwtext">{r.kind === 'plan' ? 'Updated the plan' : r.text}{r.exitCode ? ` · exit ${r.exitCode}` : ''}
+              {r.files?.length ? <span className="gwcount"> +{r.files.reduce((n, f) => n + f.add, 0)} −{r.files.reduce((n, f) => n + f.del, 0)}</span> : null}</span>
           </div>
         ))}
       </div>
@@ -188,5 +189,6 @@ export function GuiWork({ rows, live }: { rows: GuiRow[]; live: boolean }) {
 export function turnEnd(row: GuiRow, rows: GuiRow[]): string {
   const i = rows.indexOf(row)
   const start = rows.slice(0, i).findLast(r => r.kind === 'user')
-  return turnEndLabel(row.text, start?.at, row.at)
+  const used = row.usage?.total
+  return turnEndLabel(row.text, start?.at, row.at) + (used ? ' · ' + (used >= 1000 ? (used / 1000).toFixed(1).replace(/\.0$/, '') + 'k' : used) + ' tokens' : '')
 }

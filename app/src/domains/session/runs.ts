@@ -122,12 +122,17 @@ export function liveStepOf(a: Pick<Agent, 'acp' | 'acpFeed' | 'acpLive' | 'respo
     if (!a.acpLive?.busy) return ''
     if (a.acpLive.pending?.length) return 'Waiting for your approval'
     if (a.acpLive.questions?.length) return 'Waiting for your answer'
+    if (a.acpLive.status?.text) return a.acpLive.status.text
     const feed = a.acpFeed ?? []
     const start = feed.findLastIndex(i => i.kind === 'user')
-    const last = feed.slice(start + 1).findLast(i => i.kind !== 'plan')
+    const turn = feed.slice(start + 1)
+    const last = turn.findLast(i => i.kind !== 'plan' && i.kind !== 'event')
+    // The newest thought heading is what the agent says it is doing (Codex,
+    // Gemini, agy); it stays the status through the steps that follow.
+    const heading = turn.findLast(i => i.kind === 'thought' && i.title)?.title
     if (!last) return 'Thinking'
-    if (last.kind === 'tool') return ['completed', 'failed'].includes(last.status ?? '') ? 'Thinking' : last.text || 'Using a tool'
-    if (last.kind === 'thought') return 'Thinking'
+    if (last.kind === 'tool') return ['completed', 'failed'].includes(last.status ?? '') ? heading ?? 'Thinking' : last.text || 'Using a tool'
+    if (last.kind === 'thought') return last.title ?? heading ?? 'Thinking'
     if (last.kind === 'assistant') return 'Writing the reply'
     return 'Working'
   }

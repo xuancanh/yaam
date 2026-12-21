@@ -27,6 +27,8 @@ import { Markdown } from '../../components/Markdown'
 import { Icon } from '../../components/ui'
 import { deliverAcpAnswer, guiError, interruptGui, patchGui, setGuiDraft } from './acp-events'
 import { failedItem, turnEndLabel, workSummary } from './gui-work'
+import { ActivityLine, EventRow, FoldedSteps, LimitMeters, PlanCard, Step } from './GuiSteps'
+import { liveActivity, stepDone, toolColor, tokens } from './gui-steps'
 import { readThreadHistory, searchThreadHistory } from './thread-history'
 
 const row = { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } as const
@@ -36,7 +38,6 @@ const column = { width: '100%', maxWidth: 'var(--gui-width)', margin: '0 auto', 
 const button = { flex: 'none', padding: '5px 11px', fontSize: 12 }
 const select = { ...button, maxWidth: 180, padding: '4px 8px', color: 'var(--text2)', background: 'transparent', border: '1px solid transparent', borderRadius: 8 }
 const round = { flex: 'none', width: 30, height: 30, borderRadius: 15, display: 'grid', placeItems: 'center', padding: 0 } as const
-const toolColor = (status?: string) => status === 'failed' ? 'var(--red-soft)' : status === 'completed' ? 'var(--green)' : 'var(--amber)'
 
 function ToolTitle({ item }: { item: AcpItem }) {
   return <>
@@ -64,34 +65,30 @@ const Item = memo(function Item({ item, name, compact, onEdit }: { item: AcpItem
     case 'user':
       return <UserBubble id={item.id} text={item.text} onEdit={onEdit && item.rewind ? () => onEdit(item) : undefined} />
     case 'assistant':
-      return <div className="gui-prose" aria-label={name}><Markdown text={item.text} /></div>
+      // Commentary between steps reads quieter than the answer.
+      return item.phase === 'commentary'
+        ? <div className="gui-prose gui-commentary" aria-label={name + ' commentary'} style={{ color: 'var(--text2)', fontSize: '0.94em' }}><Markdown text={item.text} /></div>
+        : <div className="gui-prose" aria-label={name}><Markdown text={item.text} /></div>
     case 'thought':
-      return <details style={secondary}><summary style={{ cursor: 'pointer' }}>Thinking</summary><Markdown text={item.text} /></details>
+      return <details style={secondary}><summary style={{ cursor: 'pointer' }}>{item.title ?? 'Thinking'}</summary><Markdown text={item.text} /></details>
+    case 'event':
+      return <EventRow item={item} />
     case 'tool': {
       const open = item.status === 'failed'
-      if (item.children?.length) return <details style={secondary} open={!['completed', 'failed'].includes(item.status ?? '')}>
-        <summary style={{ cursor: 'pointer' }}><ToolTitle item={item} /> · {item.children.length} subagents</summary>
-        {item.children.map(child => <div key={child.id} style={{ marginTop: 6, paddingLeft: 12, borderLeft: '2px solid var(--line2)' }}>
-          {child.name || 'Subagent'} · {child.status || 'running'}
-          {child.tools?.map((tool, i) => <div key={i} className="mono">{tool.name} · {tool.status}</div>)}
+      if (item.children?.length) return <details style={secondary} open={!['completed', 'failed'].includes(item.status ?? '') || open}>
+        <summary style={{ cursor: 'pointer' }}><ToolTitle item={item} /> · {item.children.length === 1 ? item.children[0].name || 'Subagent' : item.children.length + ' subagents'}</summary>
+        {item.children.map(child => <div key={child.id} style={{ marginTop: 6, paddingLeft: 12, borderLeft: '2px solid var(--line2)', display: 'grid', gap: 3 }}>
+          <div><span style={{ color: 'var(--text2)' }}>{child.name || 'Subagent'}</span> · {child.status || 'running'}
+            {(child.steps ?? child.tools?.length ?? 0) > 0 && ' · ' + (child.steps ?? child.tools!.length) + ' step' + ((child.steps ?? child.tools!.length) === 1 ? '' : 's')}</div>
+          {child.prompt && <details><summary style={{ cursor: 'pointer' }}>Task</summary><div style={{ whiteSpace: 'pre-wrap', maxHeight: 160, overflow: 'auto' }}>{child.prompt}</div></details>}
+          {child.tools?.map((tool, i) => <div key={i} className="mono"><span style={{ color: toolColor(tool.status) }}>●</span> {tool.name}</div>)}
+          {child.report && <div className="gui-prose" style={{ ...card, color: 'var(--text2)', fontSize: 13 }}><Markdown text={child.report} /></div>}
         </div>)}
       </details>
-      return item.detail
-        ? <details style={secondary} open={open}><summary style={{ cursor: 'pointer' }}><ToolTitle item={item} /></summary>
-          <pre className="mono" style={{ ...card, padding: '8px 10px', marginTop: 6, fontSize: 11.5, whiteSpace: 'pre-wrap', maxHeight: 240, overflow: 'auto' }}>{item.detail}</pre>
-        </details>
-        : <div style={secondary}><ToolTitle item={item} /></div>
+      return <Step item={item} />
     }
     case 'plan':
-      if (compact) {
-        const steps = item.text.split('\n').filter(Boolean)
-        const done = steps.filter(l => l.startsWith('✓ ')).length
-        return <details className="gui-work" style={secondary}>
-          <summary style={{ cursor: 'pointer' }}>Plan · {done} of {steps.length} done</summary>
-          <div style={{ whiteSpace: 'pre-wrap', marginTop: 6, paddingLeft: 12, borderLeft: '2px solid var(--line2)' }}>{item.text}</div>
-        </details>
-      }
-      return <div style={{ ...card, ...secondary, whiteSpace: 'pre-wrap' }}><div style={{ color: 'var(--text2)', fontWeight: 600, marginBottom: 4 }}>Plan</div>{item.text}</div>
+      return <PlanCard item={item} compact={compact && !item.markdown} />
     case 'error':
       return <div role="alert" style={{ color: 'var(--red-soft)', fontSize: 13 }}>{item.text}</div>
     default:
@@ -103,30 +100,9 @@ function Key({ n }: { n: number }) {
   return n < 10 ? <span aria-hidden className="mono" style={{ opacity: .55, marginRight: 6, fontSize: 11 }}>{n}</span> : null
 }
 
-/** Turn progress with elapsed time. Only this line ticks each second. */
-const turnStarts = new Map<string, number>()
-function BusyLine({ turn, label }: { turn: string; label: string }) {
-  // Survives remounts, such as an approval card hiding the line mid-turn.
-  if (!turnStarts.has(turn)) {
-    if (turnStarts.size > 50) turnStarts.clear()
-    turnStarts.set(turn, Date.now())
-  }
-  const start = turnStarts.get(turn)!
-  const [, tick] = useState(0)
-  useEffect(() => {
-    const timer = window.setInterval(() => tick(n => n + 1), 1000)
-    return () => window.clearInterval(timer)
-  }, [])
-  const s = Math.floor((Date.now() - start) / 1000)
-  return <span role="status" style={{ ...secondary, color: 'var(--accent)' }}>
-    {label} · {s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's'}
-    <span style={{ color: 'var(--dim)' }}> · Esc to stop</span>
-  </span>
-}
-
 function liveStep(item: AcpItem) {
-  if (item.kind === 'thought') return 'Thinking'
-  return item.status === 'completed' || item.status === 'failed' ? undefined : item.text || 'Working'
+  if (item.kind === 'thought') return item.title ?? 'Thinking'
+  return stepDone(item) ? undefined : (item.text || 'Working') + (item.progress ? ' · ' + item.progress : '')
 }
 
 /** One turn's tool calls and thinking, folded to a recap. The answer, plans,
@@ -140,7 +116,7 @@ const Work = memo(function Work({ items, live, name, open }: { items: AcpItem[];
       {failed > 0 && <span style={{ color: 'var(--red-soft)' }}> · {failed} failed</span>}
     </summary>
     <div style={{ display: 'grid', gap: 6, marginTop: 6, paddingLeft: 12, borderLeft: '2px solid var(--line2)' }}>
-      {items.map(item => <Item key={item.id} item={item} name={name} />)}
+      <FoldedSteps items={items} render={item => <Item key={item.id} item={item} name={name} />} />
     </div>
   </details>
 })
@@ -164,7 +140,7 @@ const workItem = (i: AcpItem) => i.kind === 'thought' || (i.kind === 'tool' && !
 function TurnEnd({ item, started, edited, onReview }: { item: AcpItem; started?: number; edited: number; onReview?: () => void }) {
   return <div className="gui-turn-end" style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--dim)', fontSize: 12 }}>
     <span style={{ flex: 1, height: 1, background: 'var(--line)' }} />
-    <span>{turnEndLabel(item.text, started, item.at)}</span>
+    <span>{turnEndLabel(item.text, started, item.at)}{item.usage?.total ? ' · ' + tokens(item.usage.total) + ' tokens' : ''}</span>
     {edited > 0 && onReview && <button className="link-btn" onClick={onReview} style={{ fontSize: 12, color: 'var(--accent)' }}>Review {edited} changed file{edited > 1 ? 's' : ''}</button>}
     <span style={{ flex: 1, height: 1, background: 'var(--line)' }} />
   </div>
@@ -219,7 +195,7 @@ const Transcript = memo(function Transcript({ feed: all, name, busy, onReview, s
     const sub = nested.get(first.callId ?? '')
     if (sub) return steps === 'hidden' ? null : <Subagent key={first.id} item={first} steps={sub} name={name} />
     if (work(first) && steps === 'hidden') return null
-    if (work(first) && steps === 'all') return group.map(item => <Item key={item.id} item={item} name={name} />)
+    if (work(first) && steps === 'all') return <FoldedSteps key={first.id} items={group} render={item => <Item key={item.id} item={item} name={name} />} />
     return group.length < 2 || !work(first)
       ? <Item key={first.id} item={first} name={name} compact={railPlan && first.kind === 'plan'} onEdit={busy ? undefined : onEdit} />
       : <Work key={first.id} items={group} live={busy && index === groups.length - 1} name={name} open={false} />
@@ -336,6 +312,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
   const agent = useConductorSelector(s => s.agents.find(a => a.id === initial.id)) ?? initial
   const { id, acpLive: live, status } = agent
   const feed = agent.acpFeed ?? []
+  const activity = useMemo(() => liveActivity(agent.acpFeed ?? []), [agent.acpFeed])
   const pending = live?.pending ?? []
   const decision = pending[0]
   const stopped = status === 'idle' || status === 'error'
@@ -531,7 +508,8 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
           </>}
           {busy && !decision && (live?.cancelling
             ? <span role="status" style={{ ...secondary, color: 'var(--accent)' }}>Stopping…</span>
-            : <BusyLine key={live?.turnId} turn={id + ':' + live?.connection + ':' + live?.turnId} label={live?.delivery === 'queued' ? 'Sending' : 'Working'} />)}
+            : <ActivityLine key={live?.turnId} turn={id + ':' + live?.connection + ':' + live?.turnId} label={live?.delivery === 'queued' ? 'Sending' : 'Working'}
+                status={live?.status} {...activity} />)}
         </div>
         {away && <button className="open-btn gui-latest" onClick={() => {
           const el = scroller.current
@@ -647,6 +625,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
               <GuiLookButton id={id} />
               <span style={{ flex: 1 }} />
               {sandbox.active && <span>{sandbox.label}</span>}
+              <LimitMeters limits={live?.limits} />
               {live?.usage && <span title={live.usage.used.toLocaleString() + ' / ' + live.usage.size.toLocaleString() + ' tokens'}
                 style={{ color: live.usage.used >= live.usage.size * .9 ? 'var(--amber)' : undefined }}>
                 {Math.round(live.usage.used / live.usage.size * 100)}% context

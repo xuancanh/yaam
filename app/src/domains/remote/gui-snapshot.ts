@@ -1,14 +1,18 @@
 import { guiSandboxStatus } from '../session/sandbox'
 import type { AcpItem, Agent } from '../../core/types'
 
-export type PublicItem = Pick<AcpItem, 'id' | 'kind' | 'text' | 'status' | 'exitCode' | 'draftLength' | 'hadContext' | 'retryOf' | 'authRequired' | 'tool' | 'at'> & { children?: { name: string; status: string; tools?: { name: string; status: string }[] }[] }
+export type PublicItem = Pick<AcpItem, 'id' | 'kind' | 'text' | 'status' | 'exitCode' | 'draftLength' | 'hadContext' | 'retryOf' | 'authRequired' | 'tool' | 'at' | 'phase' | 'severity' | 'files' | 'ms' | 'usage'>
+  & { children?: { name: string; status: string; tools?: { name: string; status: string }[]; report?: string }[] }
 
 /** What the phone sees of one thread item: no thinking, bounded fields. */
 export function publicItem(item: AcpItem, maxText: number): PublicItem {
-  const { id, kind, text, status, exitCode, children, draftLength, hadContext, retryOf, authRequired, tool, at } = item
+  const { id, kind, text, status, exitCode, children, draftLength, hadContext, retryOf, authRequired, tool, at, phase, severity, files, ms, usage } = item
   return { id, kind, draftLength, hadContext, retryOf, authRequired, text: text.slice(-maxText), status: status?.slice(0, 80), exitCode,
-    ...(tool && { tool: tool.slice(0, 24) }), ...(at && { at }),
-    children: children?.slice(0, 6).map(c => ({ name: c.name.slice(0, 190), status: c.status.slice(0, 40), tools: c.tools?.slice(-4).map(t => ({ name: t.name.slice(0, 90), status: t.status.slice(0, 40) })) })) }
+    ...(tool && { tool: tool.slice(0, 24) }), ...(at && { at }), ...(phase && { phase }), ...(severity && { severity }),
+    ...(files?.length && { files: files.slice(0, 8).map(f => ({ path: f.path.slice(-300), add: f.add, del: f.del })) }),
+    ...(ms != null && { ms }), ...(usage?.total && { usage: { total: usage.total } }),
+    children: children?.slice(0, 6).map(c => ({ name: c.name.slice(0, 190), status: c.status.slice(0, 40), tools: c.tools?.slice(-4).map(t => ({ name: t.name.slice(0, 90), status: t.status.slice(0, 40) })),
+      ...(c.report && { report: c.report.slice(-2000) }) })) }
 }
 
 function recentItems(feed: AcpItem[], desktopClipped = false) {

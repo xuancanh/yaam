@@ -862,7 +862,8 @@ function GuiConversation({ session, workspace, gui, onTasks }: { session: Sessio
             const row = group[0]
             if (isWorkRow(row)) return <GuiWork key={row.id} rows={group} live={gui.busy && gi === groups.length - 1} />
             if (row.kind === 'user' || row.kind === 'correction') return <div key={row.id} className="bubble-user">{row.text}</div>
-            if (row.kind === 'assistant') return <div key={row.id} className="botbody"><Markdown text={row.text} /></div>
+            if (row.kind === 'assistant') return <div key={row.id} className={'botbody' + (row.phase === 'commentary' ? ' commentary' : '')}><Markdown text={row.text} /></div>
+            if (row.kind === 'event') return <div key={row.id} className={'guinote event' + (row.severity === 'warning' ? ' warn' : '')}>{row.severity === 'warning' ? '⚠ ' : '◆ '}{row.text}</div>
             if (row.kind === 'notice' && row.at) return <div key={row.id} className="turnend"><span>{turnEnd(row, earlier.rows)}</span></div>
             const failed = row.kind === 'error' || row.status === 'failed' || !!row.exitCode
             return (
@@ -870,7 +871,8 @@ function GuiConversation({ session, workspace, gui, onTasks }: { session: Sessio
                 {row.text}
                 {row.children?.map((c, i) => <details key={i}>
                   <summary style={{ paddingBlock: 7 }}>↳ {c.name || 'Subagent'} · {c.status || 'Unknown'}</summary>
-                  {c.tools?.length ? c.tools.map((t, n) => <div key={n}>{t.status || 'Tool'} · {t.name}</div>) : 'No tool activity reported.'}
+                  {c.tools?.length ? c.tools.map((t, n) => <div key={n}>{t.status || 'Tool'} · {t.name}</div>) : !c.report && 'No tool activity reported.'}
+                  {c.report && <div className="botbody"><Markdown text={c.report} /></div>}
                 </details>)}
               </div>
             )
