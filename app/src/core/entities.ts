@@ -135,6 +135,13 @@ export interface SessionRuntimeState {
     controls?: GuiOption[]
     commands?: GuiCommandInfo[]
     usage?: { used: number; size: number; lastRequest: boolean }
+    /** Plan and rate limits the agent reported (Claude quota, Codex rate limits). */
+    limits?: GuiMeter[]
+    /** What the agent says it is doing beyond its steps: compacting,
+     *  reconnecting, waiting on a background terminal, running a hook. */
+    status?: { text: string; detail?: string }
+    /** The name the agent gave the conversation. */
+    title?: string
     /** Background shells, monitors and tasks the agent reported (Claude Code). */
     tasks?: GuiTask[]
     /** template settings applied when the agent connects, then cleared */
@@ -162,6 +169,17 @@ export interface SessionRuntimeState {
     /** a one-shot session ended its turn and is closing; the exit is its outcome */
     finished?: 'ok' | 'failed'
   }
+}
+
+/** One usage limit: how much is used and when it resets. */
+export interface GuiMeter {
+  id: string
+  label: string
+  /** percent, 0 to 100 */
+  used?: number
+  /** epoch ms */
+  resetsAt?: number
+  status?: 'ok' | 'warning' | 'exceeded'
 }
 
 export interface GuiCommandInfo {
@@ -215,10 +233,40 @@ export interface AcpItem {
   /** Local user entry eligible to copy into an empty draft, never automatically sent. */
   retryOf?: string
   id: string
-  kind: 'user' | 'correction' | 'assistant' | 'thought' | 'tool' | 'plan' | 'decision' | 'notice' | 'error'
+  /** `event`: something that happened during a turn (compaction, a hook, a
+   *  retry, an agent notice). Unlike `notice` it does not end the turn. */
+  kind: 'user' | 'correction' | 'assistant' | 'thought' | 'tool' | 'plan' | 'decision' | 'notice' | 'error' | 'event'
   text: string
   callId?: string
-  children?: { id: string; name: string; status: string; tools?: { name: string; status: string }[] }[]
+  children?: { id: string; name: string; status: string; tools?: { name: string; status: string }[]; steps?: number; prompt?: string; report?: string }[]
+  /** thought: its heading, which the status line shows while it is the newest */
+  title?: string
+  /** tool: the command it ran, when the title says what it did instead */
+  command?: string
+  /** tool: files it read or touched; they open at the line */
+  locations?: { path: string; line?: number }[]
+  /** tool: what an exploring command did (reads, searches, listings) */
+  actions?: { type: string; name?: string; path?: string; query?: string }[]
+  /** tool: files an edit changed, with line counts (kept in history) */
+  files?: { path: string; add: number; del: number; kind?: string; line?: number }[]
+  /** tool: the changed lines per file (live only, like `detail`) */
+  diffs?: { path: string; patch: string }[]
+  /** tool: how long it ran, and when it started (epoch ms) */
+  ms?: number
+  started?: number
+  /** tool: the latest progress message of a long call */
+  progress?: string
+  /** assistant: commentary between steps (Codex), not the answer */
+  phase?: 'commentary'
+  /** turn end: what the turn used */
+  usage?: { input?: number; output?: number; cached?: number; reasoning?: number; total?: number }
+  cost?: number
+  /** event: a link it carries, such as an MCP sign-in page */
+  url?: string
+  severity?: 'info' | 'warning'
+  /** plan: the agent's note on why the plan changed; markdown plans keep their text */
+  explanation?: string
+  markdown?: boolean
   exitCode?: number
   status?: string
   detail?: string

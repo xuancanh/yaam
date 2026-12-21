@@ -315,7 +315,8 @@ it('joins Claude v2 terminal snapshots and chunks to the referenced tool and sho
   expect(feed()).toHaveLength(1)
   expect(feed()[0]).toMatchObject({ text: 'node --test', exitCode: 0 })
   send({ sessionUpdate: 'tool_call_update', toolCallId: 'write', content: [{ type: 'diff', patch: { format: 'git_patch', text: '+module.exports = 42' } }] })
-  expect(feed()[1].detail).toBe('+module.exports = 42')
+  expect(feed()[1].diffs).toEqual([{ path: '', patch: '+module.exports = 42' }])
+  expect(feed()[1].files).toEqual([{ path: '', add: 1, del: 0 }])
   dispose()
 })
 
@@ -459,7 +460,8 @@ describe('template and external prompts', () => {
     applyAcpEvent(d, { agent: 'a1', kind: 'prompt', id: 1, text: 'fix the build' })
     applyAcpEvent(d, { agent: 'a1', kind: 'response', id: 1, result: { stopReason: 'end_turn' } })
     expect(stateRef.current.agents[0].acpLive?.finished).toBe('ok')
-    expect(stop).toHaveBeenCalledWith('a1', 'c1')
+    // after a moment, so a reply's trailing chunks can land
+    await vi.waitFor(() => expect(stop).toHaveBeenCalledWith('a1', 'c1'))
   })
 
   it('keeps a one-shot session open when the user cancels its turn', () => {
@@ -509,5 +511,97 @@ describe('codex goals, cost and questions', () => {
     applyAcpEvent(d, { agent: 'a1', kind: 'answered', requestId: 12 })
     expect(stateRef.current.agents[0].acpLive?.questions).toBeUndefined()
     expect(d.clearNeeds).toHaveBeenCalledWith('a1', 'Answered')
+  })
+})
+
+describe('what the terminals show, in the thread', () => {
+  const d = () => ({ stateRef, setNeedsInput: vi.fn(), clearNeeds: vi.fn() })
+  const up = (deps: ReturnType<typeof d>, update: Record<string, unknown>) => applyAcpEvent(deps, { agent: 'a1', kind: 'update', params: { update } })
+  const feed = () => stateRef.current.agents[0].acpFeed ?? []
+  const live = () => stateRef.current.agents[0].acpLive
+
+  it('keeps thought headings, nested plans, events and statuses', () => {
+    const deps = d()
+    applyAcpEvent(deps, { agent: 'a1', kind: 'prompt', id: 1, text: 'go' })
+    up(deps, { sessionUpdate: 'agent_thought_chunk', messageId: 'r#0', content: { text: '**Reading the config**\n\nfirst' } })
+    expect(feed().at(-1)).toMatchObject({ kind: 'thought', title: 'Reading the config' })
+    // Claude on ACP v2 nests the checklist
+    up(deps, { sessionUpdate: 'plan_update', plan: { type: 'items', planId: 'p', entries: [{ content: 'Read', status: 'completed' }, { content: 'Fix', status: 'in_progress' }] } })
+    expect(feed().at(-1)).toMatchObject({ kind: 'plan', text: '✓ Read\n→ Fix' })
+    up(deps, { sessionUpdate: 'plan_removed', planId: 'p' })
+    expect(feed().some(i => i.kind === 'plan')).toBe(false)
+    up(deps, { sessionUpdate: 'status_update', status: 'Reconnecting…', detail: 'stream closed' })
+    expect(live()?.status).toEqual({ text: 'Reconnecting…', detail: 'stream closed' })
+    up(deps, { sessionUpdate: 'compaction_update', compactionId: 'c', status: 'in_progress' })
+    expect(live()?.status?.text).toBe('Compacting context')
+    up(deps, { sessionUpdate: 'compaction_summary_chunk', compactionId: 'c', content: { text: 'We fixed the loader.' } })
+    up(deps, { sessionUpdate: 'compaction_update', compactionId: 'c', status: 'completed' })
+    expect(feed().at(-1)).toMatchObject({ kind: 'event', text: 'Context compacted', detail: 'We fixed the loader.' })
+    expect(live()?.status).toBeUndefined()
+    up(deps, { sessionUpdate: 'notice', severity: 'warning', title: 'Hook blocked the edit', description: 'lint failed' })
+    expect(feed().at(-1)).toMatchObject({ kind: 'event', severity: 'warning', text: 'Hook blocked the edit' })
+    // events do not end the turn: a later tool update still merges into its call
+    up(deps, { sessionUpdate: 'tool_call', toolCallId: 't', title: 'npm test', kind: 'execute', status: 'in_progress' })
+    up(deps, { sessionUpdate: 'notice', title: 'Retrying' })
+    up(deps, { sessionUpdate: 'tool_call_update', toolCallId: 't', status: 'completed', durationMs: 2100 })
+    expect(feed().filter(i => i.callId === 't')).toHaveLength(1)
+    expect(feed().find(i => i.callId === 't')).toMatchObject({ status: 'completed', ms: 2100 })
+  })
+
+  it('names a default-named thread after the agent title, never a renamed one', () => {
+    useAppStore.setState({ agents: [agent({ name: 'Codex', nameIsDefault: true })] })
+    up(d(), { sessionUpdate: 'session_info_update', title: 'Fix login bug' })
+    expect(stateRef.current.agents[0]).toMatchObject({ name: 'Fix login bug', acpLive: { title: 'Fix login bug' } })
+    useAppStore.setState({ agents: [agent({ name: 'Mine' })] })
+    up(d(), { sessionUpdate: 'session_info_update', title: 'Other' })
+    expect(stateRef.current.agents[0].name).toBe('Mine')
+  })
+
+  it('merges limits, lists background work and reads turn usage', () => {
+    const deps = d()
+    up(deps, { sessionUpdate: 'quota_update', meters: [{ meterId: 'primary', label: '5-hour limit', usedPercent: 40 }] })
+    up(deps, { sessionUpdate: 'quota_update', meters: [{ meterId: 'secondary', label: 'Weekly limit', usedPercent: 7 }, { meterId: 'primary', label: '5-hour limit', usedPercent: 41 }] })
+    expect(live()?.limits?.map(m => [m.id, m.used])).toEqual([['secondary', 7], ['primary', 41]])
+    applyAcpEvent(deps, { agent: 'a1', kind: 'prompt', id: 2, text: 'serve' })
+    up(deps, { sessionUpdate: 'tool_call_update', toolCallId: 'srv', title: 'npm run dev', status: 'in_progress', kind: 'execute' })
+    up(deps, { sessionUpdate: 'background_update', background: [{ type: 'terminal', terminalId: '42', toolCallId: 'srv' }] })
+    expect(live()?.tasks).toMatchObject([{ id: 'srv', name: 'npm run dev', state: 'running' }])
+    up(deps, { sessionUpdate: 'agent_message_chunk', content: { text: 'Started.' } })
+    applyAcpEvent(deps, { agent: 'a1', kind: 'response', id: 2, result: { stopReason: 'end_turn', usage: { inputTokens: 5, outputTokens: 7, totalTokens: 12 } } })
+    expect(feed().at(-1)).toMatchObject({ kind: 'notice', usage: { total: 12, output: 7 } })
+  })
+
+  it('keeps a reply tail that arrives after the turn ended, and flags a silent turn', () => {
+    const deps = d()
+    applyAcpEvent(deps, { agent: 'a1', kind: 'prompt', id: 3, text: 'hi' })
+    up(deps, { sessionUpdate: 'agent_message_chunk', messageId: 'm', content: { text: 'Hello ' } })
+    applyAcpEvent(deps, { agent: 'a1', kind: 'response', id: 3, result: { stopReason: 'end_turn' } })
+    up(deps, { sessionUpdate: 'agent_message_chunk', messageId: 'm', content: { text: 'there.' } })
+    expect(feed().map(i => [i.kind, i.text])).toEqual([['user', 'hi'], ['assistant', 'Hello there.'], ['notice', 'Turn finished']])
+    applyAcpEvent(deps, { agent: 'a1', kind: 'prompt', id: 4, text: 'again' })
+    applyAcpEvent(deps, { agent: 'a1', kind: 'response', id: 4, result: { stopReason: 'end_turn' } })
+    expect(feed().at(-2)).toMatchObject({ kind: 'event', severity: 'warning', text: 'The agent ended the turn without a reply' })
+  })
+
+  it('shows Pi shell output, Pi notices and commentary apart from the answer', () => {
+    const deps = d()
+    applyAcpEvent(deps, { agent: 'a1', kind: 'prompt', id: 5, text: 'run' })
+    up(deps, { sessionUpdate: 'tool_call', toolCallId: 'b', title: 'bash', kind: 'execute', rawInput: { command: 'ls' }, status: 'in_progress', content: [{ type: 'terminal', terminalId: 'b' }] })
+    up(deps, { sessionUpdate: 'tool_call_update', toolCallId: 'b', _meta: { terminal_output: { data: 'a.txt\n' } } })
+    up(deps, { sessionUpdate: 'tool_call_update', toolCallId: 'b', _meta: { terminal_output: { data: 'b.txt\n' }, terminal_exit: { exit_code: 1 } }, status: 'failed' })
+    expect(feed().at(-1)).toMatchObject({ text: 'ls', detail: 'a.txt\nb.txt\n', exitCode: 1, status: 'failed' })
+    up(deps, { sessionUpdate: 'agent_message_chunk', content: { text: 'Retrying in 2s' }, _meta: { piAcp: { notify: { level: 'warning' } } } })
+    expect(feed().at(-1)).toMatchObject({ kind: 'event', severity: 'warning', text: 'Retrying in 2s' })
+    up(deps, { sessionUpdate: 'agent_message_chunk', messageId: 'c1', phase: 'commentary', content: { text: 'Checking first.' } })
+    up(deps, { sessionUpdate: 'agent_message_chunk', messageId: 'c2', content: { text: 'Done.' } })
+    expect(feed().slice(-2).map(i => [i.text, i.phase])).toEqual([['Checking first.', 'commentary'], ['Done.', undefined]])
+  })
+
+  it('tells you what an approval is for when the agent sends only the call id', () => {
+    const deps = d()
+    applyAcpEvent(deps, { agent: 'a1', kind: 'prompt', id: 6, text: 'x' })
+    up(deps, { sessionUpdate: 'tool_call', toolCallId: 'k', title: 'bash', kind: 'execute', rawInput: { command: 'rm -rf build' }, status: 'pending' })
+    applyAcpEvent(deps, { agent: 'a1', kind: 'permission', requestId: 1, params: { toolCall: { toolCallId: 'k' }, options: [{ optionId: 'y', name: 'Allow', kind: 'allow_once' }] } })
+    expect(live()?.pending?.[0].question).toBe('Permission needed · rm -rf build')
   })
 })

@@ -12,6 +12,7 @@ import { checkAttachments, prepareGuiPrompt } from './gui-context'
 import { mkId } from '../../shared/id'
 import { terminalUpdates } from './acp-terminal'
 import { markHookNeedsFlag } from './needs-provenance'
+import { meters, piTerminal, planEntries, stepActions, stepDiffs, stepLocations, stepTitle, thoughtTitle, turnUsage } from './acp-shape'
 
 const str = (v: unknown): string => typeof v === 'string' ? v : ''
 const record = (v: unknown): Record<string, unknown> => v && typeof v === 'object' ? v as Record<string, unknown> : {}
@@ -145,19 +146,38 @@ function modelConfig(params: Record<string, unknown> | undefined) {
 /** The user message a replay is still adding chunks to, per thread. */
 const replayUser = new Map<string, string>()
 
+/** A turn's end can overtake the last chunks of its answer (OpenCode ends the
+ *  prompt while chunks are still on the wire). Those land before the end. */
+const LATE_TAIL_MS = 2000
+
+const textOf = (old: AcpItem, item: AcpItem, replace: boolean): AcpItem => {
+  const text = replace ? item.text : boundedMessage(old.text + item.text)
+  return { ...old, text, ...(old.kind === 'thought' && { title: thoughtTitle(text) }) }
+}
+
 function append(a: Agent, item: AcpItem, replace = false, replaceOutput = false): Agent {
   const feed = a.acpFeed ?? []
   const last = feed.at(-1)
+  const boundary = feed.findLastIndex(i => i.kind === 'user' || i.kind === 'notice' || i.kind === 'error')
+  if (item.kind === 'thought') item = { ...item, title: thoughtTitle(item.text) }
   if ((item.kind === 'assistant' || item.kind === 'thought') && item.callId) {
     const at = feed.findLastIndex(i => i.kind === item.kind && i.callId === item.callId)
-    if (at > feed.findLastIndex(i => i.kind === 'user' || i.kind === 'notice' || i.kind === 'error')) {
+    const late = at >= 0 && boundary === feed.length - 1 && at === boundary - 1 && feed[boundary].kind === 'notice'
+      && feed[boundary].callId !== 'foreground' && Date.now() - (feed[boundary].at ?? 0) < LATE_TAIL_MS
+    if (at > boundary || late) {
       const next = feed.slice()
-      next[at] = { ...feed[at], text: replace ? item.text : boundedMessage(feed[at].text + item.text) }
+      next[at] = textOf(feed[at], item, replace)
       return { ...a, acpFeed: next }
     }
   }
-  if ((item.kind === 'assistant' || item.kind === 'thought') && last?.kind === item.kind && !item.callId && !last.callId) {
-    return { ...a, acpFeed: [...feed.slice(0, -1), { ...last, text: boundedMessage(last.text + item.text) }] }
+  if ((item.kind === 'assistant' || item.kind === 'thought') && last?.kind === item.kind && !item.callId && !last.callId && last.phase === item.phase) {
+    return { ...a, acpFeed: [...feed.slice(0, -1), textOf(last, item, false)] }
+  }
+  // An id-less tail right after the turn ended belongs to the answer before it.
+  const before = feed.at(-2)
+  if (item.kind === 'assistant' && !item.callId && last?.kind === 'notice' && last.callId !== 'foreground' && before?.kind === 'assistant'
+      && !before.callId && Date.now() - (last.at ?? 0) < LATE_TAIL_MS) {
+    return { ...a, acpFeed: [...feed.slice(0, -2), textOf(before, item, false), last] }
   }
   if (item.kind === 'tool' || item.kind === 'plan') {
     // A provider can reuse call IDs across turns. Never rewrite old history.
@@ -166,7 +186,11 @@ function append(a: Agent, item: AcpItem, replace = false, replaceOutput = false)
       const old = feed[index]
       const next = feed.slice()
       next[index] = { ...old, text: item.text || old.text, status: item.status || old.status, detail: replaceOutput ? item.detail : item.detail || old.detail,
-        children: item.children ?? old.children, exitCode: item.exitCode ?? old.exitCode, tool: item.tool ?? old.tool, parent: item.parent ?? old.parent }
+        children: item.children ?? old.children, exitCode: item.exitCode ?? old.exitCode, tool: item.tool ?? old.tool, parent: item.parent ?? old.parent,
+        command: item.command ?? old.command, locations: item.locations ?? old.locations, actions: item.actions ?? old.actions,
+        files: item.files ?? old.files, diffs: item.diffs ?? old.diffs, ms: item.ms ?? old.ms, started: old.started ?? item.started,
+        progress: item.status === 'completed' || item.status === 'failed' ? undefined : item.progress ?? old.progress,
+        explanation: item.explanation ?? old.explanation, markdown: item.markdown ?? old.markdown }
       return { ...a, acpFeed: next }
     }
   }
@@ -205,7 +229,13 @@ function updateItem(update: Record<string, unknown>, id: string): AcpItem | unde
     case 'agent_message_chunk':
     case 'agent_thought_chunk': {
       const text = str(record(update.content).text)
-      if (text) return { id, ...(str(update.messageId) ? { callId: str(update.messageId) } : {}), kind: update.sessionUpdate === 'agent_message_chunk' ? 'assistant' : 'thought', text: boundedMessage(text) }
+      // Pi sends its own notices (retries, compaction, extension messages) as message text.
+      const notify = record(record(record(update._meta).piAcp).notify)
+      if (text && update.sessionUpdate === 'agent_message_chunk' && Object.keys(notify).length) {
+        return { id, kind: 'event', text: clip(text.trim(), 2000), severity: str(notify.level) === 'error' || str(notify.level) === 'warning' ? 'warning' : 'info' }
+      }
+      if (text) return { id, ...(str(update.messageId) ? { callId: str(update.messageId) } : {}), kind: update.sessionUpdate === 'agent_message_chunk' ? 'assistant' : 'thought', text: boundedMessage(text),
+        ...(update.phase === 'commentary' && { phase: 'commentary' as const }) }
       break
     }
     case 'child_update':
@@ -219,28 +249,58 @@ function updateItem(update: Record<string, unknown>, id: string): AcpItem | unde
         }
         return str(record(block.content).text)
       }).filter(Boolean).join('\n')
+      const todo = update.sessionUpdate !== 'child_update' && planEntries(update)
+      if (todo && todo.length) return planItem(id, todo, '')
+      const { title, command } = stepTitle(update)
+      const changes = stepDiffs(update)
+      const locations = stepLocations(update)
+      const claude = record(record(update._meta).claudeCode)
+      const elapsed = record(claude.toolResponse).elapsedTimeSeconds
+      const ms = typeof update.durationMs === 'number' ? update.durationMs : typeof elapsed === 'number' ? elapsed * 1000 : undefined
+      const pi = piTerminal(update)
+      const exitCode = typeof update.exitCode === 'number' ? update.exitCode : pi?.exitCode
       return {
         id, kind: 'tool', callId: str(update.toolCallId) || id,
-        text: clip(str(update.title), 512), status: str(update.status), ...(str(update.kind) && { tool: clip(str(update.kind), 24) }),
-        ...(str(record(record(update._meta).claudeCode).parentToolUseId) && { parent: clip(str(record(record(update._meta).claudeCode).parentToolUseId), 128) }),
-        detail: clip([str(update.cwd), detail].filter(Boolean).join('\n'), 4096),
-        exitCode: typeof update.exitCode === 'number' ? update.exitCode : undefined,
+        text: clip(title, 512), status: str(update.status), ...(str(update.kind) && { tool: clip(str(update.kind), 24) }),
+        ...(command && { command }),
+        ...(str(claude.parentToolUseId) && { parent: clip(str(claude.parentToolUseId), 128) }),
+        detail: clip([str(update.cwd), changes ? '' : detail].filter(Boolean).join('\n'), 4096),
+        exitCode,
+        ...(locations.length && { locations }),
+        ...(stepActions(update) && { actions: stepActions(update) }),
+        ...(changes && { files: changes.files, diffs: changes.diffs }),
+        ...(ms != null && Number.isFinite(ms) && ms >= 0 && { ms: Math.round(ms) }),
+        ...(typeof update.startedAtMs === 'number' ? { started: update.startedAtMs } : str(update.status) === 'in_progress' || str(update.status) === 'pending' ? { started: Date.now() } : {}),
+        ...(str(update.progress) && { progress: clip(str(update.progress), 200) }),
         children: update.children ? list(update.children).slice(0, 32).map(record).map(c => ({
           id: str(c.id), name: clip(str(c.name), 380), status: str(c.status),
-          tools: list(c.tools).slice(-8).map(record).map(t => ({ name: clip(str(t.name), 128), status: clip(str(t.status), 40) })),
+          tools: list(c.tools).slice(-24).map(record).map(t => ({ name: clip(str(t.name), 128), status: clip(str(t.status), 40) })),
+          ...(typeof c.steps === 'number' && { steps: c.steps }),
+          ...(str(c.prompt) && { prompt: clip(str(c.prompt), 4000) }),
+          ...(str(c.report) && { report: clip(str(c.report), 4000) }),
         })).filter(c => c.id) : undefined,
       }
     }
     case 'plan_update':
     case 'plan': {
-      const text = list(update.entries).slice(0, 40).map(entry => {
-        const { status, content } = record(entry)
-        return (status === 'completed' ? '✓ ' : status === 'in_progress' ? '→ ' : '○ ') + str(content)
-      }).join('\n')
-      return { id, kind: 'plan', text: clip(text, 4096) }
+      const plan = record(update.plan)
+      // A plan to approve (Claude's plan mode) is a document, not a checklist.
+      if (plan.type === 'markdown' && str(plan.content)) return { id, kind: 'plan', text: clip(str(plan.content), 16_000), markdown: true }
+      return planItem(id, planEntries(update) ?? [], str(update.explanation))
     }
   }
 }
+
+function planItem(id: string, entries: { status: string; content: string }[], explanation: string): AcpItem {
+  const text = entries.slice(0, 40).map(({ status, content }) =>
+    (status === 'completed' ? '✓ ' : status === 'in_progress' ? '→ ' : '○ ') + content).join('\n')
+  return { id, kind: 'plan', text: clip(text, 4096), ...(explanation.trim() && { explanation: clip(explanation.trim(), 1000) }) }
+}
+
+/** Compaction summaries stream in chunks before the compaction completes. */
+const compactions = new Map<string, string>()
+/** Session token total when a turn began (Codex reports only the running total). */
+const turnBase = new Map<string, number>()
 
 // A diff is provider-supplied evidence, not a verified disk state. Never
 // present a truncated proposal as the full change or infer a missing side.
@@ -366,6 +426,7 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
       break
     case 'activity':
       if (agent.acpLive?.busy) break
+      turnBase.set(id, agent.used ?? 0)
       deps.armResponseWatch?.(id)
       change(id, a => ({
         ...append(a, { id: key, kind: 'notice', text: e.text || 'Agent resumed work', callId: 'foreground' }),
@@ -375,6 +436,7 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
       break
     case 'prompt':
       if (e.id != null && e.id === agent.acpLive?.turnId) return
+      turnBase.set(id, agent.used ?? 0)
       deps.armResponseWatch?.(id)
       deps.onTurnStart?.(agent)
       change(id, a => ({
@@ -446,6 +508,91 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
         break
       }
       if (update.sessionUpdate === 'turn_diff') break
+      if (update.sessionUpdate === 'status_update') {
+        const text = clip(str(update.status), 120)
+        patchGui(id, { status: text ? { text, ...(str(update.detail) && { detail: clip(str(update.detail), 300) }) } : undefined })
+        break
+      }
+      if (update.sessionUpdate === 'quota_update') {
+        const next = meters(update)
+        if (!next.length) break
+        const old = agent.acpLive?.limits ?? []
+        patchGui(id, { limits: [...old.filter(m => !next.some(n => n.id === m.id)), ...next].slice(-8) })
+        break
+      }
+      if (update.sessionUpdate === 'session_info_update') {
+        const title = clip(str(update.title).trim(), 120)
+        if (!title || title === agent.acpLive?.title) break
+        change(id, a => ({
+          ...a,
+          // The agent's title names the thread until you name it yourself.
+          ...(a.nameIsDefault && { name: title, short: title.slice(0, 2).toUpperCase() }),
+          acpLive: { ...a.acpLive, title },
+        }))
+        break
+      }
+      if (update.sessionUpdate === 'background_update') {
+        const feed = agent.acpFeed ?? []
+        const tasks = list(update.background).slice(0, 30).map(record).flatMap((b): GuiTask[] => {
+          const ref = str(b.toolCallId) || str(b.terminalId) || str(b.sessionId)
+          if (!ref) return []
+          const call = feed.findLast(i => i.kind === 'tool' && (i.callId === b.toolCallId || i.callId === b.terminalId))
+          const child = feed.flatMap(i => i.children ?? []).find(c => c.id === b.sessionId)
+          const name = str(b.title) || call?.command || call?.text || child?.name || (b.type === 'subagent' ? 'Subagent' : b.type === 'terminal' ? 'Terminal' : 'Background task')
+          return [{ id: clip(ref, 200), name: clip(name, 200), type: str(b.type) || 'terminal', state: 'running', ...(call && { toolCallId: call.callId }), at: Date.now() }]
+        })
+        patchGui(id, { tasks })
+        break
+      }
+      if (update.sessionUpdate === 'compaction_summary_chunk') {
+        const key = str(update.compactionId)
+        if (key) compactions.set(key, clip((compactions.get(key) ?? '') + str(record(update.content).text), 16_000))
+        break
+      }
+      if (update.sessionUpdate === 'compaction_update') {
+        const cid = str(update.compactionId)
+        const status = str(update.status)
+        if (status === 'in_progress' || status === 'pending' || status === 'started') {
+          patchGui(id, { status: { text: 'Compacting context' } })
+          break
+        }
+        const summary = str(update.summary) || compactions.get(cid) || ''
+        compactions.delete(cid)
+        const failed = status === 'failed' || !!update.error
+        change(id, a => ({
+          ...append(a, { id: key, kind: 'event', text: failed ? 'Compaction failed' : 'Context compacted', severity: failed ? 'warning' : 'info',
+            ...((summary || str(record(update.error).message)) && { detail: clip(summary || str(record(update.error).message), 16_000) }) }),
+          acpLive: { ...a.acpLive, status: undefined },
+        }))
+        break
+      }
+      if (update.sessionUpdate === 'notice') {
+        const title = clip(str(update.title) || str(update.message), 300)
+        if (!title) break
+        const url = str(update.url)
+        change(id, a => append(a, { id: key, kind: 'event', text: title, severity: str(update.severity) === 'warning' || str(update.severity) === 'error' ? 'warning' : 'info',
+          ...(str(update.description) && { detail: clip(str(update.description), 4000) }), ...(/^https?:\/\//.test(url) && { url }) }))
+        break
+      }
+      if (update.sessionUpdate === 'plan_removed') {
+        change(id, a => {
+          const feed = a.acpFeed ?? []
+          const boundary = feed.findLastIndex(i => i.kind === 'user' || i.kind === 'notice' || i.kind === 'error')
+          const at = feed.findLastIndex(i => i.kind === 'plan')
+          return at > boundary ? { ...a, acpFeed: feed.filter((_, i) => i !== at) } : a
+        })
+        break
+      }
+      if (update.sessionUpdate === 'session_message' || update.sessionUpdate === 'subagent_update' || update.sessionUpdate === 'state_update') break
+      // Pi streams shell output in `_meta.terminal_output`, not tool content.
+      const pi = piTerminal(update)
+      if (pi?.output && str(update.toolCallId)) {
+        const feed = agent.acpFeed ?? []
+        const start = feed.findLastIndex(i => i.kind === 'user' || i.kind === 'notice' || i.kind === 'error')
+        const existing = feed.slice(start + 1).findLast(i => i.kind === 'tool' && i.callId === update.toolCallId)
+        const combined = (existing?.detail ?? '') + pi.output
+        update.content = [{ type: 'content', content: { text: combined.length > 4096 ? '…' + combined.slice(-4095) : combined } }]
+      }
       if (update.sessionUpdate === 'config_option_update') {
         const model = modelConfig(update) ?? (agent.acpLive?.protocol === 'ACP v2' ? undefined : agent.acpLive?.model)
         patchGui(id, { model, controls: sessionControls(update),
@@ -491,9 +638,11 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
       }
       const terminal = agent.acpLive?.connection && deps.terminals?.(agent.acpLive.connection, update)
       const item = updateItem(terminal || update, key)
+      // A status like "Reconnecting" lasts until the agent shows its next step.
+      const status = item && item.kind !== 'event' && agent.acpLive?.status?.text !== 'Compacting context' ? undefined : agent.acpLive?.status
       if (item) change(id, a => ({
         ...append(a, item, update.sessionUpdate === 'agent_message' || update.sessionUpdate === 'agent_thought', !!terminal || Array.isArray(update.content)),
-        acpLive: { ...a.acpLive, delivery: 'responding' },
+        acpLive: { ...a.acpLive, delivery: 'responding', status },
         // Late/background updates must not reopen an already finished turn.
         responding: a.acpLive?.ready ? !!a.acpLive.busy : true,
       }))
@@ -510,13 +659,17 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
       const raw = record(tool.rawInput)
       const feed = agent.acpFeed ?? []
       const boundary = feed.findLastIndex(i => i.kind === 'user' || i.kind === 'notice' || i.kind === 'error')
-      const call = agent.typeId === 'codex-app-server' && str(tool.toolCallId)
+      // The call the agent asks about, for agents that send only its id (dsh, OpenCode's bash).
+      const call = str(tool.toolCallId)
         ? feed.slice(boundary + 1).findLast(i => i.kind === 'tool' && i.callId === tool.toolCallId) : undefined
-      const details = [call?.text, tool.cwd, tool.path, tool.reason, raw.command, raw.path, raw.file_path, raw.cwd,
+      const details = [call?.text, call?.command, tool.cwd, tool.path, tool.reason, raw.command, raw.path, raw.file_path, raw.filepath, raw.cwd,
         str(raw.sandbox_permissions) && 'Requested access · ' + str(raw.sandbox_permissions), raw.justification, ...list(tool.locations).map(l => record(l).path)]
         .map(str).filter(v => v && !question.includes(v))
       const detail = [...new Set(details)].join('\n')
-      const decision = { requestId: e.requestId, question, options, detail, proposal: proposalFor(tool) }
+      // OpenCode sends an edit's diff in its input. null means too large to show.
+      const shown = proposalFor(tool)
+      const proposal = shown !== undefined ? shown : str(raw.diff) && str(raw.filepath) ? [{ path: str(raw.filepath), patch: str(raw.diff).slice(0, 65536) }] : undefined
+      const decision = { requestId: e.requestId, question: question === 'Permission needed · tool call' && call?.text ? 'Permission needed · ' + call.text : question, options, detail, proposal }
       patchGui(id, { pending: [...pending, decision], delivery: 'responding' })
       if (!pending.length) showDecision(deps, id, decision)
       break
@@ -570,11 +723,24 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
       // the cancelled turn's end is the moment to send it
       const forced = !!(agent.acpLive?.interruptSend && e.kind === 'response' && !e.retainPermissions && queued.length && deps.sendQueued)
       const sendNext = forced || !!(!e.retainPermissions && queued.length && !agent.acpLive?.queuePaused && !agent.acpLive?.cancelling && !failed && e.result?.stopReason === 'end_turn' && deps.sendQueued)
+      const result = record(e.result)
+      let usage = turnUsage(result)
+      const base = turnBase.get(id)
+      if (!usage && agent.typeId === 'codex-app-server' && base != null && (agent.used ?? 0) > base) usage = { total: (agent.used ?? 0) - base }
+      turnBase.delete(id)
+      // An agent that ends the turn with nothing to show (OpenCode on a failed
+      // model call) would otherwise look like it finished.
+      const silent = !failed && e.kind === 'response' && result.stopReason === 'end_turn' && start >= 0
+        && !(agent.acpFeed ?? []).slice(start + 1).some(i => ['assistant', 'tool', 'plan', 'thought'].includes(i.kind))
+        && !usage?.output
+      if (silent) change(id, a => append(a, { id: key + 'e', kind: 'event', severity: 'warning', text: 'The agent ended the turn without a reply',
+        detail: 'Its model call may have failed. Check the model and its credentials in the agent itself.' }))
       change(id, a => ({
-        ...append(a, { id: key, retryOf, authRequired: auth || undefined, kind: failed ? 'error' : 'notice', text: text === 'end turn' ? 'Turn finished' : text }),
+        ...append(a, { id: key, retryOf, authRequired: auth || undefined, kind: failed ? 'error' : 'notice', text: text === 'end turn' ? 'Turn finished' : text,
+          ...(usage && { usage }) }),
         responding: false,
         acpCanResume: a.typeId === 'codex-app-server' && e.kind === 'response' && !failed ? true : a.acpCanResume,
-        acpLive: { ...a.acpLive, busy: false, cancelling: false, interruptSend: undefined, pending: e.retainPermissions ? pending : [], ...(!e.retainPermissions && { questions: undefined }), sendingQueued: sendNext, queuePaused: !!queued.length && !sendNext, ...(e.kind === 'error' ? { ready: false, error: text } : {}) },
+        acpLive: { ...a.acpLive, busy: false, cancelling: false, interruptSend: undefined, status: undefined, pending: e.retainPermissions ? pending : [], ...(!e.retainPermissions && { questions: undefined }), sendingQueued: sendNext, queuePaused: !!queued.length && !sendNext, ...(e.kind === 'error' ? { ready: false, error: text } : {}) },
         log: [...a.log.slice(-199), { t: failed ? 'err' : 'out', x: clip(summary + '\n' + text, 4000) }],
       }))
       if (e.kind === 'response') deps.onFinish?.(id, clip(summary + '\n' + text, 8000))
@@ -583,7 +749,9 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
       // handler reads `finished` as the outcome instead of a user stop.
       if (e.kind === 'response' && agent.ephemeral && e.result?.stopReason !== 'cancelled' && !e.retainPermissions && !queued.length && deps.stop) {
         patchGui(id, { finished: failed ? 'failed' : 'ok' })
-        void deps.stop(id, agent.acpLive?.connection).catch(err => guiError(id, err))
+        // Let a reply's last chunks, which can trail the turn's end, land first.
+        const stop = deps.stop
+        setTimeout(() => void stop(id, agent.acpLive?.connection).catch(err => guiError(id, err)), 400)
       }
       if (sendNext) {
         const first = queued[0]

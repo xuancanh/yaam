@@ -3,7 +3,8 @@ import { SESSION_RUNTIME_KEYS, type AcpItem, type Agent, type ArchivedWorkspace,
 /** What of a GUI thread item is written to disk: no thinking, no tool output. */
 export function durableFeedItem(item: AcpItem): AcpItem | undefined {
   if (item.kind === 'thought') return undefined
-  return item.kind === 'tool' ? { ...item, detail: undefined } : item
+  // Output and diffs can carry file contents; paths and line counts stay.
+  return item.kind === 'tool' ? { ...item, detail: undefined, diffs: undefined, progress: undefined } : item
 }
 
 // Session files, whole-workspace archives and thread history cross the same privacy boundary.

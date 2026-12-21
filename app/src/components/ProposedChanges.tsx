@@ -5,7 +5,7 @@ type Line = { op: ' ' | '+' | '-'; text: string }
 
 /** Line diff: trim the shared head and tail, then LCS over the middle.
  * Falls back to remove-all/add-all when the middle is too large to compare. */
-function lineDiff(before: string, after: string): Line[] {
+export function lineDiff(before: string, after: string): Line[] {
   const a = before ? before.split('\n') : []
   const b = after ? after.split('\n') : []
   let head = 0

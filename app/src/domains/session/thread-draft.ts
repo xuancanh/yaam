@@ -33,7 +33,8 @@ export function draftThread(s: Pick<AppState, 'settings' | 'agents' | 'agentType
   if (!type) return null
   const plan = buildLaunch({ command: type.model, cwd: defaultThreadCwd(s, opts.cwd), typeId: type.id }, s.agentTypes, s.activeWorkspace)
   if (!plan) return null
-  return { ...plan.agent, status: 'idle', acpLive: undefined, guiDraft: {}, launchedAt: undefined, log: [] }
+  // Named after its agent until the agent titles the conversation or you rename it.
+  return { ...plan.agent, status: 'idle', acpLive: undefined, guiDraft: {}, launchedAt: undefined, log: [], nameIsDefault: true }
 }
 
 /** Switch a draft to another agent. The name follows the agent. */
