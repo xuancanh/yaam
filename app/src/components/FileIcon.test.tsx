@@ -32,10 +32,12 @@ describe('FileIcon glyph fallback', () => {
     expect(glyph('.gitignore').querySelector('span')?.style.color).toBe('rgb(241, 78, 50)')
   })
 
-  it('renders a folder glyph (no color span) for directories', () => {
-    const c = glyph('src', true)
-    expect(c.querySelector('svg')).toBeTruthy()
-    expect(c.querySelector('span')).toBeNull()
+  it('renders the folder glyph in the folder tint, open or closed', () => {
+    const closed = glyph('src', true)
+    expect(closed.querySelector('svg')).toBeTruthy()
+    expect((closed.querySelector('span') as HTMLElement).style.color).toContain('color-mix')
+    const open = render(createElement(FileIcon, { name: 'src', path: '/x/src', isDir: true, open: true })).container
+    expect(open.querySelectorAll('path').length).toBe(2)
   })
 
   it('never renders an img when the system icon is unavailable', () => {

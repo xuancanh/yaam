@@ -1075,24 +1075,52 @@ button {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 3px;
-  padding: 4px 7px 4px 10px;
-  border-bottom: 1px solid var(--line);
+  gap: 2px;
+  min-height: 34px;
+  padding: 0 6px 0 10px;
+  border-bottom: 1px solid var(--line-soft);
 }
-.explorer-actions { display: flex; gap: 2px; }
+/* The tree's tools stay dim until the explorer is in use (VS Code's rule),
+   then come up to full strength. */
+.explorer-actions { display: flex; gap: 1px; opacity: .6; transition: opacity .12s; }
+.explorer-col:hover .explorer-actions, .explorer-col:focus-within .explorer-actions { opacity: 1; }
 .file-viewer-toolbar {
   flex: none;
-  min-height: 34px;
+  min-height: 32px;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px 6px;
-  padding: 4px 8px;
-  background: var(--panel);
-  border-bottom: 1px solid var(--line);
+  gap: 2px 4px;
+  padding: 3px 6px 3px 10px;
+  background: var(--bg3);
+  border-bottom: 1px solid var(--line-soft);
 }
+/* View / Edit for text files */
+.seg { display: inline-flex; padding: 2px; gap: 2px; border-radius: 7px; background: var(--bg2); border: 1px solid var(--line-soft); flex: none; }
+.seg button { border: none; background: transparent; color: var(--mut); font: inherit; font-size: 11px; font-weight: 600; padding: 2px 9px; border-radius: 5px; cursor: pointer; }
+.seg button:hover:not(:disabled) { color: var(--text); }
+.seg button[aria-pressed="true"] { background: var(--panel3); color: var(--text); }
+.seg button:disabled { opacity: .45; cursor: default; }
+.seg button:focus-visible { outline: 2px solid var(--accent-border); outline-offset: 0; }
+/* Path segments in the viewer toolbar */
+.crumbs { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 1 1 80px; overflow: hidden; white-space: nowrap; font-size: 11px; color: var(--dim); }
+.crumbs .crumb-sep { color: var(--faint); flex: none; }
+.crumbs .crumb { overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; min-width: 0; }
+.crumbs .crumb:last-child { color: var(--text); font-weight: 600; flex: 0 0 auto; max-width: 100%; }
+/* Editor status bar */
+.editor-status { flex: none; height: 26px; display: flex; align-items: center; gap: 12px; padding: 0 6px 0 12px; background: var(--bg2); border-top: 1px solid var(--line-soft); font-size: 10.5px; color: var(--dim); white-space: nowrap; overflow: hidden; }
+.editor-status .es-btn { border: none; background: transparent; color: var(--mut); font: inherit; font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 5px; cursor: pointer; }
+.editor-status .es-btn:hover:not(:disabled) { background: var(--panel3); color: var(--text); }
+.editor-status .es-btn.primary { background: var(--accent); color: #14161c; }
+.editor-status .es-btn.primary:hover:not(:disabled) { filter: brightness(1.06); background: var(--accent); color: #14161c; }
+.editor-status .es-btn:disabled { opacity: .5; cursor: default; }
+/* File tabs: the close button shows on hover, on the active tab, and as a dot while unsaved */
+.file-tab .tab-close { opacity: 0; }
+.file-tab:hover .tab-close, .file-tab[data-active] .tab-close, .file-tab .tab-close:focus-visible { opacity: 1; }
+.file-tab:hover { color: var(--text2); }
+.file-tab .tab-close:hover { background: var(--panel3); color: var(--text); }
 .file-viewer-toolbar .icon-btn { flex: none; }
-@container explorer (max-width: 268px) {
+@container explorer (max-width: 212px) {
   .explorer-header { flex-wrap: wrap; padding: 4px 6px; }
   .explorer-actions { width: 100%; justify-content: space-between; gap: 0; }
 }
@@ -1100,6 +1128,23 @@ button {
   box-shadow: inset 0 0 0 1px var(--accent);
   background: var(--accent-faint);
 }
+/* Explorer rows: rounded hover, a selected row with an accent edge, the
+   chevron turning as a folder opens, and quiet guides for each level. */
+.file-tree-row { border-radius: 6px; }
+.file-tree-row[data-selected] { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
+.file-tree-row[data-selected]:hover { background: var(--accent-soft); }
+.tree-chevron { display: inline-flex; transition: transform .12s ease; }
+.tree-chevron[data-open] { transform: rotate(90deg); }
+.tree-guide { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line); opacity: .7; pointer-events: none; }
+.file-tree:hover .tree-guide { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .tree-chevron { transition: none; } }
+
+/* Tool buttons inside the files and changes panels sit flat until hovered:
+   rows of bordered squares read as noise next to code. */
+.flat-tools .icon-btn { border-color: transparent; color: var(--dim); }
+.flat-tools .icon-btn:hover { border-color: transparent; background: var(--panel3); color: var(--text); }
+.flat-tools .icon-btn:focus-visible { outline: 2px solid var(--accent-border); outline-offset: 1px; }
+.flat-tools .icon-btn[aria-pressed="true"] { color: var(--accent); background: var(--accent-faint); }
 
 .diff-viewport {
   flex: 1;
@@ -1198,3 +1243,4 @@ span.gui-file { cursor: default; }
 .ws-dot:hover > span { transform: scale(1.35); }
 .ws-dot > span { transition: transform .12s; }
 .ws-resize:hover, .ws-resize:focus-visible { background: linear-gradient(90deg, transparent 2px, var(--accent-border) 2px, var(--accent-border) 4px, transparent 4px); outline: none; }
+

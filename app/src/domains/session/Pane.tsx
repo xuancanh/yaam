@@ -88,8 +88,8 @@ function DockStrip({ label, dock, onDock, onPopup, onClose, full, onToggleFull, 
   extras?: React.ReactNode
 }) {
   return (
-    <div style={{ height: 28, flexShrink: 0, display: 'flex', alignItems: 'center', gap: 3, padding: '0 8px', borderBottom: '1px solid var(--line)', background: 'var(--panel)' }}>
-      <span className="mono" style={{ fontSize: 9.5, fontWeight: 700, letterSpacing: 0.5, color: 'var(--dim)' }}>{label}</span>
+    <div className="flat-tools" style={{ height: 30, flexShrink: 0, display: 'flex', alignItems: 'center', gap: 1, padding: '0 6px 0 10px', borderBottom: '1px solid var(--line)', background: 'var(--panel)' }}>
+      <span className="mono" style={{ fontSize: 9.5, fontWeight: 700, letterSpacing: 0.8, color: 'var(--dim)' }}>{label}</span>
       <div style={{ flex: 1 }} />
       {extras}
       <button

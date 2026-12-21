@@ -50,7 +50,7 @@ describe('GitWorkbench without a git repository', () => {
     }))
     await flush()
     expect(r.getByText(/not a git repository — browsing files/)).toBeTruthy()
-    expect(r.getByText('EXPLORER')).toBeTruthy()
+    expect(r.getByRole('tree', { name: 'Files' })).toBeTruthy()
     // the folder's contents are listed in the tree
     expect(r.getByText('report.md')).toBeTruthy()
     expect(r.getByText('assets')).toBeTruthy()

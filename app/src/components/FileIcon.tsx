@@ -59,8 +59,18 @@ function loadIcon(key: string, path: string): Promise<string | null> {
 
 /** Colored per-type glyph: known types get a tinted file icon, directories a
  *  folder — used outside macOS and while the system icon loads. */
-function GlyphIcon({ name, isDir, size }: { name: string; isDir: boolean; size: number }) {
-  if (isDir) return <Icon paths={['M3 7a2 2 0 012-2h4l2 2h9a1 1 0 011 1v10a2 2 0 01-2 2H5a2 2 0 01-2-2V7z']} size={size} stroke={1.6} />
+// Folders read as one family, tinted toward the accent; open ones show the
+// open shape so an expanded subtree is visible at a glance.
+const FOLDER_COLOR = 'color-mix(in srgb, var(--accent) 50%, var(--mut))'
+const FOLDER = ['M3 7a2 2 0 012-2h4l2 2h9a1 1 0 011 1v10a2 2 0 01-2 2H5a2 2 0 01-2-2V7z']
+const FOLDER_OPEN = ['M3 18V7a2 2 0 012-2h4l2 2h7a1 1 0 011 1v2', 'M3 18l2.6-7.2A1.5 1.5 0 017 10h13.2a1 1 0 01.95 1.3L19 18a1.5 1.5 0 01-1.4 1H4.5A1.5 1.5 0 013 18z']
+
+function GlyphIcon({ name, isDir, size, open }: { name: string; isDir: boolean; size: number; open?: boolean }) {
+  if (isDir) return (
+    <span style={{ color: FOLDER_COLOR, display: 'inline-flex', flexShrink: 0 }}>
+      <Icon paths={open ? FOLDER_OPEN : FOLDER} size={size} stroke={1.6} />
+    </span>
+  )
   const key = keyFor(name, false)
   const color = EXT_COLORS[key.startsWith(':name:') ? key.slice(6) : key]
   return (
@@ -70,17 +80,24 @@ function GlyphIcon({ name, isDir, size }: { name: string; isDir: boolean; size: 
   )
 }
 
-export function FileIcon({ name, path, isDir, size = 14 }: {
+export function FileIcon({ name, path, isDir, size = 14, system = true, open }: {
   name: string
   /** full path — used once per extension to fetch the system icon */
   path: string
   isDir: boolean
   size?: number
+  /** use the OS (Finder) icon when available. Code surfaces (the explorer,
+   *  editor tabs) pass false: tinted glyphs read better at 13px and stay
+   *  consistent across platforms and with remote folders. */
+  system?: boolean
+  /** an expanded folder */
+  open?: boolean
 }) {
   const key = keyFor(name, isDir)
   const [url, setUrl] = useState<string | null>(() => cache.get(key) ?? null)
 
   useEffect(() => {
+    if (!system) return
     if (!isTauri || cache.get(key) !== undefined) {
       setUrl(cache.get(key) ?? null)
       return
@@ -88,8 +105,8 @@ export function FileIcon({ name, path, isDir, size = 14 }: {
     let live = true
     void loadIcon(key, path).then(u => { if (live) setUrl(u) })
     return () => { live = false }
-  }, [key, path])
+  }, [key, path, system])
 
-  if (url) return <img src={url} alt="" width={size} height={size} style={{ flexShrink: 0, objectFit: 'contain' }} />
-  return <GlyphIcon name={name} isDir={isDir} size={size} />
+  if (url && system) return <img src={url} alt="" width={size} height={size} style={{ flexShrink: 0, objectFit: 'contain' }} />
+  return <GlyphIcon name={name} isDir={isDir} size={size} open={open} />
 }

@@ -155,3 +155,30 @@ it('retains unsaved edits on rename and confirms switching files in the single-e
   expect(fs.readTextFile).toHaveBeenLastCalledWith('/edit/b.ts')
   expect(r.getByDisplayValue('on disk')).toBeTruthy()
 })
+
+it('shows the path as breadcrumbs and holds View until edits are saved or reverted', async () => {
+  const fs = {
+    listDir: vi.fn(async (dir: string) => dir === '/repo'
+      ? [{ name: 'src', path: '/repo/src', isDir: true }]
+      : [{ name: 'main.ts', path: '/repo/src/main.ts', isDir: false }]),
+    writeTextFile: vi.fn(),
+    readTextFile: vi.fn(async () => 'export {}\n'),
+  } as unknown as SessionFs
+  const r = render(<FolderExplorer root="/repo" fs={fs} />)
+  await flush()
+  fireEvent.click(r.getByText('src'))
+  await flush()
+  // an open folder turns its chevron, and its children carry a level guide
+  expect(r.container.querySelector('[data-tree-path="/repo/src"]')!.querySelector('.tree-chevron[data-open]')).toBeTruthy()
+  expect(r.container.querySelector('[data-tree-path="/repo/src/main.ts"]')!.querySelector('.tree-guide')).toBeTruthy()
+  fireEvent.click(r.getByText('main.ts'))
+  await flush()
+  await flush()
+  const crumbs = r.container.querySelector('.crumbs')!
+  expect([...crumbs.querySelectorAll('.crumb')].map(c => c.textContent)).toEqual(['src', 'main.ts'])
+  const view = r.getByRole('button', { name: 'View' })
+  expect(r.getByRole('button', { name: 'Edit' }).getAttribute('aria-pressed')).toBe('true')
+  expect(view.hasAttribute('disabled')).toBe(false)
+  fireEvent.change(r.getByLabelText('File editor'), { target: { value: 'export const x = 1\n' } })
+  expect(view.hasAttribute('disabled')).toBe(true)
+})

@@ -12,10 +12,13 @@ import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { tags as t } from '@lezer/highlight'
 
 /** CodeMirror language extension for a filename, resolved lazily. */
-async function languageFor(name: string) {
+function languageDesc(name: string) {
   const ext = name.slice(name.lastIndexOf('.') + 1).toLowerCase()
-  const desc = languages.find(l => l.extensions.includes(ext))
+  return languages.find(l => l.extensions.includes(ext))
     ?? languages.find(l => l.name.toLowerCase() === ext)
+}
+async function languageFor(name: string) {
+  const desc = languageDesc(name)
   return desc ? await desc.load() : null
 }
 
@@ -24,18 +27,31 @@ async function languageFor(name: string) {
 // blue-gray background used to sit as a hazy mismatched slab in the chrome.
 // Prec.high keeps these rules above any language/extension defaults.
 const baseTheme = Prec.high(EditorView.theme({
-  '&': { height: '100%', fontSize: '12.5px', backgroundColor: 'var(--bg3)', color: 'var(--text2)' },
+  '&': { height: '100%', fontSize: '12px', backgroundColor: 'var(--bg3)', color: 'var(--text2)' },
   '.cm-scroller': { fontFamily: 'var(--font-mono)', lineHeight: '1.6' },
-  '.cm-gutters': { backgroundColor: 'var(--bg2)', color: 'var(--faint)', border: 'none', borderRight: '1px solid var(--line-soft)' },
+  // The gutter shares the code's background, as in the read-only viewer, so
+  // switching View / Edit does not shift the page.
+  '.cm-gutters': { backgroundColor: 'var(--bg3)', color: 'var(--faint)', border: 'none', paddingRight: '4px' },
+  '.cm-lineNumbers .cm-gutterElement': { padding: '0 10px 0 14px', minWidth: '28px' },
+  '.cm-foldGutter .cm-gutterElement': { color: 'var(--faint)', width: '12px' },
   '.cm-activeLine': { backgroundColor: 'rgba(128,128,128,.07)' },
-  '.cm-activeLineGutter': { backgroundColor: 'transparent', color: 'var(--mut)' },
+  '.cm-activeLineGutter': { backgroundColor: 'transparent', color: 'var(--text2)' },
+  '.cm-matchingBracket, &.cm-focused .cm-matchingBracket': { backgroundColor: 'rgba(128,128,128,.22)', outline: 'none' },
+  '.cm-tooltip': { backgroundColor: 'var(--panel)', border: '1px solid var(--line)', borderRadius: '8px', color: 'var(--text2)' },
+  '.cm-tooltip-autocomplete > ul > li[aria-selected]': { backgroundColor: 'var(--accent-soft)', color: 'var(--text)' },
   '.cm-content': { caretColor: 'var(--accent)' },
   '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--accent)' },
   '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, ::selection':
     { backgroundColor: 'var(--selection) !important' },
   '.cm-selectionMatch': { backgroundColor: 'rgba(128,128,128,.18)' },
   '.cm-panels': { backgroundColor: 'var(--panel)', color: 'var(--text)', borderTop: '1px solid var(--line)' },
+  '.cm-panels.cm-panels-top': { borderBottom: '1px solid var(--line)', borderTop: 'none' },
   '.cm-panels input, .cm-panels button': { fontFamily: 'inherit' },
+  '.cm-search': { fontSize: '11.5px', padding: '6px 10px' },
+  '.cm-search input.cm-textfield': { background: 'var(--bg2)', border: '1px solid var(--line2)', borderRadius: '6px', color: 'var(--text)', padding: '3px 7px' },
+  '.cm-search button.cm-button': { background: 'var(--panel2)', backgroundImage: 'none', border: '1px solid var(--line2)', borderRadius: '6px', color: 'var(--text2)', padding: '2px 9px' },
+  '.cm-searchMatch': { backgroundColor: 'rgba(245,196,81,.18)', outline: '1px solid rgba(245,196,81,.35)' },
+  '.cm-searchMatch.cm-searchMatch-selected': { backgroundColor: 'rgba(245,196,81,.38)' },
   '&.cm-focused': { outline: 'none' },
 }))
 
@@ -54,7 +70,7 @@ const varHighlight = syntaxHighlighting(HighlightStyle.define([
   { tag: [t.strong], fontWeight: '700' },
 ]))
 
-export function CodeEditor({ path, initial, baseline, onSave, onClose, onDocChange, reveal }: {
+export function CodeEditor({ path, initial, baseline, onSave, onClose, onDocChange, reveal, closable = true }: {
   path: string
   /** put the cursor on this 1-based line and center it; a new `seq` repeats it */
   reveal?: { line: number; seq: number }
@@ -67,6 +83,9 @@ export function CodeEditor({ path, initial, baseline, onSave, onClose, onDocChan
   onSave: (text: string) => Promise<void>
   /** leave the editor (host returns to its viewer) */
   onClose: () => void
+  /** show the status bar's Close button; hosts with their own View / Edit
+   *  switch turn it off */
+  closable?: boolean
   /** fired on every doc change (and after a save) with the current text and
    *  whether it differs from the saved baseline — hosts mirror this into
    *  per-tab draft state */
@@ -78,6 +97,8 @@ export function CodeEditor({ path, initial, baseline, onSave, onClose, onDocChan
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
   const [note, setNote] = useState<string | null>(null)
+  const [cursor, setCursor] = useState({ line: 1, col: 1, selected: 0 })
+  const language = languageDesc(path.slice(path.lastIndexOf('/') + 1))?.name ?? 'Plain text'
   const savedRef = useRef(baseline ?? initial)
   const onDocChangeRef = useRef(onDocChange)
   onDocChangeRef.current = onDocChange
@@ -111,6 +132,14 @@ export function CodeEditor({ path, initial, baseline, onSave, onClose, onDocChan
   const saveRef = useRef(save)
   saveRef.current = save
 
+  /** Put back the saved text, staying in the editor. */
+  const revert = () => {
+    const view = viewRef.current
+    if (!view) return
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: savedRef.current } })
+    view.focus()
+  }
+
   useEffect(() => {
     const host = hostRef.current
     if (!host) return
@@ -129,6 +158,11 @@ export function CodeEditor({ path, initial, baseline, onSave, onClose, onDocChan
           varHighlight,
           baseTheme,
           EditorView.updateListener.of(u => {
+            if (u.selectionSet || u.docChanged) {
+              const sel = u.state.selection.main
+              const line = u.state.doc.lineAt(sel.head)
+              setCursor({ line: line.number, col: sel.head - line.from + 1, selected: Math.abs(sel.to - sel.from) })
+            }
             if (u.docChanged) {
               const text = u.state.doc.toString()
               const nowDirty = text !== savedRef.current
@@ -169,31 +203,23 @@ export function CodeEditor({ path, initial, baseline, onSave, onClose, onDocChan
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', background: 'var(--bg3)' }}>
       <div ref={hostRef} style={{ flex: 1, minHeight: 0, overflow: 'hidden' }} />
-      <div style={{
-        minHeight: 34, flexShrink: 0, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px 8px', padding: '4px 10px',
-        background: 'var(--panel)', borderTop: '1px solid var(--line)',
-      }}>
-        <span className="mono" style={{ fontSize: 10.5, color: dirty ? 'var(--amber)' : 'var(--dim)' }}>
-          {dirty ? '● unsaved changes' : 'no changes'}
-        </span>
+      <div className="editor-status mono">
+        <span title="Line and column">Ln {cursor.line}, Col {cursor.col}{cursor.selected ? ` (${cursor.selected} selected)` : ''}</span>
+        <span>{language}</span>
         {note && (
-          <span className="mono" title={note} style={{ fontSize: 10.5, color: note === 'saved' ? 'var(--green)' : 'var(--red-soft)', minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-            {note}
+          <span title={note} style={{ color: note === 'saved' ? 'var(--green)' : 'var(--red-soft)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {note === 'saved' ? 'Saved' : note}
           </span>
         )}
         <div style={{ flex: 1 }} />
-        <button className="deny-btn" style={{ padding: '5px 13px', fontSize: 11.5 }} onClick={onClose}>
-          {dirty ? 'Discard & close' : 'Close editor'}
-        </button>
-        <button
-          className="approve-btn"
-          style={{ padding: '5px 16px', fontSize: 11.5, opacity: dirty && !busy ? 1 : 0.5 }}
-          disabled={!dirty || busy}
-          title="Save (⌘S)"
-          onClick={() => { void save() }}
-        >
-          {busy ? 'Saving…' : 'Save'}
-        </button>
+        {dirty && <span style={{ color: 'var(--amber)' }}>● Unsaved</span>}
+        {dirty && <button className="es-btn" onClick={revert} disabled={busy} title="Put back the saved text">Revert</button>}
+        {closable && <button className="es-btn" onClick={onClose} title={dirty ? 'Discard the changes and close the editor' : 'Close the editor'}>{dirty ? 'Discard & close' : 'Close'}</button>}
+        {(dirty || busy) && (
+          <button className="es-btn primary" disabled={!dirty || busy} title="Save (⌘S)" onClick={() => { void save() }}>
+            {busy ? 'Saving…' : 'Save'}
+          </button>
+        )}
       </div>
     </div>
   )

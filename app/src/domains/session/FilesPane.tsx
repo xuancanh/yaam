@@ -4,7 +4,7 @@
 // Git-aware: changed files are tinted in the tree and the viewer's gutter can
 // switch from line numbers to change markers (green = new, amber = modified,
 // red = deletion).
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { Fragment, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { escapeHtml, highlight, langForFile } from '../../core/highlight'
 import { isTauri, onFsChange, openExternal, openPath, previewClear, previewStash, unwatchDir, watchDir } from '../../core/native'
 import type { OpenPathMode } from '../../core/native'
@@ -332,13 +332,12 @@ function ExplorerHeader({ root, onSearch, refreshTitle, onNewFile, onNewFolder, 
   const btn = { width: 22, height: 22, borderRadius: 5 } as const
   return (
     <div className="explorer-header">
-      <div style={{ display: 'flex', alignItems: 'center', minWidth: 0, flex: 1, gap: 7 }}>
-        <span className="mono" style={{ fontSize: 9.5, fontWeight: 700, letterSpacing: 0.6, color: 'var(--dim)' }}>EXPLORER</span>
-        <span className="mono" style={{ fontSize: 10, color: 'var(--mut)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={root}>
+      <div style={{ display: 'flex', alignItems: 'center', minWidth: 0, flex: 1, gap: 6 }} title={root}>
+        <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text2)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
           {root.slice(root.lastIndexOf('/') + 1) || root}
         </span>
       </div>
-      <button className="icon-btn" title="Go to file (⌘P / Ctrl+P)" onClick={onSearch} style={btn}>
+      <button className="icon-btn" title="Go to file (⌘P / Ctrl+P)" aria-label="Go to file" onClick={onSearch} style={btn}>
         <Icon paths={['M11 4a7 7 0 100 14 7 7 0 000-14z', 'M21 21l-4.8-4.8']} size={12} stroke={1.8} />
       </button>
       <div className="explorer-actions">
@@ -348,10 +347,10 @@ function ExplorerHeader({ root, onSearch, refreshTitle, onNewFile, onNewFolder, 
         <button className="icon-btn" title="New Folder" onClick={onNewFolder} style={btn}>
           <Icon paths={IC_NEW_FOLDER} size={12} stroke={1.7} />
         </button>
-        <button className="icon-btn" title={showHidden ? 'Showing dotfiles — click to hide' : 'Dotfiles hidden — click to show'} onClick={onToggleHidden} style={{ ...btn, color: showHidden ? undefined : 'var(--accent)' }}>
+        <button className="icon-btn" title={showHidden ? 'Showing dotfiles: click to hide' : 'Dotfiles hidden: click to show'} aria-pressed={!showHidden} onClick={onToggleHidden} style={btn}>
           <Icon paths={showHidden ? IC_EYE : IC_EYE_OFF} size={12} stroke={1.6} />
         </button>
-        <button className="icon-btn" title="Reveal open file in explorer" disabled={!onReveal} onClick={onReveal} style={{ ...btn, opacity: onReveal ? 1 : 0.4 }}>
+        <button className="icon-btn" title="Reveal open file in explorer" disabled={!onReveal} onClick={onReveal} style={{ ...btn, opacity: onReveal ? 1 : 0.35 }}>
           <Icon paths={IC_LOCATE} size={12} stroke={1.7} />
         </button>
         <button className="icon-btn" title={refreshTitle} onClick={onRefresh} style={btn}>
@@ -395,6 +394,24 @@ function useFileIndex(root: string, fs: SessionFs) {
       },
     }
   }, [root, fs])
+}
+
+/** The name with the query's letters bold where they match in order (the
+ *  way a fuzzy picker shows why a result came up). */
+function MatchedName({ name, query }: { name: string; query: string }) {
+  const q = query.replace(/\s+/g, '').toLowerCase()
+  if (!q) return <>{name}</>
+  const hits = new Set<number>()
+  let at = 0
+  for (const ch of q.slice(q.lastIndexOf('/') + 1)) {
+    const i = name.toLowerCase().indexOf(ch, at)
+    if (i < 0) return <>{name}</>
+    hits.add(i)
+    at = i + 1
+  }
+  return <>{[...name].map((ch, i) => hits.has(i)
+    ? <b key={i} style={{ color: 'var(--accent)', fontWeight: 700 }}>{ch}</b>
+    : <Fragment key={i}>{ch}</Fragment>)}</>
 }
 
 function QuickOpen({ root, index, onPick, onClose }: {
@@ -446,7 +463,8 @@ function QuickOpen({ root, index, onPick, onClose }: {
         boxShadow: '0 14px 40px rgba(0,0,0,.5)',
       }}
     >
-      <div style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '5px 6px 5px 10px', borderBottom: '1px solid var(--line)' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '6px 6px 6px 10px', borderBottom: '1px solid var(--line)' }}>
+        <span aria-hidden style={{ color: 'var(--dim)', display: 'inline-flex' }}><Icon paths={['M11 4a7 7 0 100 14 7 7 0 000-14z', 'M21 21l-4.8-4.8']} size={12} stroke={1.8} /></span>
         <input
           ref={inputRef}
           value={query}
@@ -495,15 +513,16 @@ function QuickOpen({ root, index, onPick, onClose }: {
               onClick={() => pick(rel)}
               onMouseEnter={() => setSel(i)}
               style={{
-                width: '100%', display: 'flex', alignItems: 'baseline', gap: 6, border: 'none',
-                textAlign: 'left', padding: '4px 8px', borderRadius: 6, whiteSpace: 'nowrap', overflow: 'hidden',
+                width: '100%', display: 'flex', alignItems: 'center', gap: 7, border: 'none',
+                textAlign: 'left', padding: '5px 8px', borderRadius: 6, whiteSpace: 'nowrap', overflow: 'hidden',
                 background: i === sel ? 'var(--accent-soft)' : 'transparent',
                 color: i === sel ? 'var(--text)' : 'var(--mut)', fontSize: 12,
               }}
             >
+              <FileIcon name={name} path={rel} isDir={false} size={13} system={false} />
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                <span style={{ color: i === sel ? 'var(--text)' : 'var(--text2)' }}>{name}</span>
-                {dir && <span className="mono" style={{ fontSize: 10, color: 'var(--faint)' }}> {dir}</span>}
+                <span style={{ color: i === sel ? 'var(--text)' : 'var(--text2)' }}><MatchedName name={name} query={query} /></span>
+                {dir && <span className="mono" style={{ fontSize: 10, color: 'var(--faint)' }}> {dir.replace(/\/$/, '')}</span>}
               </span>
             </button>
           )
@@ -528,9 +547,9 @@ function FileTabs({ tabs, active, drafts, onSelect, onClose }: {
   const activeTab = useRef<HTMLDivElement>(null)
   useEffect(() => { activeTab.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }) }, [active])
   return (
-    <div style={{
-      height: 32, flexShrink: 0, display: 'flex', alignItems: 'stretch', overflowX: 'auto',
-      background: 'var(--bg2)', borderBottom: '1px solid var(--line)',
+    <div role="tablist" aria-label="Open files" className="file-tabs" style={{
+      height: 34, flexShrink: 0, display: 'flex', alignItems: 'stretch', overflowX: 'auto',
+      background: 'var(--bg2)', borderBottom: '1px solid var(--line-soft)',
     }}>
       {tabs.map((t, i) => {
         const isActive = t === active
@@ -542,63 +561,44 @@ function FileTabs({ tabs, active, drafts, onSelect, onClose }: {
           <div
             key={t}
             ref={isActive ? activeTab : undefined}
-            role="button"
+            role="tab"
+            aria-selected={isActive}
             tabIndex={0}
             title={t}
+            className="file-tab"
+            data-active={isActive || undefined}
             onClick={() => onSelect(t)}
             onAuxClick={e => { if (e.button === 1) onClose(t) }}
             onKeyDown={e => { if (e.key === 'Enter') onSelect(t) }}
             style={{
-              display: 'flex', alignItems: 'center', gap: 6, padding: '0 7px 0 10px', flexShrink: 0,
-              maxWidth: 210, cursor: 'pointer', fontSize: 12, whiteSpace: 'nowrap',
+              display: 'flex', alignItems: 'center', gap: 6, padding: '0 6px 0 11px', flexShrink: 0,
+              maxWidth: 220, cursor: 'pointer', fontSize: 12, whiteSpace: 'nowrap', position: 'relative',
               background: isActive ? 'var(--bg3)' : 'transparent',
-              color: isActive ? 'var(--text)' : 'var(--mut2)',
-              borderRight: '1px solid var(--line)',
-              boxShadow: isActive ? 'inset 0 -2px 0 var(--accent)' : 'none',
+              color: isActive ? 'var(--text)' : 'var(--mut)',
+              borderRight: '1px solid var(--line-soft)',
+              boxShadow: isActive ? 'inset 0 2px 0 var(--accent)' : 'none',
             }}
           >
-            <FileIcon name={names[i]} path={t} isDir={false} size={13} />
+            <FileIcon name={names[i]} path={t} isDir={false} size={13} system={false} />
             {dup && <span className="mono" style={{ fontSize: 10, color: 'var(--faint)', flexShrink: 0 }}>{baseName(dir)}/</span>}
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{names[i]}</span>
-            {dirty && <span style={{ color: 'var(--amber)', fontSize: 9, flexShrink: 0 }} title="Unsaved changes">●</span>}
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', fontStyle: dirty ? 'italic' : undefined }}>{names[i]}</span>
             <span
               role="button"
-              title={dirty ? 'Close (discards unsaved changes)' : 'Close'}
+              tabIndex={-1}
+              aria-label={dirty ? `Close ${names[i]} (discards unsaved changes)` : `Close ${names[i]}`}
+              title={dirty ? 'Unsaved: close discards the changes' : 'Close (⌘W)'}
+              className={dirty ? undefined : 'tab-close'}
               onClick={e => { e.stopPropagation(); onClose(t) }}
               style={{
-                width: 16, height: 16, borderRadius: 4, flexShrink: 0,
-                display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: 'var(--dim)',
+                width: 18, height: 18, borderRadius: 5, flexShrink: 0,
+                display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: dirty ? 'var(--amber)' : 'var(--dim)',
               }}
             >
-              <Icon paths={IC.close} size={10} stroke={2} />
+              {dirty ? <span aria-hidden style={{ fontSize: 10 }}>●</span> : <Icon paths={IC.close} size={10} stroke={2} />}
             </span>
           </div>
         )
       })}
-    </div>
-  )
-}
-
-/** Static path breadcrumb for the active file, relative to the explorer root. */
-function Breadcrumbs({ path, root }: { path: string; root: string }) {
-  const rel = path.startsWith(root + '/') ? path.slice(root.length + 1) : path
-  const segs = rel.split('/')
-  return (
-    <div
-      className="mono"
-      style={{
-        height: 24, flexShrink: 0, display: 'flex', alignItems: 'center', gap: 5, padding: '0 12px',
-        fontSize: 10.5, color: 'var(--dim)', background: 'var(--bg3)', borderBottom: '1px solid var(--line)',
-        overflow: 'hidden', whiteSpace: 'nowrap',
-      }}
-      title={path}
-    >
-      {segs.map((s, i) => (
-        <span key={i} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
-          {i > 0 && <span style={{ color: 'var(--faint)' }}>›</span>}
-          <span style={i === segs.length - 1 ? { color: 'var(--text)', overflow: 'hidden', textOverflow: 'ellipsis' } : undefined}>{s}</span>
-        </span>
-      ))}
     </div>
   )
 }
@@ -628,7 +628,7 @@ const SourceLine = memo(function SourceLine({ n, line, lang, color, label, query
 })
 
 /** Load and display one file with syntax highlighting and optional diff gutter. */
-function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, fs, bare, initialMode, draft, onModeChange, onDocChange, onDiscard, reveal }: {
+function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, fs, bare, initialMode, draft, onModeChange, onDocChange, onDiscard, reveal, root }: {
   path: string
   /** scroll to this 1-based line once the file is shown; `seq` repeats a jump to the same line */
   reveal?: LineReveal
@@ -650,6 +650,8 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
   onDocChange?: (text: string, dirty: boolean) => void
   /** the editor's "Discard & close" dropped the unsaved buffer */
   onDiscard?: () => void
+  /** the explorer root: the toolbar shows the path below it as breadcrumbs */
+  root?: string
 }) {
   const name = path.slice(path.lastIndexOf('/') + 1)
   const kind = viewKind(name)
@@ -710,6 +712,10 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
   const isMd = isMdFile
   const rendered = isMd && mdView === 'rendered'
   const rel = git && path.startsWith(git.root + '/') ? path.slice(git.root.length + 1) : null
+  const base = (root ?? git?.root ?? '').replace(/\/+$/, '')
+  const crumbs = (base && path.startsWith(base + '/') ? path.slice(base.length + 1) : rel ?? name).split('/')
+  // the editor's unsaved state, so View waits for a save or revert
+  const [dirty, setDirty] = useState(draft != null)
 
   // The viewer is keyed by path. A watcher reload must never overwrite
   // a newer read or the baseline of an editor opened while it was pending.
@@ -952,14 +958,15 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
       }}
     >
       <div className="file-viewer-toolbar">
-        {!bare && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: '1 1 70px' }}>
-            <FileIcon name={name} path={path} isDir={false} size={14} />
-            <span className="mono" style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={path}>
-              {rel ?? name}
-            </span>
-          </div>
-        )}
+        <div className="crumbs" title={path}>
+          {!bare && <FileIcon name={name} path={path} isDir={false} size={14} system={false} />}
+          {crumbs.map((seg, i) => (
+            <Fragment key={i}>
+              {i > 0 && <span className="crumb-sep" aria-hidden>›</span>}
+              <span className="crumb">{seg}</span>
+            </Fragment>
+          ))}
+        </div>
         {status && (
           <span className="mono" style={{
             fontSize: 9.5, fontWeight: 700, padding: '1px 6px', borderRadius: 4, flexShrink: 0,
@@ -968,8 +975,7 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
             {status === '??' ? 'NEW' : status}
           </span>
         )}
-        {content !== null && <span className="mono" style={{ fontSize: 10, color: 'var(--faint)', flexShrink: 0 }}>{lineCount} lines{kind === 'office' ? ' · extracted text' : ''}</span>}
-        {bare && <div style={{ flex: 1 }} />}
+        {content !== null && <span className="mono" style={{ fontSize: 10, color: 'var(--faint)', flexShrink: 0, marginRight: 4 }}>{lineCount} lines{kind === 'office' ? ' · extracted text' : ''}</span>}
         {onAttachFile && (
           <button
             className="open-btn"
@@ -1034,15 +1040,15 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
             <Icon paths={['M4 5h16v14H4z', 'M4 9h16', 'M7 7h.01']} size={14} stroke={1.7} />
           </button>
         )}
-        {(kind === 'text' || kind === 'html') && content !== null && !editing && (
-          <button
-            className="icon-btn"
-            title="Edit this file (⌘S saves in place — local or over SSH)"
-            onClick={() => { setHtmlView('source'); setEditing(true) }}
-            style={{ width: 26, height: 26, borderRadius: 6 }}
-          >
-            <Icon paths={['M12 20h9', 'M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4z']} size={13} stroke={1.7} />
-          </button>
+        {(kind === 'text' || kind === 'html') && content !== null && (
+          <div className="seg" role="group" aria-label="View or edit">
+            <button aria-pressed={!editing} disabled={editing && dirty}
+              title={editing && dirty ? 'Save or revert your changes first' : 'Read-only view'}
+              onClick={() => { if (editing && !dirty) { setEditing(false); void load() } }}>View</button>
+            <button aria-pressed={editing}
+              title="Edit this file (⌘S saves in place, local or over SSH)"
+              onClick={() => { if (!editing) { setHtmlView('source'); setEditing(true) } }}>Edit</button>
+          </div>
         )}
         {codeView && (
           <button
@@ -1137,8 +1143,9 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
             contentRef.current = text
             setContent(text)
           }}
-          onDocChange={onDocChange}
-          onClose={() => { onDiscard?.(); setEditing(false); void load() }}
+          onDocChange={(text, changed) => { setDirty(changed); onDocChange?.(text, changed) }}
+          onClose={() => { onDiscard?.(); setDirty(false); setEditing(false); void load() }}
+          closable={false}
         />
       ) : kind === 'office' && office ? (
         office.kind === 'docx' ? (
@@ -1315,15 +1322,14 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
       )}
 
       {showMarks && (
-        <div className="mono" style={{
-          height: 24, flexShrink: 0, display: 'flex', alignItems: 'center', gap: 14, padding: '0 12px',
-          background: 'var(--panel)', borderTop: '1px solid var(--line)', fontSize: 10, color: 'var(--dim)',
-        }}>
-          <span><span style={{ color: 'var(--green)' }}>●</span> new</span>
-          <span><span style={{ color: 'var(--amber)' }}>●</span> changed</span>
-          <span><span style={{ color: 'var(--red-soft)' }}>●</span> deletion below</span>
-          {!git && <span style={{ marginLeft: 'auto', color: 'var(--faint)' }}>not a git repository</span>}
-          {git && !status && <span style={{ marginLeft: 'auto', color: 'var(--faint)' }}>no uncommitted changes in this file</span>}
+        <div className="editor-status mono">
+          {!git ? <span>Not a git repository</span>
+            : !status ? <span>No uncommitted changes in this file</span>
+            : <>
+              <span><span style={{ color: 'var(--green)' }}>●</span> new</span>
+              <span><span style={{ color: 'var(--amber)' }}>●</span> changed</span>
+              <span><span style={{ color: 'var(--red-soft)' }}>●</span> removed below</span>
+            </>}
         </div>
       )}
     </div>
@@ -1331,12 +1337,22 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
 }
 
 function EmptyViewer({ onSearch }: { onSearch: () => void }) {
+  const mac = navigator.platform.includes('Mac')
+  const keys: [string, string][] = [['Go to file', mac ? '⌘P' : 'Ctrl+P'], ['Close tab', mac ? '⌘W' : 'Ctrl+W'], ['Find in file', mac ? '⌘F' : 'Ctrl+F'], ['Save', mac ? '⌘S' : 'Ctrl+S']]
   return (
-    <div style={{ flex: 1, display: 'grid', placeItems: 'center', minWidth: 0 }}>
-      <button className="open-btn" onClick={onSearch} style={{ display: 'flex', gap: 10, alignItems: 'center', padding: '7px 12px', flexWrap: 'wrap' }}>
-        Go to file…
-        <span className="mono" style={{ fontSize: 10.5, color: 'var(--mut)' }}>{navigator.platform.includes('Mac') ? '⌘P' : 'Ctrl+P'}</span>
-      </button>
+    <div style={{ flex: 1, display: 'grid', placeItems: 'center', minWidth: 0, padding: 16, background: 'var(--bg3)' }}>
+      <div style={{ display: 'grid', gap: 14, justifyItems: 'center', textAlign: 'center' }}>
+        <div style={{ color: 'var(--faint)' }}>
+          <Icon paths={['M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8z', 'M14 3v5h5', 'M9 13h6', 'M9 17h4']} size={30} stroke={1.3} />
+        </div>
+        <div style={{ fontSize: 12.5, color: 'var(--mut)' }}>Pick a file in the explorer, or</div>
+        <button className="open-btn" onClick={onSearch} style={{ display: 'flex', gap: 10, alignItems: 'center', padding: '7px 14px' }}>
+          Go to file…
+        </button>
+        <div className="mono" style={{ display: 'grid', gridTemplateColumns: 'auto auto', gap: '5px 14px', fontSize: 10.5, color: 'var(--dim)', marginTop: 4 }}>
+          {keys.map(([label, key]) => <Fragment key={label}><span style={{ textAlign: 'right' }}>{label}</span><span style={{ textAlign: 'left', color: 'var(--mut)' }}>{key}</span></Fragment>)}
+        </div>
+      </div>
     </div>
   )
 }
@@ -1558,6 +1574,7 @@ const SessionFiles = memo(function SessionFiles(agent: Pick<Agent, 'id' | 'cwd' 
 
   return (
     <div
+      className="flat-tools"
       style={{ flex: 1, minHeight: 0, display: 'flex' }}
       onKeyDown={e => {
         if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey) return
@@ -1577,10 +1594,10 @@ const SessionFiles = memo(function SessionFiles(agent: Pick<Agent, 'id' | 'cwd' 
       <div style={{
         ...(treeShare != null
           ? { flexBasis: `${treeShare * 100}%`, flexGrow: 0, flexShrink: 1 }
-          : { width: 184, maxWidth: 'max(148px, 45%)', flexShrink: 0 }),
+          : { width: 228, maxWidth: 'max(160px, 42%)', flexShrink: 0 }),
         display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: treeShare != null ? 148 : 0,
         background: 'var(--bg2)', borderRight: '1px solid var(--line)', position: 'relative', container: 'explorer / inline-size',
-      }}>
+      }} className="explorer-col">
         <ExplorerHeader
           root={root}
           onSearch={() => setQuickOpen(true)}
@@ -1623,10 +1640,10 @@ const SessionFiles = memo(function SessionFiles(agent: Pick<Agent, 'id' | 'cwd' 
         )}
         {file ? (
           <>
-            <Breadcrumbs path={file} root={root} />
             <FileViewer
               key={file}
               bare
+              root={root}
               path={file}
               gutter={gutter}
               onToggleGutter={() => setGutter(g => (g === 'numbers' ? 'git' : 'numbers'))}
@@ -1729,6 +1746,7 @@ export function FolderExplorer({ root, fs = sessionFs(undefined, '', root) }: { 
 
   return (
     <div
+      className="flat-tools"
       style={{ flex: 1, minHeight: 0, display: 'flex' }}
       onKeyDown={e => {
         // ⌘P / Ctrl+P opens the file fuzzy-search overlay
@@ -1741,10 +1759,10 @@ export function FolderExplorer({ root, fs = sessionFs(undefined, '', root) }: { 
       <div style={{
         ...(treeShare != null
           ? { flexBasis: `${treeShare * 100}%`, flexGrow: 0, flexShrink: 1 }
-          : { width: 240, maxWidth: 'max(148px, 45%)', flexShrink: 0 }),
+          : { width: 240, maxWidth: 'max(160px, 42%)', flexShrink: 0 }),
         display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: treeShare != null ? 148 : 0,
         background: 'var(--bg2)', borderRight: '1px solid var(--line)', position: 'relative', container: 'explorer / inline-size',
-      }}>
+      }} className="explorer-col">
         <ExplorerHeader
           root={root}
           onSearch={() => setQuickOpen(true)}
@@ -1785,6 +1803,7 @@ export function FolderExplorer({ root, fs = sessionFs(undefined, '', root) }: { 
           <FileViewer
             key={file}
             path={file}
+            root={root}
             gutter={gutter}
             onToggleGutter={() => setGutter(g => (g === 'numbers' ? 'git' : 'numbers'))}
             onClose={() => { void openFile(null) }}
