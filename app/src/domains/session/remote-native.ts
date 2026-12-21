@@ -40,7 +40,7 @@ export interface SessionFs {
   gitCommit(cwd: string, message: string): Promise<string>
   /** the repos reachable from cwd: itself, or repo subfolders up to
    *  REPO_SCAN_DEPTH levels down (multi-repo working folders) */
-  detectRepos(cwd: string): Promise<string[]>
+  detectRepos(cwd: string, onStatus?: (status: GitStatusResult) => void): Promise<string[]>
   /** remote hosts can't push fs-change events — callers use manual refresh */
   readonly remote: boolean
 }
@@ -213,7 +213,7 @@ export function remoteFs(machine: Machine, id: string): SessionFs {
     },
     // reuses this adapter's own gitStatus/listDir, so the multi-repo probe runs
     // on the remote host (cheap: shared ControlMaster connection)
-    detectRepos: cwd => detectRepoDirsVia(adapter, cwd),
+    detectRepos: (cwd, onStatus) => detectRepoDirsVia(adapter, cwd, onStatus),
   }
   return adapter
 }

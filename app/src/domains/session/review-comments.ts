@@ -2,6 +2,9 @@
 // reviewed folder, then sent to the agent as one review prompt. Runtime only;
 // they are a draft review, cleared once sent.
 
+import { unifiedRows } from './diff-split'
+import type { UnifiedRow } from './diff-split'
+
 export interface ReviewComment {
   id: string
   baseline?: 'staged' | 'working' | 'fork'
@@ -14,7 +17,7 @@ export interface ReviewComment {
   text: string
 }
 
-type ReviewDraft = Omit<ReviewComment, 'id'>
+export type ReviewDraft = Omit<ReviewComment, 'id'>
 const openDrafts = new Map<string, ReviewDraft>()
 export function reviewDraft(key: string) { return openDrafts.get(key) }
 export function updateReviewDraft(key: string, draft?: ReviewDraft) {
@@ -22,19 +25,22 @@ export function updateReviewDraft(key: string, draft?: ReviewDraft) {
   else openDrafts.delete(key)
   emit()
 }
+export function matchesReview(row: UnifiedRow, note: ReviewDraft) {
+  return row.text === note.code && (note.side === 'old'
+    ? row.kind === 'del' && row.old === note.line : row.next === note.line)
+}
 export function commentRow(diff: string, comment: ReviewDraft): number {
-  const lines = diff.split('\n')
-  return unifiedLineNumbers(diff).findIndex((at, index) => at?.line === comment.line && at.side === comment.side
-    && lines[index].slice(1) === comment.code)
+  return unifiedRows(diff).findIndex(row => matchesReview(row, comment))
 }
 
 const store = new Map<string, ReviewComment[]>()
+const NO_COMMENTS: ReviewComment[] = []
 const subs = new Set<() => void>()
 let seq = 0
 const emit = () => { for (const cb of subs) cb() }
 
 export function commentsFor(key: string): ReviewComment[] {
-  return store.get(key) ?? []
+  return store.get(key) ?? NO_COMMENTS
 }
 export function addComment(key: string, c: Omit<ReviewComment, 'id'>): void {
   store.set(key, [...commentsFor(key), { ...c, id: `rc${++seq}` }])
@@ -56,17 +62,10 @@ export function onComments(cb: () => void): () => void {
 /** Line numbers for each row of a unified diff: new-file number for context
  *  and added lines, old-file number for removed lines, null for chrome. */
 export function unifiedLineNumbers(diff: string): ({ line: number; side: 'new' | 'old' } | null)[] {
-  let oldN = 0, newN = 0
-  return diff.split('\n').map(l => {
-    const h = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(l)
-    if (h) { oldN = Number(h[1]); newN = Number(h[2]); return null }
-    if (l.startsWith('diff ') || l.startsWith('index ')) { oldN = newN = 0; return null }
-    if (!oldN && !newN) return null
-    if (l.startsWith('+')) return { line: newN++, side: 'new' as const }
-    if (l.startsWith('-')) return { line: oldN++, side: 'old' as const }
-    if (l.startsWith('\\')) return null
-    oldN++
-    return { line: newN++, side: 'new' as const }
+  return unifiedRows(diff).map(row => {
+    if (row.next != null) return { line: row.next, side: 'new' as const }
+    if (row.old != null) return { line: row.old, side: 'old' as const }
+    return null
   })
 }
 

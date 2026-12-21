@@ -114,11 +114,9 @@ fn list_dir_with_limit(root: Option<&str>, path: &str, max_entries: usize) -> Re
             is_dir,
         });
     }
-    out.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    // A large listing is sorted on every refresh. Fold each name once
+    // instead of allocating two lowercase strings for every comparison.
+    out.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
     Ok(out)
 }
 

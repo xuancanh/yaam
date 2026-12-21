@@ -77,7 +77,7 @@ fn git_diff(dir: &Path, base_ref: &str) -> Result<(String, bool), String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok((
-        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
         out.truncated,
     ))
 }
@@ -595,6 +595,7 @@ mod tests {
         let diffs = diff_impl(&info.root).unwrap();
         assert!(diffs[0].diff.contains("changed"));
         assert!(diffs[0].diff.contains("new.txt"));
+        assert!(diffs[0].diff.ends_with('\n'));
 
         let merged = merge_impl(&info.root, "yaam: test task").unwrap();
         assert_eq!(merged[0].status, "merged", "{}", merged[0].detail);

@@ -1,6 +1,9 @@
-import { memo, useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useActions, useConductorSelector } from '../../store'
 import { WorktreeCheck } from '../session/WorktreeCheck'
+import { DiffViewer, SplitDiffToggle } from '../session/DiffViewer'
+import { snapshotSources } from '../session/diff-model'
+import type { DiffSource } from '../session/diff-model'
 import { worktreeDiff } from '../../core/native'
 import { multiRepoDiff } from '../../shared/git-repos'
 import type { BoardTask } from '../../core/types'
@@ -12,46 +15,6 @@ import { IC, Icon } from '../../components/ui'
 // Approve merges the worktree back (and cleans it up) before moving the card
 // to done; Request changes bounces it to progress with the reviewer's comment
 // as the watcher's next instruction.
-
-// A lockfile or generated-code diff can run to tens of thousands of lines; one
-// div per line for all of it froze the panel. Render a bounded head, with the
-// rest one click away.
-const DIFF_LINES_SHOWN = 4000
-
-/** One unified-diff, colored by line kind. Memoized: typing a review comment
- *  re-renders the panel, not the diff. */
-const DiffText = memo(function DiffText({ diff }: { diff: string }) {
-  const [all, setAll] = useState(false)
-  const lines = useMemo(() => diff.split('\n'), [diff])
-  if (!diff.trim()) return <div style={{ padding: '10px 14px', fontSize: 12, color: 'var(--dim)' }}>no changes</div>
-  const shown = all ? lines : lines.slice(0, DIFF_LINES_SHOWN)
-  return (
-    <pre className="mono" style={{ margin: 0, padding: '8px 0', fontSize: 11.5, lineHeight: 1.55, overflowX: 'auto' }}>
-      {shown.map((line, i) => {
-        const color = line.startsWith('+++') || line.startsWith('---') ? 'var(--text)'
-          : line.startsWith('+') ? 'var(--green)'
-          : line.startsWith('-') ? 'var(--red-soft)'
-          : line.startsWith('@@') ? 'var(--accent)'
-          : line.startsWith('diff --git') ? 'var(--text)'
-          : 'var(--mut)'
-        const bg = line.startsWith('diff --git') ? 'var(--panel2)'
-          : line.startsWith('+') && !line.startsWith('+++') ? 'rgba(61,220,151,.06)'
-          : line.startsWith('-') && !line.startsWith('---') ? 'rgba(255,92,92,.06)'
-          : 'transparent'
-        return (
-          <div key={i} style={{ padding: '0 14px', color, background: bg, fontWeight: line.startsWith('diff --git') ? 700 : 400, whiteSpace: 'pre' }}>
-            {line || ' '}
-          </div>
-        )
-      })}
-      {shown.length < lines.length && (
-        <button className="btn ghost" style={{ margin: '8px 14px' }} onClick={() => setAll(true)}>
-          Show the remaining {lines.length - shown.length} lines
-        </button>
-      )}
-    </pre>
-  )
-})
 
 interface RepoDiffView {
   name: string
@@ -71,10 +34,12 @@ export function ReviewPanel({ task, onClose }: { task: BoardTask; onClose: () =>
   const [comment, setComment] = useState('')
   const [busy, setBusy] = useState(false)
   const [mergeErr, setMergeErr] = useState<string | null>(null)
-
+  const [split, setSplit] = useState(false)
 
   useEffect(() => {
     let live = true
+    setDiffs(null)
+    setLoadErr(null)
     const load = async () => {
       try {
         if (worktreeRoot) {
@@ -93,8 +58,7 @@ export function ReviewPanel({ task, onClose }: { task: BoardTask; onClose: () =>
     }
     void load()
     return () => { live = false }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [task.id])
+  }, [task.id, task.cwd, worktreeRoot])
 
   const approve = async () => {
     setBusy(true)
@@ -110,7 +74,15 @@ export function ReviewPanel({ task, onClose }: { task: BoardTask; onClose: () =>
     onClose()
   }
 
-  const changedFiles = useMemo(() => (diffs ?? []).reduce((n, d) => n + (d.diff.match(/^diff --git /gm)?.length ?? 0), 0), [diffs])
+  const files = useMemo(() => (diffs ?? []).flatMap((repo, _, repos): DiffSource[] => {
+    // multiRepoDiff returns a per-repo failure as text, worktreeDiff as an error field.
+    const error = repo.error || (repo.diff.startsWith('error: ') ? repo.diff : undefined)
+    if (error) return [{ key: 'error:' + repo.name, path: repo.name, error }]
+    const sections = snapshotSources(repo.diff, repos.length > 1 ? repo.name + '/' : '')
+    if (sections.length || repos.length === 1) return sections
+    return [{ key: 'clean:' + repo.name, path: repo.name, diff: '' }]
+  }), [diffs])
+  const changedFiles = files.filter(file => file.diff).length
 
   return (
     <div
@@ -120,7 +92,7 @@ export function ReviewPanel({ task, onClose }: { task: BoardTask; onClose: () =>
       <div
         onClick={e => e.stopPropagation()}
         style={{
-          width: 940, maxWidth: '100%', maxHeight: '90vh', display: 'flex', flexDirection: 'column',
+          width: 940, maxWidth: '100%', height: 'min(780px, 90vh)', display: 'flex', flexDirection: 'column',
           background: 'var(--panel)', border: '1px solid var(--line2)', borderRadius: 15, boxShadow: '0 26px 70px rgba(0,0,0,.6)', overflow: 'hidden',
         }}
       >
@@ -135,29 +107,23 @@ export function ReviewPanel({ task, onClose }: { task: BoardTask; onClose: () =>
               {diffs ? ` · ${changedFiles} file${changedFiles === 1 ? '' : 's'} changed` : ''}
             </div>
           </div>
+          {changedFiles > 0 && <SplitDiffToggle split={split} onToggle={() => setSplit(v => !v)} />}
           <button className="icon-btn" title="Close" onClick={onClose} style={{ width: 26, height: 26 }}>
             <Icon paths={IC.close} size={12} stroke={2} />
           </button>
         </div>
 
-        <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', background: 'var(--bg3)' }}>
-          {worktreeRoot && <WorktreeCheck key={worktreeRoot} root={worktreeRoot} />}
+        <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', background: 'var(--bg3)' }}>
+          {worktreeRoot && <div style={{ maxHeight: '35%', overflowY: 'auto' }}>
+            <WorktreeCheck key={worktreeRoot} root={worktreeRoot} />
+          </div>}
           {loadErr ? (
-            <div style={{ padding: 18, fontSize: 12.5, color: 'var(--red-soft)' }}>{loadErr}</div>
-          ) : diffs === null ? (
-            <div style={{ padding: 18, fontSize: 12.5, color: 'var(--dim)' }}>Loading diff…</div>
-          ) : diffs.map(d => (
-            <div key={d.name}>
-              {diffs.length > 1 && (
-                <div className="mono" style={{ padding: '8px 14px', fontSize: 11, fontWeight: 700, color: 'var(--accent)', background: 'var(--panel2)', borderBottom: '1px solid var(--line)' }}>
-                  ▸ {d.name}
-                </div>
-              )}
-              {d.error
-                ? <div style={{ padding: '10px 14px', fontSize: 12, color: 'var(--red-soft)' }}>{d.error}</div>
-                : <DiffText diff={d.diff} />}
-            </div>
-          ))}
+            <div role="alert" style={{ padding: 18, fontSize: 12.5, color: 'var(--red-soft)' }}>{loadErr}</div>
+          ) : files.length ? (
+            <DiffViewer key={task.id} files={files} split={split} />
+          ) : (
+            <div role="status" style={{ padding: 18, fontSize: 12.5, color: 'var(--dim)' }}>{diffs ? 'No changes' : 'Loading diff…'}</div>
+          )}
         </div>
 
         {mergeErr && (
@@ -165,7 +131,7 @@ export function ReviewPanel({ task, onClose }: { task: BoardTask; onClose: () =>
             {mergeErr}
           </div>
         )}
-        <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', padding: '12px 16px', borderTop: '1px solid var(--line)' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'flex-end', padding: '12px 16px', borderTop: '1px solid var(--line)' }}>
           <textarea
             value={comment}
             onChange={e => setComment(e.target.value)}

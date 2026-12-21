@@ -28,7 +28,10 @@ beforeEach(() => vi.clearAllMocks())
 describe('detectRepoDirs', () => {
   it('returns the cwd itself when it is a repo', async () => {
     asRepo(['/ws/app'])
-    expect(await detectRepoDirs('/ws/app')).toEqual(['/ws/app'])
+    const onStatus = vi.fn()
+    expect(await detectRepoDirs('/ws/app', onStatus)).toEqual(['/ws/app'])
+    expect(onStatus).toHaveBeenCalledWith({ root: '/ws/app', branch: 'main', files: [] })
+    expect(gitStatus).toHaveBeenCalledTimes(1)
     expect(listDir).not.toHaveBeenCalled()
   })
 

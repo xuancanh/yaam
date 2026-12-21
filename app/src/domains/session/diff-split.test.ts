@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { splitDiffRows } from './diff-split'
+import { splitDiffRows, splitUnifiedDiff } from './diff-split'
 
 const DIFF = [
   'diff --git a/x.ts b/x.ts',
@@ -13,6 +13,15 @@ const DIFF = [
   '+const b = 20',
   ' const d = 4',
 ].join('\n')
+
+it('preserves whitespace and line endings when copying a patch from a multi-file snapshot', () => {
+  const first = DIFF + '  \n'
+  const second = 'diff --git a/y b/y\n@@ -1 +1 @@\n-y\n+z\n'
+  expect(splitUnifiedDiff(first + second)).toEqual([
+    { path: 'x.ts', diff: first },
+    { path: 'y', diff: second },
+  ])
+})
 
 describe('splitDiffRows', () => {
   it('pairs deletions with additions inside a run and pads the leftovers', () => {
@@ -34,4 +43,16 @@ describe('splitDiffRows', () => {
   it('is empty for an empty diff', () => {
     expect(splitDiffRows('')).toEqual([])
   })
+})
+
+it('keeps operator-prefixed source lines, metadata and the final source coordinates', () => {
+  const rows = splitDiffRows('--- a/x\n+++ b/x\n@@ -8,2 +9,2 @@\n---count\n+++count\n ok\n')
+  expect(rows[1]).toEqual({
+    left: { n: 8, text: '--count', kind: 'del' },
+    right: { n: 9, text: '++count', kind: 'add' },
+  })
+  expect(rows).toHaveLength(3)
+  expect(rows[2].right.n).toBe(10)
+  const binary = 'Binary files a/p.png and b/p.png differ'
+  expect(splitDiffRows(binary)[0].left).toEqual({ text: binary, kind: 'meta' })
 })

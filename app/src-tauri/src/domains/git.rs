@@ -232,7 +232,8 @@ pub async fn git_file_diff_side(cwd: String, path: String, staged: bool) -> Resu
         if out.code != Some(0) {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
-        Ok(diff_text(&out).trim().to_string())
+        // Trailing spaces and the final newline are part of the patch.
+        Ok(diff_text(&out))
     })
     .await
 }
@@ -321,6 +322,11 @@ mod tests {
 
         assert!(super::diff(&cwd).unwrap().contains("+more"));
         assert!(super::file_diff(&cwd, "a.txt").unwrap().contains("+more"));
+        std::fs::write(dir.join("a.txt"), "hi\nmore  \n").unwrap();
+        let patch = tauri::async_runtime::block_on(super::git_file_diff_side(
+            cwd.clone(), "a.txt".to_string(), false,
+        )).unwrap();
+        assert!(patch.ends_with("+more  \n"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

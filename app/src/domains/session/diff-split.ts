@@ -27,57 +27,66 @@ function flushRun(rows: SplitRow[], dels: SplitCell[], adds: SplitCell[]): void 
   adds.length = 0
 }
 
-/** Parse one unified diff (optionally multi-hunk) into side-by-side rows. */
-export function splitDiffRows(diff: string): SplitRow[] {
+/** Source coordinates in a unified patch. Git's +/- marker is separate
+ *  from the code so e.g. an added "++counter" is not a file header. */
+export interface UnifiedRow {
+  kind: Exclude<SplitKind, 'empty'>
+  text: string
+  old?: number
+  next?: number
+}
+
+export function unifiedRows(diff: string): UnifiedRow[] {
+  let old = 0, next = 0
+  return diff.split('\n').map((line): UnifiedRow => {
+    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line)
+    if (hunk) {
+      old = Number(hunk[1])
+      next = Number(hunk[2])
+      return { kind: 'hunk', text: line }
+    }
+    if (line.startsWith('diff ') || line.startsWith('index ')) old = next = 0
+    if (old || next) {
+      if (line.startsWith('-')) return { kind: 'del', text: line.slice(1), old: old++ }
+      if (line.startsWith('+')) return { kind: 'add', text: line.slice(1), next: next++ }
+      if (line.startsWith(' ')) return { kind: 'ctx', text: line.slice(1), old: old++, next: next++ }
+    }
+    return { kind: 'meta', text: line }
+  })
+}
+
+export function pairRows(lines: UnifiedRow[]): SplitRow[] {
   const rows: SplitRow[] = []
   const dels: SplitCell[] = []
   const adds: SplitCell[] = []
-  let ln = 0 // left (old) line counter
-  let rn = 0 // right (new) line counter
-  for (const line of diff.split('\n')) {
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line)
-    if (hunk) {
+  for (const { kind, text, old, next } of lines) {
+    if (kind === 'del') dels.push({ n: old, text, kind })
+    else if (kind === 'add') adds.push({ n: next, text, kind })
+    else {
       flushRun(rows, dels, adds)
-      ln = parseInt(hunk[1], 10)
-      rn = parseInt(hunk[2], 10)
-      const cell: SplitCell = { text: line, kind: 'hunk' }
-      rows.push({ left: cell, right: cell })
-      continue
-    }
-    if (line.startsWith('---') || line.startsWith('+++') || line.startsWith('diff --git') || line.startsWith('index ') || line.startsWith('\\')) {
-      flushRun(rows, dels, adds)
-      if (line.startsWith('diff --git')) rows.push({ left: { text: line, kind: 'meta' }, right: { text: line, kind: 'meta' } })
-      continue
-    }
-    if (line.startsWith('-')) {
-      dels.push({ n: ln++, text: line.slice(1), kind: 'del' })
-    } else if (line.startsWith('+')) {
-      adds.push({ n: rn++, text: line.slice(1), kind: 'add' })
-    } else {
-      flushRun(rows, dels, adds)
-      // context: same text on both sides at their own line numbers
-      const text = line.startsWith(' ') ? line.slice(1) : line
-      if (ln === 0 && rn === 0) continue // stray text outside any hunk
-      rows.push({ left: { n: ln++, text, kind: 'ctx' }, right: { n: rn++, text, kind: 'ctx' } })
+      if (kind === 'ctx') {
+        rows.push({ left: { n: old, text, kind }, right: { n: next, text, kind } })
+      } else if (text && !/^(--- |\+\+\+ |index )/.test(text)) {
+        const cell: SplitCell = { text, kind }
+        rows.push({ left: cell, right: cell })
+      }
     }
   }
   flushRun(rows, dels, adds)
   return rows
 }
 
+/** Parse one unified diff (optionally multi-hunk) into side-by-side rows. */
+export function splitDiffRows(diff: string): SplitRow[] {
+  return pairRows(unifiedRows(diff))
+}
+
 /** split one unified diff into per-file chunks (for the all-files sections) */
 export function splitUnifiedDiff(diff: string): { path: string; diff: string }[] {
-  const out: { path: string; diff: string }[] = []
-  let current: { path: string; lines: string[] } | null = null
-  for (const line of diff.split('\n')) {
-    if (line.startsWith('diff --git')) {
-      if (current) out.push({ path: current.path, diff: current.lines.join('\n') })
-      const m = line.match(/ b\/(.+)$/)
-      current = { path: m ? m[1] : line.slice(11), lines: [line] }
-      continue
-    }
-    current?.lines.push(line)
-  }
-  if (current) out.push({ path: current.path, diff: current.lines.join('\n') })
-  return out
+  // Slice at header offsets so copying one file preserves its final newline.
+  const headers = [...diff.matchAll(/^diff --git (.+)$/gm)]
+  return headers.map((header, i) => ({
+    path: header[1].match(/ b\/(.+)$/)?.[1] ?? header[1],
+    diff: diff.slice(header.index, headers[i + 1]?.index),
+  }))
 }

@@ -5,7 +5,10 @@
 /** Score `query` against a relative '/'-separated `path`. Returns null when
  *  the query is not an ordered subsequence; higher is better. Case-insensitive. */
 export function fuzzyScore(query: string, path: string): number | null {
-  const q = query.trim().toLowerCase()
+  return scorePath(query.trim().toLowerCase(), path)
+}
+
+function scorePath(q: string, path: string) {
   if (!q) return 0
   const p = path.toLowerCase()
   const baseStart = p.lastIndexOf('/') + 1
@@ -36,12 +39,25 @@ export function fuzzyScore(query: string, path: string): number | null {
  *  shorter path then alphabetically, capped at `limit`. An empty query keeps
  *  the input order (the raw index listing). */
 export function filterPaths(query: string, paths: string[], limit = 50): string[] {
-  if (!query.trim()) return paths.slice(0, limit)
-  const scored: { path: string; score: number }[] = []
+  const q = query.trim().toLowerCase()
+  if (limit <= 0) return []
+  if (!q) return paths.slice(0, limit)
+  // The picker displays 50 of up to 20,000 names. Keep the best few in
+  // order as we go instead of allocating and sorting every fuzzy match.
+  const best: { path: string; score: number }[] = []
   for (const path of paths) {
-    const score = fuzzyScore(query, path)
-    if (score !== null) scored.push({ path, score })
+    const score = scorePath(q, path)
+    if (score === null) continue
+    const compare = (i: number) => best[i].score - score || path.length - best[i].path.length || path.localeCompare(best[i].path)
+    if (best.length === limit && compare(limit - 1) >= 0) continue
+    let low = 0, high = best.length
+    while (low < high) {
+      const mid = (low + high) >>> 1
+      if (compare(mid) < 0) high = mid
+      else low = mid + 1
+    }
+    best.splice(low, 0, { path, score })
+    if (best.length > limit) best.pop()
   }
-  scored.sort((a, b) => b.score - a.score || a.path.length - b.path.length || a.path.localeCompare(b.path))
-  return scored.slice(0, limit).map(s => s.path)
+  return best.map(match => match.path)
 }

@@ -66,3 +66,14 @@ describe('filterPaths', () => {
     expect(filterPaths('zzz', files)).toEqual([])
   })
 })
+
+it('keeps the same top matches as a full stable sort for a broad query', () => {
+  const paths = Array.from({ length: 1500 }, (_, i) => `dir${i % 8}/${i % 3 === 0 ? 'app' : 'applications'}/file${1500 - i}.ts`)
+  for (const query of [' A ', 'AP', 'files', '15', 'no-match']) {
+    const ranked = paths.map(path => ({ path, score: fuzzyScore(query, path) }))
+      .filter(row => row.score != null)
+      .sort((a, b) => b.score! - a.score! || a.path.length - b.path.length || a.path.localeCompare(b.path))
+      .map(row => row.path)
+    for (const limit of [0, 1, 10, 50]) expect(filterPaths(query, paths, limit)).toEqual(ranked.slice(0, limit))
+  }
+})

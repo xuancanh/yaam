@@ -170,14 +170,14 @@ export function CodeEditor({ path, initial, baseline, onSave, onClose, onDocChan
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', background: 'var(--bg3)' }}>
       <div ref={hostRef} style={{ flex: 1, minHeight: 0, overflow: 'hidden' }} />
       <div style={{
-        height: 34, flexShrink: 0, display: 'flex', alignItems: 'center', gap: 10, padding: '0 10px',
+        minHeight: 34, flexShrink: 0, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px 8px', padding: '4px 10px',
         background: 'var(--panel)', borderTop: '1px solid var(--line)',
       }}>
         <span className="mono" style={{ fontSize: 10.5, color: dirty ? 'var(--amber)' : 'var(--dim)' }}>
           {dirty ? '● unsaved changes' : 'no changes'}
         </span>
         {note && (
-          <span className="mono" style={{ fontSize: 10.5, color: note === 'saved' ? 'var(--green)' : 'var(--red-soft)', minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+          <span className="mono" title={note} style={{ fontSize: 10.5, color: note === 'saved' ? 'var(--green)' : 'var(--red-soft)', minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
             {note}
           </span>
         )}

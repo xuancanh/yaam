@@ -4,6 +4,7 @@
 // review queue) treat both shapes the same way, and run over the local fs or
 // any SessionFs-shaped adapter (ssh).
 import { gitDiff, gitStatus, listDir } from '../core/native'
+import type { GitStatusResult } from '../core/native'
 
 /** how far below a plain container folder to look for repos */
 export const REPO_SCAN_DEPTH = 3
@@ -15,8 +16,8 @@ const SKIP_DIRS = new Set(['node_modules', 'target', 'dist', 'build', 'out', 've
 
 interface ProbeEntry { name: string; path: string; isDir: boolean }
 /** the two operations a scan needs — satisfied by core/native and SessionFs */
-export interface RepoProbe {
-  gitStatus(cwd: string): Promise<unknown>
+export interface RepoProbe<T = unknown> {
+  gitStatus(cwd: string): Promise<T>
   listDir(path: string): Promise<ProbeEntry[]>
 }
 
@@ -26,9 +27,12 @@ export interface RepoProbe {
  *  trees, submodules) belong to that repo's own diff. Detection below cwd is a
  *  `.git` entry in the listing, so one listing per folder covers both the
  *  repo check and the recursion — cheap even over SSH. */
-export async function detectRepoDirsVia(probe: RepoProbe, cwd: string): Promise<string[]> {
+export async function detectRepoDirsVia<T>(probe: RepoProbe<T>, cwd: string, onStatus?: (status: T) => void): Promise<string[]> {
   try {
-    await probe.gitStatus(cwd) // also succeeds when cwd is *inside* a repo
+    // The common single-repo case already has everything the staging
+    // workbench needs. Reuse the probe, especially for SSH sessions.
+    const status = await probe.gitStatus(cwd)
+    onStatus?.(status)
     return [cwd]
   } catch { /* plain folder — scan below */ }
   const repos: string[] = []
@@ -52,8 +56,8 @@ export async function detectRepoDirsVia(probe: RepoProbe, cwd: string): Promise<
 }
 
 /** The git repos reachable from `cwd` on the local filesystem. */
-export function detectRepoDirs(cwd: string): Promise<string[]> {
-  return detectRepoDirsVia({ gitStatus, listDir }, cwd)
+export function detectRepoDirs(cwd: string, onStatus?: (status: GitStatusResult) => void): Promise<string[]> {
+  return detectRepoDirsVia({ gitStatus, listDir }, cwd, onStatus)
 }
 
 /** A repo path shown relative to the scanned folder (nested repos keep their

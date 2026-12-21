@@ -4,10 +4,10 @@
 // Git-aware: changed files are tinted in the tree and the viewer's gutter can
 // switch from line numbers to change markers (green = new, amber = modified,
 // red = deletion).
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { highlight, langForFile } from '../../core/highlight'
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { escapeHtml, highlight, langForFile } from '../../core/highlight'
 import { isTauri, onFsChange, openExternal, openPath, previewClear, previewStash, unwatchDir, watchDir } from '../../core/native'
-import type { DirEntryInfo, OpenPathMode } from '../../core/native'
+import type { OpenPathMode } from '../../core/native'
 import { sessionFs } from './remote-native'
 import type { SessionFs } from './remote-native'
 import { b64ToBytes, extractFileText } from '../../shared/filetext'
@@ -16,7 +16,11 @@ import type { OfficeRender } from '../../shared/office-render'
 import { IMG_MIME, MEDIA_MIME, isCsv, parseCsv, viewKind } from '../../shared/file-preview'
 import { CodeEditor } from './lazy-editor'
 import { parseDiffLines } from './diff-marks'
+import type { DiffMarks } from './diff-marks'
 import { filterPaths } from './quick-open'
+import { FileTree } from './FileTree'
+import { gitColor } from './file-tree'
+import type { GitInfo, TreeCrud, TreeEditing, TreeRefresh } from './file-tree'
 import { ancestorDirs } from './tree-reveal'
 import type { Agent } from '../../core/types'
 import { IC, Icon } from '../../components/ui'
@@ -101,25 +105,6 @@ function markMatches(html: string, query: string, current: boolean): string {
   ).join('')
 }
 
-const GIT_COLORS: Record<string, string> = {
-  '??': 'var(--green)', A: 'var(--green)', M: 'var(--amber)', AM: 'var(--amber)',
-  MM: 'var(--amber)', D: 'var(--red-soft)', R: 'var(--amber)', UU: 'var(--red-soft)',
-}
-
-/** Map porcelain git status to a shared gutter/tree color. */
-function gitColor(status: string | undefined): string | null {
-  if (!status) return null
-  return GIT_COLORS[status] ?? 'var(--amber)'
-}
-
-interface GitInfo {
-  root: string
-  /** absolute path → porcelain status */
-  byPath: Map<string, string>
-  /** absolute dir paths containing at least one change */
-  dirs: Set<string>
-}
-
 // Rows are virtualized (only the visible window is in the DOM), so this is a
 // safety ceiling on total rows rather than a render budget — far above the old
 // full-render cap. ROW_H is the fixed per-row height the windowing math relies
@@ -132,216 +117,10 @@ const OVERSCAN = 24
 
 // ---------------------------------------------------------------- tree
 
-/** A refresh request for mounted tree levels: bump `tick` to re-list in place;
- *  `dirs` limits the re-list to those directories (null = every level). */
-interface TreeRefresh { tick: number; dirs: Set<string> | null }
-
-/** Pending inline tree input: a create lands as the first child of `dir`; a
- *  rename replaces the target row's label. */
-type TreeEditing =
-  | { kind: 'file' | 'folder'; dir: string }
-  | { kind: 'rename'; path: string; isDir: boolean }
-
-/** Explorer CRUD callbacks shared by the tree rows, the context menu, and the
- *  header buttons. Owned by `useTreeOps`. */
-interface TreeCrud {
-  editing: TreeEditing | null
-  beginCreate(dir: string, kind: 'file' | 'folder'): void
-  beginRename(path: string, isDir: boolean): void
-  requestDelete(path: string, isDir: boolean): void
-  commit(raw: string): void
-  cancel(): void
-}
-
 /** Parent directory of a '/'-separated absolute path ('/' at the top). */
 function parentDir(path: string): string {
   const ix = path.lastIndexOf('/')
   return ix > 0 ? path.slice(0, ix) : '/'
-}
-
-/** VSCode-style inline name input at tree-row height: Enter commits, Esc
- *  cancels, blur commits (VSCode behavior — a no-op commit is dropped by the
- *  caller). `selectStem` selects the basename minus its extension (rename). */
-function TreeInputRow({ depth, isDir, name, initial, selectStem, onCommit, onCancel }: {
-  depth: number
-  isDir: boolean
-  /** display name for the icon while typing (create rows use the typed value) */
-  name: string
-  initial: string
-  selectStem?: boolean
-  onCommit: (value: string) => void
-  onCancel: () => void
-}) {
-  const [value, setValue] = useState(initial)
-  const ref = useRef<HTMLInputElement>(null)
-  useEffect(() => {
-    const el = ref.current
-    if (!el) return
-    el.focus()
-    if (selectStem) {
-      const dot = initial.lastIndexOf('.')
-      el.setSelectionRange(0, dot > 0 ? dot : initial.length)
-    } else {
-      el.select()
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-  return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: `2px 8px 2px ${8 + depth * 13}px` }}>
-      <span style={{ width: 12, flexShrink: 0 }} />
-      <FileIcon name={name} path={name} isDir={isDir} size={13} />
-      <input
-        ref={ref}
-        value={value}
-        spellCheck={false}
-        onChange={e => setValue(e.target.value)}
-        onBlur={() => onCommit(value)}
-        onKeyDown={e => {
-          e.stopPropagation()
-          if (e.key === 'Enter') onCommit(value)
-          else if (e.key === 'Escape') onCancel()
-        }}
-        style={{
-          flex: 1, minWidth: 0, fontSize: 12, padding: '1px 5px', borderRadius: 4,
-          background: 'var(--panel)', border: '1px solid var(--accent)', outline: 'none',
-          color: 'var(--text)', fontFamily: 'inherit',
-        }}
-      />
-    </div>
-  )
-}
-
-/** Recursively render one directory level and lazily loaded descendants. */
-function TreeLevel({ dir, depth, expanded, toggleDir, openFile, selected, git, refresh, onAttachFile, onMenu, fs, crud, showHidden = true }: {
-  dir: string
-  depth: number
-  expanded: Set<string>
-  toggleDir: (path: string) => void
-  openFile: (path: string) => void
-  selected: string | null
-  git: GitInfo | null
-  /** re-list signal — levels update in place (no remount, no placeholder flash) */
-  refresh: TreeRefresh
-  /** chat hosts: attach this file to the conversation (design's ＋ chip) */
-  onAttachFile?: (path: string) => void
-  /** right-click context menu (CRUD everywhere; native open entries local-only) */
-  onMenu?: (ev: React.MouseEvent, path: string, isDir: boolean) => void
-  /** local or remote (ssh) fs adapter for the owning session */
-  fs: SessionFs
-  /** explorer CRUD state — inline create/rename inputs driven by the host */
-  crud?: TreeCrud
-  /** include dotfiles (default true) — filtered at render, not at fetch */
-  showHidden?: boolean
-}) {
-  const [entries, setEntries] = useState<DirEntryInfo[] | null>(null)
-  const [err, setErr] = useState<string | null>(null)
-
-  useEffect(() => {
-    let live = true
-    fs.listDir(dir)
-      .then(es => { if (live) { setEntries(es.filter(e => e.name !== '.git')); setErr(null) } })
-      .catch(e => { if (live) setErr(e instanceof Error ? e.message : String(e)) })
-    return () => { live = false }
-  }, [dir, fs])
-
-  // targeted refresh: keep the current listing on screen while re-fetching, and
-  // skip entirely when the change batch didn't touch this directory
-  useEffect(() => {
-    if (refresh.tick === 0) return
-    if (refresh.dirs && !refresh.dirs.has(dir)) return
-    let live = true
-    fs.listDir(dir)
-      .then(es => { if (live) { setEntries(es.filter(e => e.name !== '.git')); setErr(null) } })
-      .catch(e => { if (live) setErr(e instanceof Error ? e.message : String(e)) })
-    return () => { live = false }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refresh])
-
-  if (err) return <div style={{ padding: `3px 8px 3px ${14 + depth * 13}px`, fontSize: 11, color: 'var(--red-soft)' }}>{err}</div>
-  if (!entries) return <div style={{ padding: `3px 8px 3px ${14 + depth * 13}px`, fontSize: 11, color: 'var(--faint)' }}>…</div>
-
-  const creating = crud?.editing && crud.editing.kind !== 'rename' && crud.editing.dir === dir ? crud.editing : null
-  const visible = showHidden ? entries : entries.filter(e => !e.name.startsWith('.'))
-
-  return (
-    <>
-      {creating && (
-        <TreeInputRow
-          depth={depth}
-          isDir={creating.kind === 'folder'}
-          name={creating.kind === 'folder' ? 'new-folder' : 'new-file'}
-          initial=""
-          onCommit={crud!.commit}
-          onCancel={crud!.cancel}
-        />
-      )}
-      {visible.map(e => {
-        const color = e.isDir
-          ? (git?.dirs.has(e.path) ? 'var(--amber)' : null)
-          : gitColor(git?.byPath.get(e.path))
-        const isOpen = expanded.has(e.path)
-        const isSel = selected === e.path
-        const renaming = crud?.editing?.kind === 'rename' && crud.editing.path === e.path
-        return (
-          <div key={e.path}>
-            {renaming ? (
-              <TreeInputRow
-                depth={depth}
-                isDir={e.isDir}
-                name={e.name}
-                initial={e.name}
-                selectStem={!e.isDir}
-                onCommit={crud!.commit}
-                onCancel={crud!.cancel}
-              />
-            ) : (
-            <button
-              className="palette-item"
-              onClick={() => (e.isDir ? toggleDir(e.path) : openFile(e.path))}
-              onContextMenu={onMenu ? ev => onMenu(ev, e.path, e.isDir) : undefined}
-              data-tree-path={e.path}
-              style={{
-                width: '100%', display: 'flex', alignItems: 'center', gap: 6, border: 'none',
-                textAlign: 'left', padding: `3px 8px 3px ${8 + depth * 13}px`, borderRadius: 6,
-                background: isSel ? 'var(--accent-soft)' : 'transparent',
-                color: color ?? (isSel ? 'var(--text)' : 'var(--mut2)'),
-                fontSize: 12.5, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
-              }}
-              title={e.path}
-            >
-              <span style={{ width: 12, flexShrink: 0, fontSize: 8.5, color: 'var(--dim)' }}>
-                {e.isDir ? (isOpen ? '▾' : '▸') : ''}
-              </span>
-              <FileIcon name={e.name} path={e.path} isDir={e.isDir} size={13} />
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{e.name}</span>
-              {!e.isDir && color && <span style={{ marginLeft: 'auto', fontSize: 9.5, flexShrink: 0, color }}>●</span>}
-              {!e.isDir && onAttachFile && (
-                <span
-                  role="button"
-                  title="Attach to chat"
-                  onClick={ev => { ev.stopPropagation(); onAttachFile(e.path) }}
-                  style={{
-                    marginLeft: color ? 4 : 'auto', flexShrink: 0, width: 18, height: 18, borderRadius: 5,
-                    display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-                    background: 'var(--accent-soft)', color: 'var(--accent)', fontSize: 12, fontWeight: 700,
-                  }}
-                >
-                  +
-                </span>
-              )}
-            </button>
-            )}
-            {e.isDir && isOpen && (
-              <TreeLevel dir={e.path} depth={depth + 1} expanded={expanded} toggleDir={toggleDir} openFile={openFile} selected={selected} git={git} refresh={refresh} onAttachFile={onAttachFile} onMenu={onMenu} fs={fs} crud={crud} showHidden={showHidden} />
-            )}
-          </div>
-        )
-      })}
-      {visible.length === 0 && (
-        <div style={{ padding: `3px 8px 3px ${20 + depth * 13}px`, fontSize: 11, color: 'var(--faint)' }}>empty</div>
-      )}
-    </>
-  )
 }
 
 // ---------------------------------------------------------------- context menu
@@ -507,9 +286,7 @@ const IC_COLLAPSE = ['M7 11l5-5 5 5', 'M7 18l5-5 5 5']
 const IC_REFRESH = ['M21 12a9 9 0 11-2.6-6.4', 'M21 4v5h-5']
 const IC_LOCATE = ['M12 4a8 8 0 100 16 8 8 0 000-16z', 'M12 9a3 3 0 100 6 3 3 0 000-6z', 'M12 1v3', 'M12 20v3', 'M1 12h3', 'M20 12h3']
 
-/** "Reveal in explorer": expand the open file's folders, then scroll its row
- *  into view and flash it. Rows load lazily, so poll for the row briefly
- *  instead of assuming it is rendered on the next frame. */
+/** The tree resolves the requested path as its ancestors finish loading. */
 function useRevealInTree(opts: {
   root: string
   file: string | null
@@ -517,9 +294,7 @@ function useRevealInTree(opts: {
   setShowHidden: (v: boolean) => void
   showHidden: boolean
 }) {
-  const scrollRef = useRef<HTMLDivElement>(null)
-  const timer = useRef<number | null>(null)
-  useEffect(() => () => { if (timer.current !== null) window.clearInterval(timer.current) }, [])
+  const [target, setTarget] = useState<{ path: string } | null>(null)
   const reveal = () => {
     const { root, file } = opts
     if (!file) return
@@ -532,35 +307,20 @@ function useRevealInTree(opts: {
     })
     const rel = file.startsWith(root.replace(/\/+$/, '') + '/') ? file.slice(root.replace(/\/+$/, '').length + 1) : file
     if (!opts.showHidden && rel.split('/').some(seg => seg.startsWith('.'))) opts.setShowHidden(true)
-    if (timer.current !== null) window.clearInterval(timer.current)
-    const started = Date.now()
-    timer.current = window.setInterval(() => {
-      const box = scrollRef.current
-      const row = box?.querySelector<HTMLElement>(`[data-tree-path="${CSS.escape(file)}"]`)
-      if (row) {
-        row.scrollIntoView({ block: 'center' })
-        row.animate?.(
-          [{ boxShadow: 'inset 0 0 0 1px var(--accent)' }, { boxShadow: 'inset 0 0 0 1px transparent' }],
-          { duration: 1400, easing: 'ease-out' },
-        )
-      }
-      if (row || Date.now() - started > 3000) {
-        window.clearInterval(timer.current!)
-        timer.current = null
-      }
-    }, 50)
+    setTarget({ path: file })
   }
-  return { scrollRef, reveal }
+  return { target, reveal }
 }
 
 const IC_EYE = ['M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z', 'M12 9.5a2.5 2.5 0 100 5 2.5 2.5 0 000-5z']
 const IC_EYE_OFF = ['M4 4l16 16', 'M9.9 5.2A10.6 10.6 0 0112 5c6.5 0 10 7 10 7a17 17 0 01-3.2 3.9M6.1 6.9A16.7 16.7 0 002 12s3.5 7 10 7c1.2 0 2.3-.2 3.3-.6']
 
 /** The EXPLORER header row with the VSCode-style action cluster. */
-function ExplorerHeader({ root, refreshTitle, onNewFile, onNewFolder, onRefresh, onCollapseAll, showHidden, onToggleHidden, onReveal }: {
+function ExplorerHeader({ root, onSearch, refreshTitle, onNewFile, onNewFolder, onRefresh, onCollapseAll, showHidden, onToggleHidden, onReveal }: {
   root: string
   /** expand to + highlight the open file; absent/undefined = no file open */
   onReveal?: () => void
+  onSearch: () => void
   refreshTitle: string
   onNewFile: () => void
   onNewFolder: () => void
@@ -571,15 +331,17 @@ function ExplorerHeader({ root, refreshTitle, onNewFile, onNewFolder, onRefresh,
 }) {
   const btn = { width: 22, height: 22, borderRadius: 5 } as const
   return (
-    <div style={{
-      height: 30, flexShrink: 0, display: 'flex', alignItems: 'center', gap: 7, padding: '0 6px 0 10px',
-      borderBottom: '1px solid var(--line)',
-    }}>
-      <span className="mono" style={{ fontSize: 9.5, fontWeight: 700, letterSpacing: 0.6, color: 'var(--dim)' }}>EXPLORER</span>
-      <span className="mono" style={{ fontSize: 10, color: 'var(--faint)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={root}>
-        {root.slice(root.lastIndexOf('/') + 1) || root}
-      </span>
-      <div style={{ marginLeft: 'auto', display: 'flex', gap: 1, flexShrink: 0 }}>
+    <div className="explorer-header">
+      <div style={{ display: 'flex', alignItems: 'center', minWidth: 0, flex: 1, gap: 7 }}>
+        <span className="mono" style={{ fontSize: 9.5, fontWeight: 700, letterSpacing: 0.6, color: 'var(--dim)' }}>EXPLORER</span>
+        <span className="mono" style={{ fontSize: 10, color: 'var(--mut)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={root}>
+          {root.slice(root.lastIndexOf('/') + 1) || root}
+        </span>
+      </div>
+      <button className="icon-btn" title="Go to file (⌘P / Ctrl+P)" onClick={onSearch} style={btn}>
+        <Icon paths={['M11 4a7 7 0 100 14 7 7 0 000-14z', 'M21 21l-4.8-4.8']} size={12} stroke={1.8} />
+      </button>
+      <div className="explorer-actions">
         <button className="icon-btn" title="New File (slashes create nested folders)" onClick={onNewFile} style={btn}>
           <Icon paths={IC_NEW_FILE} size={12} stroke={1.7} />
         </button>
@@ -620,52 +382,52 @@ function TreeOpError({ message, onDismiss }: { message: string; onDismiss: () =>
 
 // ---------------------------------------------------------------- quick open
 
-// recursive file lists per pane — re-walking on every ⌘P would be wasteful,
-// and never per keystroke; the overlay's refresh icon re-indexes on demand
-const quickOpenCache = new Map<string, string[]>()
+// One lazy index per mounted explorer. Reopening during a slow walk shares
+// that request. Mutations and refresh invalidate it for the next search.
+function useFileIndex(root: string, fs: SessionFs) {
+  return useMemo(() => {
+    let current: Promise<string[]> | undefined
+    return {
+      invalidate() { current = undefined },
+      get() {
+        if (!fs.listFilesRecursive) return Promise.reject(new Error('File search is unavailable for this session'))
+        return current ??= fs.listFilesRecursive(root)
+      },
+    }
+  }, [root, fs])
+}
 
-/** VSCode-style ⌘P overlay anchored to the top of the explorer column. */
-function QuickOpen({ root, fs, cacheKey, onPick, onClose }: {
+function QuickOpen({ root, index, onPick, onClose }: {
   root: string
-  fs: SessionFs
-  cacheKey: string
+  index: ReturnType<typeof useFileIndex>
   onPick: (path: string) => void
   onClose: () => void
 }) {
   const [query, setQuery] = useState('')
   const [sel, setSel] = useState(0)
-  const [files, setFiles] = useState<string[] | null>(quickOpenCache.get(cacheKey) ?? null)
+  const [files, setFiles] = useState<string[] | null>(null)
   const [err, setErr] = useState<string | null>(null)
-  const [indexing, setIndexing] = useState(false)
+  const [refresh, setRefresh] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
-
-  const reindex = useCallback(async () => {
-    if (!fs.listFilesRecursive) { setErr('file search is unavailable for this session'); return }
-    setIndexing(true)
-    try {
-      const list = await fs.listFilesRecursive(root)
-      quickOpenCache.set(cacheKey, list)
-      setFiles(list)
-      setErr(null)
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e))
-    } finally {
-      setIndexing(false)
-    }
-  }, [fs, root, cacheKey])
-
+  const id = useId()
   useEffect(() => {
+    let live = true
     inputRef.current?.focus()
-    if (files === null && !indexing) void reindex()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+    void index.get().then(list => {
+      if (live) setFiles(list)
+    }).catch(e => {
+      if (!live) return
+      index.invalidate()
+      setErr(e instanceof Error ? e.message : String(e))
+    })
+    return () => { live = false }
+  }, [index, refresh])
 
   const matches = useMemo(() => filterPaths(query, files ?? []), [query, files])
-  useEffect(() => setSel(0), [query])
   useEffect(() => {
-    listRef.current?.querySelector(`[data-ix="${sel}"]`)?.scrollIntoView({ block: 'nearest' })
-  }, [sel])
+    listRef.current?.querySelector(`[data-ix="${sel}"]`)?.scrollIntoView?.({ block: 'nearest' })
+  }, [sel, matches])
 
   const pick = (rel: string | undefined) => {
     if (!rel) return
@@ -679,7 +441,7 @@ function QuickOpen({ root, fs, cacheKey, onPick, onClose }: {
     <div
       onMouseDown={e => e.preventDefault()}
       style={{
-        position: 'absolute', top: 34, left: 6, right: 6, zIndex: 30, overflow: 'hidden',
+        position: 'absolute', top: 32, left: 6, width: 'min(360px, max(100% - 12px, 300px))', zIndex: 30, overflow: 'hidden',
         background: 'var(--panel2)', border: '1px solid var(--line2)', borderRadius: 10,
         boxShadow: '0 14px 40px rgba(0,0,0,.5)',
       }}
@@ -689,28 +451,36 @@ function QuickOpen({ root, fs, cacheKey, onPick, onClose }: {
           ref={inputRef}
           value={query}
           placeholder="Go to file…"
+          role="combobox" aria-label="Go to file" aria-autocomplete="list" aria-controls={id} aria-expanded
+          aria-activedescendant={matches[sel] ? `${id}-${sel}` : undefined}
           spellCheck={false}
           className="mono"
-          onChange={e => setQuery(e.target.value)}
+          onChange={e => { setQuery(e.target.value); setSel(0) }}
           onBlur={onClose}
           onKeyDown={e => {
             e.stopPropagation()
-            if (e.key === 'ArrowDown') { e.preventDefault(); setSel(s => Math.min(s + 1, matches.length - 1)) }
+            if (e.key === 'ArrowDown') { e.preventDefault(); setSel(s => Math.max(0, Math.min(s + 1, matches.length - 1))) }
             else if (e.key === 'ArrowUp') { e.preventDefault(); setSel(s => Math.max(s - 1, 0)) }
             else if (e.key === 'Enter') { e.preventDefault(); pick(matches[sel]) }
             else if (e.key === 'Escape') { e.preventDefault(); onClose() }
           }}
           style={{ flex: 1, minWidth: 0, background: 'transparent', border: 'none', outline: 'none', color: 'var(--text)', fontSize: 12 }}
         />
-        <button className="icon-btn" title="Re-index files" onClick={() => void reindex()} style={{ width: 22, height: 22, borderRadius: 5, flexShrink: 0 }}>
+        <button className="icon-btn" title="Re-index files" disabled={!files && !err} onClick={() => {
+          index.invalidate()
+          setErr(null)
+          setFiles(null)
+          setSel(0)
+          setRefresh(n => n + 1)
+        }} style={{ width: 22, height: 22, borderRadius: 5, flexShrink: 0 }}>
           <Icon paths={IC_REFRESH} size={11} stroke={1.8} />
         </button>
       </div>
-      <div ref={listRef} style={{ maxHeight: 280, overflowY: 'auto', padding: 4 }}>
+      <div ref={listRef} id={id} role="listbox" aria-label="Matching files" style={{ maxHeight: 280, overflowY: 'auto', padding: 4 }}>
         {err ? (
           <div style={{ padding: '8px 10px', fontSize: 11, color: 'var(--red-soft)' }}>{err}</div>
         ) : files === null ? (
-          <div style={{ padding: '8px 10px', fontSize: 11, color: 'var(--faint)' }}>{indexing ? 'Indexing…' : '…'}</div>
+          <div style={{ padding: '8px 10px', fontSize: 11, color: 'var(--faint)' }}>Indexing…</div>
         ) : matches.length === 0 ? (
           <div style={{ padding: '8px 10px', fontSize: 11, color: 'var(--faint)' }}>No matching files</div>
         ) : matches.map((rel, i) => {
@@ -719,7 +489,7 @@ function QuickOpen({ root, fs, cacheKey, onPick, onClose }: {
           return (
             <button
               key={rel}
-              data-ix={i}
+              data-ix={i} id={`${id}-${i}`} role="option" aria-selected={sel === i} tabIndex={-1}
               className="palette-item"
               title={rel}
               onClick={() => pick(rel)}
@@ -755,6 +525,8 @@ function FileTabs({ tabs, active, drafts, onSelect, onClose }: {
   onClose: (path: string) => void
 }) {
   const names = tabs.map(baseName)
+  const activeTab = useRef<HTMLDivElement>(null)
+  useEffect(() => { activeTab.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }) }, [active])
   return (
     <div style={{
       height: 32, flexShrink: 0, display: 'flex', alignItems: 'stretch', overflowX: 'auto',
@@ -764,11 +536,12 @@ function FileTabs({ tabs, active, drafts, onSelect, onClose }: {
         const isActive = t === active
         const dirty = drafts[t] !== undefined
         // disambiguate shared basenames the way VSCode does (parent segment)
-        const dup = names.indexOf(names[i]) !== i
+        const dup = names.indexOf(names[i]) !== names.lastIndexOf(names[i])
         const dir = t.slice(0, t.lastIndexOf('/'))
         return (
           <div
             key={t}
+            ref={isActive ? activeTab : undefined}
             role="button"
             tabIndex={0}
             title={t}
@@ -832,6 +605,28 @@ function Breadcrumbs({ path, root }: { path: string; root: string }) {
 
 // ---------------------------------------------------------------- viewer
 
+// Most rows overlap from one scroll frame to the next. Only tokenize new
+// lines, or those whose search highlight or gutter actually changed.
+const SourceLine = memo(function SourceLine({ n, line, lang, color, label, query, current, marked }: {
+  n: number; line: string; lang: ReturnType<typeof langForFile>; color: string | null
+  label?: string; query: string; current: boolean; marked: boolean
+}) {
+  const html = useMemo(() => line.length > 2000 ? escapeHtml(line) : highlight(line, lang) || '&nbsp;', [line, lang])
+  const match = query && line.toLowerCase().includes(query.toLowerCase())
+  const bg = color === 'var(--green)' ? 'rgba(96,211,148,.05)' : color === 'var(--amber)' ? 'rgba(255,176,32,.05)' : 'transparent'
+  return (
+    <div className="mono" style={{ display: 'flex', height: ROW_H, lineHeight: `${ROW_H}px`, background: current || marked ? 'var(--accent-faint)' : bg }}>
+      <span title={label} style={{
+        width: 50, flexShrink: 0, textAlign: 'right', paddingRight: 8, userSelect: 'none', fontSize: 11,
+        background: 'var(--bg2)', borderRight: `2px solid ${color ?? 'var(--line-soft)'}`,
+        color: color ?? 'var(--faint)', fontWeight: color ? 700 : 400,
+      }}>{n}</span>
+      <span className="selectable" style={{ padding: '0 14px', fontSize: 12, whiteSpace: 'pre', color: 'var(--text2)' }}
+        dangerouslySetInnerHTML={{ __html: match ? markMatches(html, query, current) : html }} />
+    </div>
+  )
+})
+
 /** Load and display one file with syntax highlighting and optional diff gutter. */
 function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, fs, bare, initialMode, draft, onModeChange, onDocChange, onDiscard, reveal }: {
   path: string
@@ -862,7 +657,7 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
   const isCsvFile = isCsv(name)
   const [content, setContent] = useState<string | null>(null)
   const [err, setErr] = useState<string | null>(null)
-  const [marks, setMarks] = useState<{ added: Set<number>; modified: Set<number>; deletedAfter: Set<number> } | null>(null)
+  const [marks, setMarks] = useState<DiffMarks | null>(null)
   const [mdView, setMdView] = useState<'rendered' | 'raw'>('rendered')
   // csv/tsv render as a table by default; 'raw' shows the plain source rows
   const [csvView, setCsvView] = useState<'table' | 'raw'>('table')
@@ -891,13 +686,14 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
   // markdown and csv default to their rendered previews (view mode) — the
   // pencil opens the editor; every other text file opens straight into it
   const [editing, setEditingState] = useState(() => (initialMode ? initialMode === 'edit' : kind === 'text' && !isMdFile && !isCsvFile))
-  const setEditing = (v: boolean) => { setEditingState(v); onModeChange?.(v ? 'edit' : 'view') }
-  const editingRef = useRef(false)
-  editingRef.current = editing
+  const editingRef = useRef(editing)
+  const setEditing = (v: boolean) => {
+    editingRef.current = v
+    setEditingState(v)
+    onModeChange?.(v ? 'edit' : 'view')
+  }
   const contentRef = useRef<string | null>(null)
-  // detects a real path change inside the load effect (vs. a git-status-driven
-  // reload of the same file, which must not reset the mode or scroll)
-  const prevPathRef = useRef(path)
+  const readId = useRef(0)
   // virtualized code view: track the scroll viewport so only visible rows render
   const scrollRef = useRef<HTMLDivElement>(null)
   const [view, setView] = useState({ top: 0, h: 0 })
@@ -915,38 +711,22 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
   const rendered = isMd && mdView === 'rendered'
   const rel = git && path.startsWith(git.root + '/') ? path.slice(git.root.length + 1) : null
 
-  const gitRef = useRef(git)
-  gitRef.current = git
-  const loadMarks = useCallback(async () => {
-    const g = gitRef.current
-    const relPath = g && path.startsWith(g.root + '/') ? path.slice(g.root.length + 1) : null
-    if (kind === 'text' && g && relPath) {
-      if (g.byPath.get(path) === '??') {
-        // untracked: every line is new
-        setMarks({ added: new Set([-1]), modified: new Set(), deletedAfter: new Set() })
-      } else {
-        try {
-          setMarks(parseDiffLines(await fs.gitFileDiff(g.root, relPath)))
-        } catch {
-          setMarks(null)
-        }
-      }
-    } else {
-      setMarks(null)
-    }
-  }, [path, kind, fs])
-
-  // Read the selected file and its diff, ignoring stale async completions.
+  // The viewer is keyed by path. A watcher reload must never overwrite
+  // a newer read or the baseline of an editor opened while it was pending.
   const load = useCallback(async () => {
     // never clobber an open editor buffer — but the FIRST load must always go
     // through, since the editor needs the disk snapshot as its baseline
     if (editingRef.current && contentRef.current !== null) return
+    const run = ++readId.current
+    const stale = () => run !== readId.current || (editingRef.current && contentRef.current !== null)
     try {
       if (kind === 'image' || kind === 'pdf' || kind === 'video' || kind === 'audio') {
         // rendered natively from a data URL; no diff/polling semantics
         const ext = name.slice(name.lastIndexOf('.') + 1).toLowerCase()
         const mime = kind === 'pdf' ? 'application/pdf' : IMG_MIME[ext] ?? MEDIA_MIME[ext]
-        setDataUrl(`data:${mime};base64,${await fs.readFileB64(path)}`)
+        const data = await fs.readFileB64(path)
+        if (stale()) return
+        setDataUrl(`data:${mime};base64,${data}`)
         setErr(null)
         return
       }
@@ -955,88 +735,46 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
         // fall back to the dependency-free text extraction
         const ext = name.slice(name.lastIndexOf('.') + 1).toLowerCase()
         const bytes = b64ToBytes(await fs.readFileB64(path))
-        try {
-          if (ext === 'docx') { setOffice(await renderDocx(bytes)); setErr(null); return }
-          if (ext === 'odt') { setOffice(await renderOdt(bytes)); setErr(null); return }
-          if (ext === 'pptx') { setOffice(await renderPptx(bytes)); setErr(null); return }
-          if (ext === 'odp') { setOffice(await renderOdp(bytes)); setErr(null); return }
-          if (ext === 'xlsx' || ext === 'xls' || ext === 'ods') { setOffice(await renderWorkbook(bytes)); setErr(null); return }
-        } catch { /* fall through to extracted text */ }
-        setOffice(null)
+        if (stale()) return
+        const render = ext === 'docx' ? renderDocx : ext === 'odt' ? renderOdt
+          : ext === 'pptx' ? renderPptx : ext === 'odp' ? renderOdp
+          : ['xlsx', 'xls', 'ods'].includes(ext) ? renderWorkbook : undefined
+        const result = await render?.(bytes).catch(() => null)
+        if (stale()) return
+        setOffice(result ?? null)
+        if (result) { setErr(null); return }
         const extracted = await extractFileText(name, bytes)
+        if (stale()) return
         const text = extracted.text ?? '(no text extracted)'
-        if (text !== contentRef.current) {
-          contentRef.current = text
-          setContent(text)
-        }
+        contentRef.current = text
+        setContent(text)
         setErr(null)
         return
       }
       const text = await fs.readTextFile(path)
+      if (stale()) return
       if (text !== contentRef.current) {
         contentRef.current = text
         setContent(text)
       }
       setErr(null)
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e))
-      return
+      if (!stale()) setErr(e instanceof Error ? e.message : String(e))
     }
-    await loadMarks()
-  }, [path, kind, name, fs, loadMarks])
+  }, [path, kind, name, fs])
 
-  // A git refresh only changes the gutter marks. It must not re-run the load
-  // effect: that cleared the content, remounting the editor (lost cursor, undo
-  // and focus, which it stole from the terminal) and reset the HTML preview's
-  // no-network lock, on every agent file write.
-  const gitKey = git ? `${git.root}\u0000${git.byPath.get(path) ?? ''}` : ''
+  // Only refresh the open file. Canonical watcher paths may differ from
+  // the user's root, so retain the basename fallback for local watches.
   useEffect(() => {
-    if (contentRef.current === null) return // the initial load computes marks itself
-    void loadMarks()
-  }, [gitKey, loadMarks])
-
-  // load on open, then keep it fresh — the agent edits files while you watch.
-  // Desktop app: a native fs watch drives reloads (event-driven, no timer). We
-  // reload on any change under the workspace rather than string-matching the
-  // path, because the watcher reports canonicalized paths that may not equal the
-  // tree's — and re-reading one open file is cheap. Browser build: poll, since
-  // watch events never fire there. Images/PDFs load once (no cheap change
-  // detection over base64 payloads).
-  useEffect(() => {
-    const pathChanged = prevPathRef.current !== path
-    prevPathRef.current = path
-    contentRef.current = null
-    setContent(null)
-    setErr(null)
-    setMarks(null)
-    setDataUrl(null)
-    setOffice(null)
-    setSheetIx(0)
-    setMdView('rendered')
-    setHtmlView('rendered')
-    setHtmlLocked(false)
-    // reset the mode only when a different file is opened in this same viewer
-    // (no remount) — a same-file reload must never kick the user out of editing
-    if (pathChanged) {
-      setEditingState(kind === 'text' && !isMdFile && !isCsvFile)
-      setCsvView('table')
-      setFindOpen(false)
-      setFindQ('')
-      setFindIx(0)
-    }
     void load()
     if (kind === 'image' || kind === 'pdf' || kind === 'video' || kind === 'audio') return
-    // Only batches that touched this file's name: the stream is shared by
-    // every watched root, and each viewer in every pane re-read its file and
-    // ran a git diff on any change anywhere. Paths are canonicalized (their
-    // prefix may differ from ours), so match on the file name.
-    if (isTauri) return onFsChange(e => {
+    if (isTauri && !fs.remote) return onFsChange(e => {
       if (e.paths.length && !e.paths.some(p => p === path || p.endsWith('/' + name))) return
       void load()
     })
-    const iv = window.setInterval(() => void load(), 4000)
+    const iv = window.setInterval(() => { if (!pageHidden()) void load() }, 4000)
     return () => window.clearInterval(iv)
-  }, [load, kind, path, isMdFile, isCsvFile])
+  }, [load, kind, path, name, fs.remote])
 
   // Stash the rendered HTML on the backend and load it through the custom
   // scheme so it escapes the app's inherited CSP (Tauri only). Re-stashes when
@@ -1075,27 +813,6 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
     return () => window.removeEventListener('message', onMsg)
   }, [])
 
-  const allLines = (content ?? '').split('\n')
-  const truncated = allLines.length > MAX_LINES
-  const lines = truncated ? allLines.slice(0, MAX_LINES) : allLines
-  const untracked = !!marks?.added.has(-1)
-  const changed = (marks?.added.size ?? 0) + (marks?.modified.size ?? 0) > 0 || untracked
-
-  // Resolve one source line's added, modified, or deletion-adjacent marker.
-  const gutterFor = (n: number): { color: string | null; label: string } => {
-    if (!marks) return { color: null, label: '' }
-    if (untracked || marks.added.has(n)) return { color: 'var(--green)', label: 'new' }
-    if (marks.modified.has(n)) return { color: 'var(--amber)', label: 'changed' }
-    if (marks.deletedAfter.has(n)) return { color: 'var(--red-soft)', label: 'lines deleted after this' }
-    return { color: null, label: '' }
-  }
-
-  // Windowed range: render only the rows in view (plus overscan) so a large file
-  // costs a constant amount of DOM and highlighting regardless of length. Spacers
-  // above/below reserve the full scroll height at the fixed ROW_H.
-  const first = Math.max(0, Math.floor(view.top / ROW_H) - OVERSCAN)
-  const last = Math.min(lines.length, Math.ceil((view.top + (view.h || 600)) / ROW_H) + OVERSCAN)
-
   // csv table preview: parsed rows, capped so a huge export can't flood the DOM
   const csvTable = useMemo(() => {
     if (!isCsvFile || csvView !== 'table' || editing || content === null) return null
@@ -1110,20 +827,57 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
     && !(kind === 'office' && office) && !(kind === 'html' && htmlView === 'rendered')
     && !csvTable
 
+  // Count for the header without materializing a second document alongside
+  // CodeMirror or a rich preview. Only a raw view needs the line array.
+  const lineCount = useMemo(() => {
+    if (content === null) return 0
+    let count = 1
+    for (let i = content.indexOf('\n'); i >= 0; i = content.indexOf('\n', i + 1)) count++
+    return count
+  }, [content])
+  const lines = useMemo(() => codeView ? content.split('\n', MAX_LINES) : [], [codeView, content])
+  const truncated = lineCount > MAX_LINES
+  const gitRoot = git?.root
+  const untracked = status === '??'
+  const showMarks = codeView && gutter === 'git' && kind === 'text'
+  useEffect(() => {
+    setMarks(null)
+    if (!showMarks || !gitRoot || !rel || !status || untracked) return
+    let live = true
+    void fs.gitFileDiff(gitRoot, rel).then(diff => {
+      if (live) setMarks(parseDiffLines(diff))
+    }).catch(() => {})
+    return () => { live = false }
+  }, [fs, gitRoot, rel, status, untracked, showMarks, content])
+
+  // Resolve one source line's added, modified, or deletion-adjacent marker.
+  const gutterFor = (n: number): { color: string | null; label: string } => {
+    if (untracked || marks?.added.has(n)) return { color: 'var(--green)', label: 'new' }
+    if (marks?.modified.has(n)) return { color: 'var(--amber)', label: 'changed' }
+    if (marks?.deletedAfter.has(n)) return { color: 'var(--red-soft)', label: 'lines deleted after this' }
+    return { color: null, label: '' }
+  }
+
+  // Windowed range: render only the rows in view (plus overscan) so a large file
+  // costs a constant amount of DOM and highlighting regardless of length. Spacers
+  // above/below reserve the full scroll height at the fixed ROW_H.
+  const first = Math.max(0, Math.floor(view.top / ROW_H) - OVERSCAN)
+  const last = Math.min(lines.length, Math.ceil((view.top + (view.h || 600)) / ROW_H) + OVERSCAN)
+
   const findMatches = useMemo(() => {
     if (!findOpen || !findQ) return { lines: [] as number[], total: 0 }
     const q = findQ.toLowerCase()
-    const arr = (content ?? '').split('\n')
     const ls: number[] = []
     let total = 0
-    for (let i = 0; i < Math.min(arr.length, MAX_LINES); i++) {
-      let ix = arr[i].toLowerCase().indexOf(q)
+    for (let i = 0; i < lines.length; i++) {
+      const lower = lines[i].toLowerCase()
+      let ix = lower.indexOf(q)
       if (ix < 0) continue
       ls.push(i)
-      while (ix >= 0) { total++; ix = arr[i].toLowerCase().indexOf(q, ix + q.length) }
+      while (ix >= 0) { total++; ix = lower.indexOf(q, ix + q.length) }
     }
     return { lines: ls, total }
-  }, [content, findQ, findOpen])
+  }, [lines, findQ, findOpen])
   const curFindLine = findMatches.lines.length
     ? findMatches.lines[Math.min(findIx, findMatches.lines.length - 1)]
     : -1
@@ -1174,11 +928,12 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
     const el = scrollRef.current
     if (!el) return
     const measure = () => setView(v => (v.h === el.clientHeight ? v : { ...v, h: el.clientHeight }))
+    if (typeof ResizeObserver === 'undefined') return
     const ro = new ResizeObserver(measure)
     ro.observe(el)
     measure()
     return () => ro.disconnect()
-  }, [content, rendered, err, kind])
+  }, [codeView])
   useEffect(() => {
     if (scrollRef.current) scrollRef.current.scrollTop = 0
     setView(v => ({ ...v, top: 0 }))
@@ -1186,7 +941,7 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
 
   return (
     <div
-      style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', background: 'var(--bg3)' }}
+      style={{ flex: 1, minHeight: 0, minWidth: 0, display: 'flex', flexDirection: 'column', background: 'var(--bg3)' }}
       onKeyDown={e => {
         if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f' && codeView) {
           e.preventDefault()
@@ -1196,17 +951,14 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
         }
       }}
     >
-      <div style={{
-        height: 34, flexShrink: 0, display: 'flex', alignItems: 'center', gap: 8, padding: '0 10px',
-        background: 'var(--panel)', borderBottom: '1px solid var(--line)',
-      }}>
+      <div className="file-viewer-toolbar">
         {!bare && (
-          <>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: '1 1 70px' }}>
             <FileIcon name={name} path={path} isDir={false} size={14} />
             <span className="mono" style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={path}>
               {rel ?? name}
             </span>
-          </>
+          </div>
         )}
         {status && (
           <span className="mono" style={{
@@ -1216,8 +968,8 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
             {status === '??' ? 'NEW' : status}
           </span>
         )}
-        {content !== null && <span className="mono" style={{ fontSize: 10, color: 'var(--faint)', flexShrink: 0 }}>{allLines.length} lines{kind === 'office' ? ' · extracted text' : ''}</span>}
-        <div style={{ flex: 1 }} />
+        {content !== null && <span className="mono" style={{ fontSize: 10, color: 'var(--faint)', flexShrink: 0 }}>{lineCount} lines{kind === 'office' ? ' · extracted text' : ''}</span>}
+        {bare && <div style={{ flex: 1 }} />}
         {onAttachFile && (
           <button
             className="open-btn"
@@ -1312,16 +1064,18 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
             <Icon paths={['M14 4h6v6', 'M20 4l-9 9', 'M18 14v5a1 1 0 01-1 1H5a1 1 0 01-1-1V7a1 1 0 011-1h5']} size={13} stroke={1.8} />
           </button>
         )}
-        <button
-          className="icon-btn"
-          title={gutter === 'numbers' ? 'Gutter: line numbers — click for git change markers' : 'Gutter: git change markers — click for line numbers'}
-          onClick={onToggleGutter}
-          style={{ width: 26, height: 26, borderRadius: 6, color: gutter === 'git' ? 'var(--accent)' : undefined }}
-        >
-          {gutter === 'git'
-            ? <Icon paths={['M6 3v12', 'M6 15a3 3 0 103 3', 'M18 9a3 3 0 10-3-3', 'M6 21v0']} size={14} stroke={1.7} />
-            : <span className="mono" style={{ fontSize: 12, fontWeight: 700 }}>#</span>}
-        </button>
+        {codeView && kind === 'text' && (
+          <button
+            className="icon-btn"
+            title={gutter === 'numbers' ? 'Gutter: line numbers — click for git change markers' : 'Gutter: git change markers — click for line numbers'}
+            onClick={onToggleGutter}
+            style={{ width: 26, height: 26, borderRadius: 6, color: gutter === 'git' ? 'var(--accent)' : undefined }}
+          >
+            {gutter === 'git'
+              ? <Icon paths={['M6 3v12', 'M6 15a3 3 0 103 3', 'M18 9a3 3 0 10-3-3', 'M6 21v0']} size={14} stroke={1.7} />
+              : <span className="mono" style={{ fontSize: 12, fontWeight: 700 }}>#</span>}
+          </button>
+        )}
         {!bare && (
           <button className="icon-btn" title="Close file" onClick={onClose} style={{ width: 26, height: 26, borderRadius: 6 }}>
             <Icon paths={IC.close} size={13} stroke={1.8} />
@@ -1533,7 +1287,10 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
         <div
           ref={scrollRef}
           tabIndex={0}
-          onScroll={e => setView({ top: e.currentTarget.scrollTop, h: e.currentTarget.clientHeight })}
+          onScroll={e => {
+            const { scrollTop: top, clientHeight: h } = e.currentTarget
+            setView(v => v.h === h && Math.floor(v.top / ROW_H) === Math.floor(top / ROW_H) ? v : { top, h })
+          }}
           style={{ flex: 1, minHeight: 0, overflow: 'auto', outline: 'none' }}
         >
           <div style={{ display: 'inline-block', minWidth: '100%' }}>
@@ -1542,45 +1299,22 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
             {lines.slice(first, last).map((line, i) => {
               const n = first + i + 1
               const g = gutterFor(n)
-              const matched = findOpen && !!findQ && line.toLowerCase().includes(findQ.toLowerCase())
-              const isCur = matched && curFindLine === n - 1
-              const html = highlight(line, lang) || '&nbsp;'
-              const gitBg = gutter === 'git' && g.color ? `${g.color === 'var(--green)' ? 'rgba(96,211,148,.05)' : g.color === 'var(--amber)' ? 'rgba(255,176,32,.05)' : 'transparent'}` : 'transparent'
-              return (
-                <div key={n} style={{ display: 'flex', height: ROW_H, background: isCur || marked?.line === n ? 'var(--accent-faint)' : gitBg }}>
-                  <span
-                    className="mono"
-                    title={gutter === 'git' ? g.label : undefined}
-                    style={{
-                      width: 50, flexShrink: 0, textAlign: 'right', paddingRight: 8, userSelect: 'none',
-                      fontSize: 11, lineHeight: `${ROW_H}px`, background: 'var(--bg2)',
-                      borderRight: `2px solid ${gutter === 'git' && g.color ? g.color : 'var(--line-soft)'}`,
-                      color: gutter === 'git' ? (g.color ?? 'var(--faint)') : 'var(--faint)',
-                      fontWeight: gutter === 'git' && g.color ? 700 : 400,
-                    }}
-                  >
-                    {n}
-                  </span>
-                  <span
-                    className="mono"
-                    style={{ padding: '0 14px', fontSize: 12, lineHeight: `${ROW_H}px`, whiteSpace: 'pre', color: 'var(--text2)', userSelect: 'text' }}
-                    dangerouslySetInnerHTML={{ __html: matched ? markMatches(html, findQ, isCur) : html }}
-                  />
-                </div>
-              )
+              return <SourceLine key={n} n={n} line={line} lang={lang} color={gutter === 'git' ? g.color : null}
+                label={gutter === 'git' ? g.label : undefined} query={findOpen ? findQ : ''}
+                current={curFindLine === n - 1} marked={marked?.line === n} />
             })}
             {/* spacer reserving the height of the rows below the viewport */}
             <div style={{ height: Math.max(0, lines.length - last) * ROW_H }} />
             {truncated && (
               <div style={{ padding: '8px 14px', fontSize: 11.5, color: 'var(--amber)' }}>
-                Showing the first {MAX_LINES.toLocaleString()} of {allLines.length.toLocaleString()} lines.
+                Showing the first {MAX_LINES.toLocaleString()} of {lineCount.toLocaleString()} lines.
               </div>
             )}
           </div>
         </div>
       )}
 
-      {gutter === 'git' && !err && content !== null && kind === 'text' && (
+      {showMarks && (
         <div className="mono" style={{
           height: 24, flexShrink: 0, display: 'flex', alignItems: 'center', gap: 14, padding: '0 12px',
           background: 'var(--panel)', borderTop: '1px solid var(--line)', fontSize: 10, color: 'var(--dim)',
@@ -1589,9 +1323,20 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
           <span><span style={{ color: 'var(--amber)' }}>●</span> changed</span>
           <span><span style={{ color: 'var(--red-soft)' }}>●</span> deletion below</span>
           {!git && <span style={{ marginLeft: 'auto', color: 'var(--faint)' }}>not a git repository</span>}
-          {git && !changed && <span style={{ marginLeft: 'auto', color: 'var(--faint)' }}>no uncommitted changes in this file</span>}
+          {git && !status && <span style={{ marginLeft: 'auto', color: 'var(--faint)' }}>no uncommitted changes in this file</span>}
         </div>
       )}
+    </div>
+  )
+}
+
+function EmptyViewer({ onSearch }: { onSearch: () => void }) {
+  return (
+    <div style={{ flex: 1, display: 'grid', placeItems: 'center', minWidth: 0 }}>
+      <button className="open-btn" onClick={onSearch} style={{ display: 'flex', gap: 10, alignItems: 'center', padding: '7px 12px', flexWrap: 'wrap' }}>
+        Go to file…
+        <span className="mono" style={{ fontSize: 10.5, color: 'var(--mut)' }}>{navigator.platform.includes('Mac') ? '⌘P' : 'Ctrl+P'}</span>
+      </button>
     </div>
   )
 }
@@ -1600,10 +1345,15 @@ function FileViewer({ path, gutter, onToggleGutter, onClose, git, onAttachFile, 
 
 /** Manage a session-scoped filesystem tree, selected file, and git metadata. */
 export function FilesPane({ agent }: { agent: Agent }) {
+  // Terminal output and streaming chat tokens are unrelated to the explorer.
+  return <SessionFiles key={agent.id} id={agent.id} cwd={agent.cwd} machine={agent.machine} kind={agent.kind} />
+}
+
+const SessionFiles = memo(function SessionFiles(agent: Pick<Agent, 'id' | 'cwd' | 'machine' | 'kind'>) {
   const init = cached(agent.id)
   const [file, setFile] = useState<string | null>(init.file)
   const [gutter, setGutter] = useState<'numbers' | 'git'>(init.gutter)
-  const [expanded, setExpanded] = useState<Set<string>>(new Set(init.expanded))
+  const [expanded, setExpanded] = useState(() => new Set(init.expanded))
   const [tabs, setTabs] = useState<string[]>(init.tabs)
   const [drafts, setDrafts] = useState<Record<string, string>>(init.drafts)
   const [modes, setModes] = useState<Record<string, 'edit' | 'view'>>(init.modes)
@@ -1613,7 +1363,7 @@ export function FilesPane({ agent }: { agent: Agent }) {
   // explorer/viewer split — fixed default width until first dragged
   const [treeShare, setTreeShare] = useState<number | null>(explorerSplitCache.get(agent.id) ?? null)
   const root = agent.cwd || '~'
-  const { scrollRef: treeScrollRef, reveal } = useRevealInTree({ root, file, setExpanded, setShowHidden, showHidden })
+  const { target, reveal } = useRevealInTree({ root, file, setExpanded, setShowHidden, showHidden })
   // machine sessions browse the remote host over ssh (using the session's own
   // connection snapshot); local sessions use native fs. `root` scopes the
   // local adapter's mutating ops (create/move/delete).
@@ -1686,6 +1436,10 @@ export function FilesPane({ agent }: { agent: Agent }) {
   // terminal ctrl/cmd+click on a path lands here (path already cwd-resolved)
   useEffect(() => onOpenFileRequest(agent.id, openFile), [agent.id, openFile])
 
+  // ⌘P quick-open overlay (file fuzzy search, anchored to the explorer)
+  const [quickOpen, setQuickOpen] = useState(false)
+  const index = useFileIndex(root, fs)
+
   // Refresh repository status and rebuild the path-to-status lookup. One run
   // at a time: a change burst during a build queues a single follow-up run
   // instead of stacking parallel `git status` processes.
@@ -1696,6 +1450,7 @@ export function FilesPane({ agent }: { agent: Agent }) {
     run.busy = true
     fs.gitStatus(root)
       .then(res => {
+        if (gitRun.current !== run) return
         const byPath = new Map<string, string>()
         const dirs = new Set<string>()
         for (const f of res.files) {
@@ -1709,8 +1464,9 @@ export function FilesPane({ agent }: { agent: Agent }) {
         }
         setGit({ root: res.root, byPath, dirs })
       })
-      .catch(() => setGit(null))
+      .catch(() => { if (gitRun.current === run) setGit(null) })
       .finally(() => {
+        if (gitRun.current !== run) return
         run.busy = false
         if (run.again) { run.again = false; refreshGit() }
       })
@@ -1720,6 +1476,10 @@ export function FilesPane({ agent }: { agent: Agent }) {
   // git refresh (Rust coalesces bursts), so no fixed-interval polling. Browser
   // build: fall back to a periodic refresh since watch events never fire there.
   useEffect(() => {
+    // Ignore a previous folder's status and any queued follow-up after a
+    // root or machine change.
+    gitRun.current = { busy: false, again: false }
+    setGit(null)
     refreshGit()
     // native fs watch is local-only; a remote (ssh) session can't receive
     // change events, so it falls back to the periodic refresh below
@@ -1730,6 +1490,7 @@ export function FilesPane({ agent }: { agent: Agent }) {
       void watchDir(root).then(k => { key = k })
       const off = onFsChange(e => {
         if (key !== null && e.root !== key) return
+        index.invalidate()
         // re-list only the directories the batch actually touched
         const dirs = new Set(e.paths.map(p => p.slice(0, p.lastIndexOf('/'))).filter(Boolean))
         setRefresh(r => ({ tick: r.tick + 1, dirs: dirs.size ? dirs : null }))
@@ -1742,7 +1503,7 @@ export function FilesPane({ agent }: { agent: Agent }) {
       setRefresh(r => ({ tick: r.tick + 1, dirs: null })); refreshGit()
     }, 6000)
     return () => window.clearInterval(iv)
-  }, [refreshGit, root, fs])
+  }, [refreshGit, root, fs, index])
 
   // Expand a cached directory or lazily request its children before expanding.
   const toggleDir = (path: string) => {
@@ -1753,9 +1514,6 @@ export function FilesPane({ agent }: { agent: Agent }) {
       return next
     })
   }
-
-  // ⌘P quick-open overlay (file fuzzy search, anchored to the explorer)
-  const [quickOpen, setQuickOpen] = useState(false)
 
   // close every tab at/under a deleted path — drafts included, no extra
   // confirm (the permanent-delete dialog already covered them)
@@ -1791,7 +1549,7 @@ export function FilesPane({ agent }: { agent: Agent }) {
       for (const p of prev) if (p !== path && !p.startsWith(path + '/')) next.add(p)
       return next.size === prev.size ? prev : next
     }),
-    refreshDirs: dirs => setRefresh(r => ({ tick: r.tick + 1, dirs })),
+    refreshDirs: dirs => { index.invalidate(); setRefresh(r => ({ tick: r.tick + 1, dirs })) },
     onAfter: refreshGit,
     onDeletePath: closeTabsUnder,
     onRenamePath: retargetRenamed,
@@ -1819,14 +1577,15 @@ export function FilesPane({ agent }: { agent: Agent }) {
       <div style={{
         ...(treeShare != null
           ? { flexBasis: `${treeShare * 100}%`, flexGrow: 0, flexShrink: 1 }
-          : { width: 180, flexShrink: 0 }),
-        display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: treeShare != null ? 120 : 0,
-        background: 'var(--bg2)', borderRight: '1px solid var(--line)', position: 'relative',
+          : { width: 184, maxWidth: 'max(148px, 45%)', flexShrink: 0 }),
+        display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: treeShare != null ? 148 : 0,
+        background: 'var(--bg2)', borderRight: '1px solid var(--line)', position: 'relative', container: 'explorer / inline-size',
       }}>
         <ExplorerHeader
           root={root}
+          onSearch={() => setQuickOpen(true)}
           refreshTitle="Refresh tree & git status"
-          onRefresh={() => { setRefresh(r => ({ tick: r.tick + 1, dirs: null })); refreshGit() }}
+          onRefresh={() => { index.invalidate(); setRefresh(r => ({ tick: r.tick + 1, dirs: null })); refreshGit() }}
           onNewFile={() => crud.beginCreate(root, 'file')}
           onNewFolder={() => crud.beginCreate(root, 'folder')}
           onCollapseAll={() => setExpanded(new Set())}
@@ -1835,29 +1594,24 @@ export function FilesPane({ agent }: { agent: Agent }) {
           onReveal={file ? reveal : undefined}
         />
         {opErr && <TreeOpError message={opErr} onDismiss={clearOpErr} />}
-        <div
-          ref={treeScrollRef}
-          style={{ flex: 1, overflowY: 'auto', padding: '5px 4px' }}
-          onContextMenu={onTreeMenu ? ev => { if (ev.target === ev.currentTarget) onTreeMenu(ev, root, true) } : undefined}
-        >
-          <TreeLevel
-            dir={root}
-            depth={0}
-            expanded={expanded}
-            toggleDir={toggleDir}
-            openFile={openFile}
-            selected={file}
-            git={git}
-            refresh={refresh}
-            onAttachFile={attachToChat}
-            onMenu={onTreeMenu}
-            fs={fs}
-            crud={crud}
-            showHidden={showHidden}
-          />
-        </div>
+        <FileTree
+          key={root}
+          root={root}
+          reveal={target}
+          expanded={expanded}
+          toggleDir={toggleDir}
+          openFile={openFile}
+          selected={file}
+          git={git}
+          refresh={refresh}
+          onAttachFile={attachToChat}
+          onMenu={onTreeMenu}
+          fs={fs}
+          crud={crud}
+          showHidden={showHidden}
+        />
         {quickOpen && (
-          <QuickOpen root={root} fs={fs} cacheKey={agent.id} onPick={openFile} onClose={() => setQuickOpen(false)} />
+          <QuickOpen root={root} index={index} onPick={openFile} onClose={() => setQuickOpen(false)} />
         )}
       </div>
       {menu && <TreeContextMenu menu={menu} onClose={() => setMenu(null)} crud={crud} />}
@@ -1889,14 +1643,12 @@ export function FilesPane({ agent }: { agent: Agent }) {
             />
           </>
         ) : (
-          <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, color: 'var(--dim)' }}>
-            Pick a file to preview
-          </div>
+          <EmptyViewer onSearch={() => setQuickOpen(true)} />
         )}
       </div>
     </div>
   )
-}
+})
 
 // ---------------------------------------------------------------- standalone
 
@@ -1907,14 +1659,27 @@ export function FilesPane({ agent }: { agent: Agent }) {
 export function FolderExplorer({ root, fs = sessionFs(undefined, '', root) }: { root: string; fs?: SessionFs }) {
   const init = cached(`folder:${root}`)
   const [file, setFile] = useState<string | null>(init.file)
+  const [draft, setDraft] = useState<string>()
+  // This host has a single editor, so switching files destroys its buffer.
+  const openFile = async (path: string | null) => {
+    if (file === path) return
+    if (file && draft != null && !await confirmAction({
+      title: `Discard unsaved changes to ${baseName(file)}?`,
+      detail: 'Your edits have not been saved. The file on disk stays unchanged.',
+      confirmLabel: 'Discard changes',
+    })) return
+    setDraft(undefined)
+    setFile(path)
+  }
   const [gutter, setGutter] = useState<'numbers' | 'git'>('numbers')
-  const [expanded, setExpanded] = useState<Set<string>>(new Set(init.expanded))
+  const [expanded, setExpanded] = useState(() => new Set(init.expanded))
   const [refresh, setRefresh] = useState<TreeRefresh>({ tick: 0, dirs: null })
   const [treeShare, setTreeShare] = useState<number | null>(explorerSplitCache.get(`folder:${root}`) ?? null)
   const [showHidden, setShowHidden] = useState(init.showHidden ?? true)
   const [quickOpen, setQuickOpen] = useState(false)
+  const index = useFileIndex(root, fs)
   const [menu, setMenu] = useState<TreeMenuState | null>(null)
-  const { scrollRef: treeScrollRef, reveal } = useRevealInTree({ root, file, setExpanded, setShowHidden, showHidden })
+  const { target, reveal } = useRevealInTree({ root, file, setExpanded, setShowHidden, showHidden })
   const onTreeMenu = isTauri
     ? (ev: React.MouseEvent, path: string, isDir: boolean) => {
         ev.preventDefault()
@@ -1949,12 +1714,17 @@ export function FolderExplorer({ root, fs = sessionFs(undefined, '', root) }: { 
       for (const p of prev) if (p !== path && !p.startsWith(path + '/')) next.add(p)
       return next.size === prev.size ? prev : next
     }),
-    refreshDirs: dirs => setRefresh(r => ({ tick: r.tick + 1, dirs })),
-    onDeletePath: target => { if (file && (file === target || file.startsWith(target + '/'))) setFile(null) },
+    refreshDirs: dirs => { index.invalidate(); setRefresh(r => ({ tick: r.tick + 1, dirs })) },
+    onDeletePath: target => {
+      if (file && (file === target || file.startsWith(target + '/'))) {
+        setDraft(undefined)
+        setFile(null)
+      }
+    },
     onRenamePath: (from, to, isDir) => {
       if (file) setFile(file === from ? to : (isDir && file.startsWith(from + '/') ? to + file.slice(from.length) : file))
     },
-    onCreatedFile: setFile,
+    onCreatedFile: openFile,
   })
 
   return (
@@ -1971,14 +1741,15 @@ export function FolderExplorer({ root, fs = sessionFs(undefined, '', root) }: { 
       <div style={{
         ...(treeShare != null
           ? { flexBasis: `${treeShare * 100}%`, flexGrow: 0, flexShrink: 1 }
-          : { width: 240, flexShrink: 0 }),
-        display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: treeShare != null ? 120 : 0,
-        background: 'var(--bg2)', borderRight: '1px solid var(--line)', position: 'relative',
+          : { width: 240, maxWidth: 'max(148px, 45%)', flexShrink: 0 }),
+        display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: treeShare != null ? 148 : 0,
+        background: 'var(--bg2)', borderRight: '1px solid var(--line)', position: 'relative', container: 'explorer / inline-size',
       }}>
         <ExplorerHeader
           root={root}
+          onSearch={() => setQuickOpen(true)}
           refreshTitle="Refresh tree"
-          onRefresh={() => setRefresh(r => ({ tick: r.tick + 1, dirs: null }))}
+          onRefresh={() => { index.invalidate(); setRefresh(r => ({ tick: r.tick + 1, dirs: null })) }}
           onNewFile={() => crud.beginCreate(root, 'file')}
           onNewFolder={() => crud.beginCreate(root, 'folder')}
           onCollapseAll={() => setExpanded(new Set())}
@@ -1987,28 +1758,23 @@ export function FolderExplorer({ root, fs = sessionFs(undefined, '', root) }: { 
           onReveal={file ? reveal : undefined}
         />
         {opErr && <TreeOpError message={opErr} onDismiss={clearOpErr} />}
-        <div
-          ref={treeScrollRef}
-          style={{ flex: 1, overflowY: 'auto', padding: '5px 4px' }}
-          onContextMenu={onTreeMenu ? ev => { if (ev.target === ev.currentTarget) onTreeMenu(ev, root, true) } : undefined}
-        >
-          <TreeLevel
-            dir={root}
-            depth={0}
-            expanded={expanded}
-            toggleDir={toggleDir}
-            openFile={setFile}
-            selected={file}
-            git={null}
-            refresh={refresh}
-            onMenu={onTreeMenu}
-            fs={fs}
-            crud={crud}
-            showHidden={showHidden}
-          />
-        </div>
+        <FileTree
+          key={root}
+          root={root}
+          reveal={target}
+          expanded={expanded}
+          toggleDir={toggleDir}
+          openFile={openFile}
+          selected={file}
+          git={null}
+          refresh={refresh}
+          onMenu={onTreeMenu}
+          fs={fs}
+          crud={crud}
+          showHidden={showHidden}
+        />
         {quickOpen && (
-          <QuickOpen root={root} fs={fs} cacheKey={`folder:${root}`} onPick={setFile} onClose={() => setQuickOpen(false)} />
+          <QuickOpen root={root} index={index} onPick={openFile} onClose={() => setQuickOpen(false)} />
         )}
       </div>
       {menu && <TreeContextMenu menu={menu} onClose={() => setMenu(null)} crud={crud} />}
@@ -2017,17 +1783,20 @@ export function FolderExplorer({ root, fs = sessionFs(undefined, '', root) }: { 
       <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
         {file ? (
           <FileViewer
+            key={file}
             path={file}
             gutter={gutter}
             onToggleGutter={() => setGutter(g => (g === 'numbers' ? 'git' : 'numbers'))}
-            onClose={() => setFile(null)}
+            onClose={() => { void openFile(null) }}
+            draft={draft}
+            initialMode={draft != null ? 'edit' : undefined}
+            onDocChange={(text, changed) => setDraft(changed ? text : undefined)}
+            onDiscard={() => setDraft(undefined)}
             git={null}
             fs={fs}
           />
         ) : (
-          <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, color: 'var(--dim)' }}>
-            Pick a file on the left to view it
-          </div>
+          <EmptyViewer onSearch={() => setQuickOpen(true)} />
         )}
       </div>
     </div>

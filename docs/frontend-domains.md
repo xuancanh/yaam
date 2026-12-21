@@ -158,8 +158,8 @@ structured ACP events or the direct Codex app-server connection.
 | `SessionHoverPreview.tsx` | Delayed tab/Sidebar hover card with the synthesized brief plus a bounded live terminal evidence panel |
 | `exit.ts` | Pure stopped/failed/completed/exited classification |
 | `exit-handler.ts` | Effectful process-exit coordinator and native subscription |
-| `FilesPane.tsx` | File tree, git status/diff gutter, source/document/media preview |
-| `GitPanel.tsx` | `GitWorkbench` (staging tree, single/all-files diffs, repo picker, AI-draftable commits) + the pane-header popup shell |
+| `FilesPane.tsx`, `FileTree.tsx` | File explorer, quick open, git gutter, source/document/media preview |
+| `GitPanel.tsx`, `ChangeList.tsx`, `DiffViewer.tsx` | `GitWorkbench` with multi-repo staging, single/all-files and last-turn diffs, inline review, AI-draftable commits |
 | `Workspace.tsx`, `Pane.tsx`, `TerminalPane.tsx` | Pane layout and terminal/chat mounting |
 
 The Work view's Sidebar has explicit **Compact** and **Full** modes. Compact
@@ -263,6 +263,12 @@ opt-ins. The pane is shared by real sessions and chat sessions with a working
 folder. `FolderExplorer` is the standalone variant (tree + rich viewer, nothing
 attached) the git workbench uses as its non-git fallback.
 
+`file-tree.ts` flattens the expanded directories for rendering, keyboard
+navigation, and reveal. Scrolling only changes which rows are mounted.
+Opening a folder or refreshing it requests its listing through `read-queue.ts`.
+Quick Open (⌘P / Ctrl+P) shares one lazy index per mounted explorer and
+invalidates it on file operations, local watcher events, or manual refresh.
+
 ### Worktree isolation and the git workbench
 
 Launches (session dialog or task spec) can opt into worktree isolation:
@@ -280,6 +286,12 @@ optionally AI-drafted message. `mergeSessionWorktree` (actions) and
 git repository exists anywhere under the reviewed folder, the workbench falls
 back to `FolderExplorer` (whole-folder browse with the rich viewer) while
 keeping the host footer's review actions.
+
+The changed-files filter limits bulk staging to matching paths. The diff
+viewer loads individual patches near the viewport in all-files mode.
+Worktree and last-turn reviews use the existing snapshots. `diff-model.ts`
+groups lines for measured scrolling and hunk navigation. The viewer keeps
+text selections and active comment editors mounted when they scroll away.
 
 Exit handling restores the terminal modes a dead process left behind (alt
 screen, mouse tracking, bracketed paste). `resume` never wipes the scrollback:
@@ -370,9 +382,10 @@ per-task watcher agents, diff review, and scheduled task metadata.
   drawer shows the answer live.
 - `watcher-runtime.ts` owns private histories, busy state, queued notes, and
   keyed cancellation.
-- `Board.tsx` and `TaskSpecForm.tsx` implement kanban and specification UI;
-  `ReviewPanel.tsx` is the review-queue modal (per-repo diffs, approve & merge,
-  request changes) and the task drawer embeds the shared `GitWorkbench`.
+- `Board.tsx` and `TaskSpecForm.tsx` implement kanban and specification UI.
+  `ReviewPanel.tsx` uses the shared `DiffViewer` for unified or side-by-side
+  review alongside conflict checks, approval, and feedback. The task drawer
+  embeds the shared `GitWorkbench`.
 - deleting a task archives it (`archiveTask`/`restoreTask`); the board header's
   Archived viewer is the only surface offering hard deletion, and every
   destructive action app-wide funnels through `components/Confirm.tsx`
