@@ -65,13 +65,33 @@ pub fn mcp_peer_tool_defs() -> serde_json::Value {
         },
         {
             "name": "wait_for_session",
-            "description": "Block until another session reaches a state: idle (finished its turn), blocked, stopped (process ended), or any (leaves the working state). Returns the state reached and its screen, or a timeout notice.",
-            "inputSchema": { "type": "object", "properties": { "session_id": id, "until": { "type": "string", "enum": ["idle", "blocked", "stopped", "any"] }, "timeout_sec": timeout }, "required": ["session_id"] }
+            "description": "Block until another session reaches a state: idle (finished its turn), blocked, stopped (process ended), done (it called task_done), or any (leaves the working state). Returns the state reached and its screen, or a timeout notice.",
+            "inputSchema": { "type": "object", "properties": { "session_id": id, "until": { "type": "string", "enum": ["idle", "blocked", "stopped", "done", "any"] }, "timeout_sec": timeout }, "required": ["session_id"] }
         },
         {
             "name": "spawn_session",
-            "description": "Start a new agent session in your workspace. agent is an agent type id from list_sessions' agent_types (e.g. claude, codex) or 'shell'. cwd defaults to your own folder. prompt, if given, is typed in once the agent is ready.",
-            "inputSchema": { "type": "object", "properties": { "agent": { "type": "string" }, "cwd": { "type": "string" }, "name": { "type": "string" }, "prompt": { "type": "string" } }, "required": ["agent"] }
+            "description": "Start a new agent session in your workspace. agent is an agent type id from list_sessions' agent_types (e.g. claude, codex) or 'shell'. cwd defaults to your own folder. prompt, if given, is typed in once the agent is ready. worktree=true isolates it in its own git worktree; gui=true runs a GUI thread (agent must be a GUI agent id from gui_agents).",
+            "inputSchema": { "type": "object", "properties": { "agent": { "type": "string" }, "cwd": { "type": "string" }, "name": { "type": "string" }, "prompt": { "type": "string" }, "worktree": { "type": "boolean" }, "gui": { "type": "boolean" } }, "required": ["agent"] }
+        },
+        {
+            "name": "list_tasks",
+            "description": "List the board tasks in your workspace: id, title, column, and the sessions working on them.",
+            "inputSchema": { "type": "object", "properties": { "column": { "type": "string", "description": "only this column (backlog, progress, review, done, failed)" } } }
+        },
+        {
+            "name": "add_task",
+            "description": "Add a task to your workspace's board. Its watcher picks it up like any task the user creates.",
+            "inputSchema": { "type": "object", "properties": { "title": { "type": "string" }, "description": { "type": "string" }, "criteria": { "type": "array", "items": { "type": "string" } }, "column": { "type": "string" } }, "required": ["title"] }
+        },
+        {
+            "name": "move_task",
+            "description": "Move a board task to another column (backlog, progress, review, done, failed).",
+            "inputSchema": { "type": "object", "properties": { "task_id": { "type": "string" }, "column": { "type": "string" } }, "required": ["task_id", "column"] }
+        },
+        {
+            "name": "events",
+            "description": "Wait for what happens next in your workspace: sessions changing state, tasks reported done or asking the user, cards moving. Returns events after `since` (a seq from an earlier call; omit for only new ones) as soon as there are any, or an empty list at the timeout.",
+            "inputSchema": { "type": "object", "properties": { "since": { "type": "integer" }, "timeout_sec": timeout } }
         }
     ])
 }
@@ -79,7 +99,7 @@ pub fn mcp_peer_tool_defs() -> serde_json::Value {
 /// How long the listener waits for the frontend to answer one tools/call.
 /// Waiting tools get their requested timeout plus slack; everything else 10s.
 fn call_timeout_secs(name: &str, args: &serde_json::Value) -> u64 {
-    let waits = name == "wait_for_session"
+    let waits = name == "wait_for_session" || name == "events"
         || (name == "prompt_session" && args.get("wait").and_then(|w| w.as_bool()).unwrap_or(false));
     if !waits {
         return if name == "spawn_session" { 30 } else { 10 };
@@ -108,8 +128,89 @@ pub fn mcp_tool_defs() -> serde_json::Value {
             "name": "get_task",
             "description": "Fetch the YAAM board task linked to this session: title, description, acceptance criteria, and column. Use it to re-read your contract before claiming completion.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "task_done",
+            "description": "Finish your work: call exactly once, as your last step, when the task is done or cannot be done. YAAM checks the result against the task's acceptance criteria and tells the user.",
+            "inputSchema": { "type": "object", "properties": {
+                "summary": { "type": "string", "description": "one or two lines: what you did, or why it failed" },
+                "result": { "type": "string", "enum": ["ok", "failed"] },
+                "artifacts": { "type": "array", "items": { "type": "string" }, "description": "files, branches or URLs you produced" }
+            } }
+        },
+        {
+            "name": "task_ask",
+            "description": "Ask the user a question you cannot answer yourself. It reaches them on desktop and phone. After calling it, stop and end your turn: the answer arrives as your next message.",
+            "inputSchema": { "type": "object", "properties": { "question": { "type": "string" } }, "required": ["question"] }
+        },
+        {
+            "name": "report_state",
+            "description": "Tell YAAM your state directly instead of letting it infer it from your output: working, blocked (waiting on the user), idle (turn finished), or done. seq orders reports; resume is the command that resumes this conversation later.",
+            "inputSchema": { "type": "object", "properties": {
+                "state": { "type": "string", "enum": ["working", "blocked", "idle", "done"] },
+                "message": { "type": "string" },
+                "seq": { "type": "integer" },
+                "resume": { "type": "string" }
+            }, "required": ["state"] }
         }
     ])
+}
+
+/// Hand one tool call to the frontend (which owns sessions and tasks) and
+/// wait for its answer. None when it does not answer in time.
+async fn forward(shared: &Shared, agent: Option<String>, name: &str, args: serde_json::Value) -> Option<serde_json::Value> {
+    let call_id = shared.call_seq.fetch_add(1, Ordering::Relaxed);
+    let limit = call_timeout_secs(name, &args);
+    let (tx, rx) = tokio::sync::oneshot::channel::<serde_json::Value>();
+    if let Ok(mut pending) = shared.pending.lock() {
+        pending.insert(call_id, tx);
+    }
+    let _ = shared.app.emit(
+        "mcp-serve-call",
+        serde_json::json!({ "callId": call_id, "agent": agent, "name": name, "arguments": args }),
+    );
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(limit), rx).await;
+    if let Ok(mut pending) = shared.pending.lock() {
+        pending.remove(&call_id);
+    }
+    outcome.ok().and_then(Result::ok)
+}
+
+/// Every tool, worker and coordination alike, as the `yaam schema` listing.
+pub fn all_tool_defs() -> serde_json::Value {
+    let mut tools = mcp_tool_defs();
+    if let (Some(all), Some(peer)) = (tools.as_array_mut(), mcp_peer_tool_defs().as_array()) {
+        all.extend(peer.iter().cloned());
+    }
+    tools
+}
+
+/// The local API the `yaam` CLI calls: `{tool, arguments, session}` in, an
+/// MCP tool result out. Same tools and the same frontend checks as MCP; the
+/// token comes as a bearer header so it never lands in a URL.
+async fn rpc(
+    State(shared): State<Arc<Shared>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    if bearer != Some(shared.token.as_str()) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let tool = req["tool"].as_str().unwrap_or("").to_string();
+    if tool == "schema" {
+        let text = serde_json::to_string_pretty(&all_tool_defs()).unwrap_or_default();
+        return Ok(Json(serde_json::json!({ "content": [{ "type": "text", "text": text }] })));
+    }
+    let session = req["session"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let args = req.get("arguments").filter(|a| a.is_object()).cloned().unwrap_or(serde_json::json!({}));
+    let result = forward(&shared, session, &tool, args).await.unwrap_or_else(|| {
+        serde_json::json!({ "content": [{ "type": "text", "text": "YAAM did not answer in time." }], "isError": true })
+    });
+    Ok(Json(result))
 }
 
 fn rpc_result(id: &serde_json::Value, result: serde_json::Value) -> serde_json::Value {
@@ -160,30 +261,11 @@ async fn mcp(
             Ok(Json(rpc_result(&id, serde_json::json!({ "tools": tools }))))
         }
         "tools/call" => {
-            let call_id = shared.call_seq.fetch_add(1, Ordering::Relaxed);
             let name = req.pointer("/params/name").and_then(|n| n.as_str()).unwrap_or("").to_string();
             let args = req.pointer("/params/arguments").cloned().unwrap_or(serde_json::json!({}));
-            let limit = call_timeout_secs(&name, &args);
-            let (tx, rx) = tokio::sync::oneshot::channel::<serde_json::Value>();
-            if let Ok(mut pending) = shared.pending.lock() {
-                pending.insert(call_id, tx);
-            }
-            let _ = shared.app.emit(
-                "mcp-serve-call",
-                serde_json::json!({
-                    "callId": call_id,
-                    "agent": q.agent,
-                    "name": name,
-                    "arguments": args,
-                }),
-            );
-            let outcome = tokio::time::timeout(std::time::Duration::from_secs(limit), rx).await;
-            if let Ok(mut pending) = shared.pending.lock() {
-                pending.remove(&call_id);
-            }
-            match outcome {
-                Ok(Ok(result)) => Ok(Json(rpc_result(&id, result))),
-                _ => Ok(Json(rpc_error(&id, -32000, "yaam did not answer the tool call in time"))),
+            match forward(&shared, q.agent.clone(), &name, args).await {
+                Some(result) => Ok(Json(rpc_result(&id, result))),
+                None => Ok(Json(rpc_error(&id, -32000, "yaam did not answer the tool call in time"))),
             }
         }
         _ => Ok(Json(rpc_error(&id, -32601, "method not found"))),
@@ -218,6 +300,7 @@ fn router(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/hook", post(hook))
         .route("/mcp", post(mcp))
+        .route("/rpc", post(rpc))
         .with_state(shared)
 }
 
@@ -435,7 +518,8 @@ mod tests {
     fn peer_tools_are_listed_separately_and_waits_get_longer_timeouts() {
         let names: Vec<String> = mcp_peer_tool_defs().as_array().unwrap().iter()
             .map(|t| t["name"].as_str().unwrap().to_string()).collect();
-        assert_eq!(names, ["list_sessions", "read_session", "prompt_session", "wait_for_session", "spawn_session"]);
+        assert_eq!(names, ["list_sessions", "read_session", "prompt_session", "wait_for_session", "spawn_session", "list_tasks", "add_task", "move_task", "events"]);
+        assert_eq!(call_timeout_secs("events", &serde_json::json!({ "timeout_sec": 30 })), 40);
         assert_eq!(call_timeout_secs("read_session", &serde_json::json!({})), 10);
         assert_eq!(call_timeout_secs("prompt_session", &serde_json::json!({ "wait": false })), 10);
         assert_eq!(call_timeout_secs("prompt_session", &serde_json::json!({ "wait": true })), 130);
@@ -451,7 +535,9 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["report_status", "get_task"]);
+        assert_eq!(names, ["report_status", "get_task", "task_done", "task_ask", "report_state"]);
+        // the CLI's schema is every tool, once
+        assert_eq!(all_tool_defs().as_array().unwrap().len(), 14);
         for t in defs.as_array().unwrap() {
             assert_eq!(t["inputSchema"]["type"], "object");
             assert!(t["description"].as_str().unwrap().len() > 20);

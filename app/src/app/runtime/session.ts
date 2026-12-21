@@ -23,6 +23,11 @@ import { flowFor } from '../../domains/session/session-flow'
 import { attachOpencodeEvents } from '../../domains/session/opencode-events'
 import { attachAcpEvents, promptGui } from '../../domains/session/acp-events'
 import { attachMcpServe } from '../../domains/session/mcp-serve'
+import { handleOsc } from '../../domains/session/osc-reports'
+import { refreshDetectionRules } from '../../domains/session/detection-updates'
+import { createGuiHibernation } from '../../domains/session/gui-hibernate'
+import { onTerminalOsc } from '../../core/terminals'
+import { oscResumeVerify } from '../../core/native'
 import { sendLineToSession, typeForCommand } from '../../domains/session/command'
 import { adapterFor } from '../../core/agent-adapters'
 import { mcpServeSetPeerTools } from '../../core/native'
@@ -212,6 +217,9 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
   let offAcp: (() => void) | undefined
   let offPrWatch: (() => void) | undefined
   let offMcpServe: (() => void) | undefined
+  let offOsc: (() => void) | undefined
+  let rulesChecked = false
+  let hibernation: ReturnType<typeof createGuiHibernation> | undefined
   let offPeerSetting: (() => void) | undefined
   // A session still running after an app restart (a reattached PTY or a
   // detached host) had no transcript tail: nothing restarted it, so its flow
@@ -261,9 +269,31 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
           sessionScreenTail,
           sendLine: (id, text) => { armResponseWatch(id); sendLineToSession(id, text) },
           launchSession: (command, cwd, name, typeId, workspaceId, opts) => launchSession(command, cwd, name, typeId, workspaceId, opts),
+          promptGui: (id, text) => promptGui(id, text, realSessionProcessPort.acpPrompt),
+          execCommand: (name, input, sessionId) => refs.execCommandRef.current(name, input, { actor: { kind: 'session', sessionId } }),
           logEvent,
         } : undefined,
+        worker: isMain ? {
+          setNeedsInput, clearNeeds,
+          wakeWatcher: (taskId, note) => runWatcherRef.current(taskId, note),
+          masterEvent: (note, agentId) => masterEventRef.current(note, agentId),
+        } : undefined,
       })
+      // idle GUI threads sleep; their next message wakes them
+      if (isMain && !hibernation) {
+        hibernation = createGuiHibernation({ stateRef, subscribe: fn => useAppStore.subscribe(fn), stop: realSessionProcessPort.acpStop,
+          markUserStopped: id => userStoppedRef.current.add(id) })
+        hibernation.start()
+      }
+      // terminal detection rules: cached, then the registry's newer set if any
+      if (isMain && !rulesChecked) {
+        rulesChecked = true
+        void refreshDetectionRules(() => stateRef.current, rules => dispatch(s => ({ ...s, settings: { ...s.settings, detectionRules: rules } })))
+      }
+      // programs that report their own status and resume command in the terminal
+      if (isMain) offOsc ??= onTerminalOsc((id, code, data) => handleOsc({
+        stateRef, applyAgentStatus, taskForSession, setNeedsInput, clearNeeds, verifyResume: oscResumeVerify,
+      }, id, code, data))
       if (isMain && !offPeerSetting) {
         let last = Boolean(stateRef.current.settings?.peerTools)
         void mcpServeSetPeerTools(last)
@@ -283,7 +313,9 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
       offOpencode?.(); offOpencode = undefined
       offAcp?.(); offAcp = undefined
       offPrWatch?.(); offPrWatch = undefined
-      offMcpServe?.(); offMcpServe = undefined
+      offMcpServe?.()
+      hibernation?.dispose(); hibernation = undefined
+      offOsc?.(); offOsc = undefined; offMcpServe = undefined
       offPeerSetting?.(); offPeerSetting = undefined
     },
   }

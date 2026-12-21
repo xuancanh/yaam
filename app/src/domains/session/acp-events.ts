@@ -12,6 +12,7 @@ import { checkAttachments, prepareGuiPrompt } from './gui-context'
 import { mkId } from '../../shared/id'
 import { terminalUpdates } from './acp-terminal'
 import { markHookNeedsFlag } from './needs-provenance'
+import { noteTyping } from '../../core/typing'
 import { meters, piTerminal, planEntries, stepActions, stepDiffs, stepLocations, stepTitle, thoughtTitle, turnUsage } from './acp-shape'
 
 const str = (v: unknown): string => typeof v === 'string' ? v : ''
@@ -55,6 +56,10 @@ function change(id: string, update: (a: Agent) => Agent) {
   dispatch(s => ({ ...s, agents: s.agents.map(a => a.id === id ? update(a) : a) }))
 }
 
+let guiWaker: ((id: string, text?: string) => void) | undefined
+/** How promptGui wakes a sleeping thread (set once the resume action exists). */
+export function setGuiWaker(fn: (id: string, text?: string) => void) { guiWaker = fn }
+
 export function patchGui(id: string, patch: Agent['acpLive']) {
   change(id, a => ({ ...a, acpLive: { ...a.acpLive, ...patch } }))
 }
@@ -65,6 +70,8 @@ export function patchGui(id: string, patch: Agent['acpLive']) {
 export function promptGui(id: string, text: string, send: (id: string, text: string) => Promise<void>): Promise<void> {
   const target = useAppStore.getState().agents.find(a => a.id === id)
   if (target?.guiDraft) return Promise.reject(new Error('This thread has not started. Type its first message in the thread.'))
+  // a sleeping thread wakes and takes the message once it is back
+  if (target?.acpHibernated && target.status === 'idle' && guiWaker) { guiWaker(id, text); return Promise.resolve() }
   const live = target?.acpLive
   if (!live?.busy) return send(id, text)
   const queue = live.queue ?? []
@@ -97,6 +104,7 @@ export function guiError(id: string, err: unknown) {
 }
 
 export function setGuiDraft(id: string, text: string) {
+  noteTyping(id)
   change(id, a => ({ ...a, acpDraft: text }))
 }
 
@@ -373,8 +381,9 @@ export function applyAcpEvent(deps: AcpEventsDeps, e: AcpEvent): void {
   const key = mkId('acp')
   switch (e.kind) {
     case 'ready': {
-      // A template or task launch carries its first prompt until the agent is ready.
-      const boot = e.resumed ? undefined : agent.acpLive?.boot
+      // A template or task launch carries its first prompt until the agent is
+      // ready; a thread woken from sleep carries the message that woke it.
+      const boot = e.resumed ? agent.acpLive?.wake : agent.acpLive?.boot
       const model = modelConfig(e.params)
       const controls = sessionControls(e.params)
       // A template's model and approval land before its first message.

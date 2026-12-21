@@ -48,9 +48,15 @@ export async function guiInstall(executable: string, shell: string): Promise<voi
 }
 
 /** Spawn an ACP agent for a session and run the handshake. */
-export async function acpStart(agent: string, command: string, cwd: string, shell?: string, options?: { connection: string; resume?: string; history?: boolean; codex?: boolean; mcpServers?: GuiMcpServer[]; approval?: 'safe' | 'edits' | 'full'; remote?: boolean }): Promise<void> {
+export async function acpStart(agent: string, command: string, cwd: string, shell?: string, options?: { connection: string; resume?: string; history?: boolean; codex?: boolean; mcpServers?: GuiMcpServer[]; approval?: 'safe' | 'edits' | 'full'; remote?: boolean; persist?: boolean }): Promise<void> {
   if (!isTauri) throw new Error('ACP sessions require the desktop app')
   await invoke('acp_start', { agent, command, cwd, shell: shell || null, ...options })
+}
+
+/** End the hosts of GUI threads that will not reattach (see acp_host.rs). */
+export async function acpHostsPrune(keep: string[]): Promise<string[]> {
+  if (!isTauri) return []
+  return invoke<string[]>('acp_hosts_prune', { keep }).catch(() => [])
 }
 
 export async function acpModel(agent: string, option: string, model: string, boolean?: boolean): Promise<void> {

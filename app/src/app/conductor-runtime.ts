@@ -6,6 +6,8 @@
 // composition) as a plain non-React object with an explicit start/dispose
 // lifecycle; the React provider is just glue. useConductorRuntime remains for the
 // existing hook composition path.
+import { setGuiWaker } from '../domains/session/acp-events'
+import { wakeGui } from '../domains/session/gui-hibernate'
 import { restoreThreadsOnBoot } from '../domains/session/gui-restore'
 import type { MutableRefObject } from 'react'
 import type { AppState, EventType, NotifKind, SandboxConfig, WorkspaceData, Agent } from './../core/types'
@@ -138,6 +140,7 @@ export function createAppRuntime(role: WindowRole = { kind: 'main' }): AppRuntim
       detail: e.error ? { error: e.error } : undefined,
     }),
   })
+  refs.execCommandRef.current = (name, input, ctx) => registry.execute(name, input, ctx)
   registerSessionCommands(registry, { stateRef, markUserStopped: id => refs.userStoppedRef.current.add(id), promptAnswer: refs.promptAnswerRef })
   registerBoardCommands(registry, statePort, (hook, event) => refs.fireAddonHookRef.current(hook, event))
   registerScheduleCommands(registry, statePort)
@@ -163,6 +166,8 @@ export function createAppRuntime(role: WindowRole = { kind: 'main' }): AppRuntim
     ...assembleRuntimeDeps(refs, session, addon, chat, master),
     execCommand: registry.execute,
   })
+  // sleeping GUI threads wake through the resume action
+  setGuiWaker((id, text) => wakeGui(id, sid => actions.resume(sid), text))
   // close the cycle: addons (built earlier) reach the board review verbs here
   refs.taskReviewRef.current = { approve: actions.approveTaskReview, reject: actions.rejectTaskReview }
   // and registry commands reach the prompt-answer verbs

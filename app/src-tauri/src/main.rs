@@ -12,5 +12,9 @@ fn main() {
     if app_lib::detach_entry() {
         return;
     }
+    // `~/.yaam/bin/yaam` runs this binary as the CLI agents use to drive YAAM
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--yaam-cli")) {
+        std::process::exit(app_lib::cli_main(std::env::args().skip(2).collect()));
+    }
     app_lib::run();
 }

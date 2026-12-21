@@ -1,6 +1,7 @@
 // One xterm.js Terminal per session, kept alive across pane mounts so the
 // scrollback survives tab switches. Raw PTY bytes fan out from a single
 // session-data listener; keystrokes go straight back to the PTY.
+import { noteTyping } from './typing'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { SearchAddon } from '@xterm/addon-search'
@@ -137,6 +138,13 @@ export function applyTerminalTheme(theme: string) {
   for (const [id, entry] of entries) entry.term.options.theme = sessionThemes.has(id) ? accentedTermTheme(sessionThemes.get(id)!) : palette
 }
 let listenerStarted = false
+let oscListener: ((id: string, code: number, data: string) => void) | undefined
+
+/** Receive the status (7501) and resume (7577) reports programs print. */
+export function onTerminalOsc(cb: (id: string, code: number, data: string) => void): () => void {
+  oscListener = cb
+  return () => { if (oscListener === cb) oscListener = undefined }
+}
 
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-_]|[\x00-\x08\x0b-\x1f\x7f]/g
@@ -227,6 +235,9 @@ export function getTerminal(
     })
     const fit = new FitAddon()
     term.loadAddon(fit)
+    // Status and resume commands the program reports itself (OSC 7501 and
+    // 7577, the protocols Herdr defined); consumed so nothing is drawn
+    for (const code of [7501, 7577]) term.parser.registerOscHandler(code, data => { oscListener?.(id, code, data); return true })
     // ctrl/cmd+click a URL → default browser. Plain clicks fall through to the
     // terminal (TUIs get their mouse events; no accidental navigation).
     // Replaces the web-links addon, which only joins soft wraps and so broke
@@ -284,6 +295,7 @@ export function getTerminal(
       // scroll/mouse/arrow escape sequences are not the user answering a prompt
       if (!data.startsWith('\x1b[')) {
         entry?.onUserInput?.()
+        noteTyping(id)
       }
       for (const text of entry?.input.feed(data) ?? []) entry?.onUserSubmit?.(text)
       writeSession(id, data).catch(() => {})
@@ -326,6 +338,12 @@ export function disableGpuRenderer(id: string) {
 }
 
 /** Read the currently rendered screen as normalized, non-empty visible rows. */
+/** True when the user typed text into this terminal's line and has not
+ *  pressed Enter yet (best effort: a TUI may clear its line itself). */
+export function terminalHasDraft(id: string): boolean {
+  return entries.get(id)?.input.hasText() ?? false
+}
+
 export function readScreen(id: string, maxRows = 30): string[] {
   const entry = entries.get(id)
   if (!entry) return []

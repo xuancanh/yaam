@@ -4,6 +4,7 @@
 // the user left running return.
 import type { AppState } from '../../core/types'
 import { useAppStore } from '../../core/store'
+import { acpHostsPrune } from '../../infrastructure/native/acp'
 
 export function threadsToRestore(s: Pick<AppState, 'agents' | 'settings' | 'detachedWorkspaces'>): string[] {
   if (s.settings.guiRestore === false) return []
@@ -14,13 +15,16 @@ export function threadsToRestore(s: Pick<AppState, 'agents' | 'settings' | 'deta
     .map(a => a.id)
 }
 
-/** Once boot finishes, resume the threads that were open at quit. */
-export function restoreThreadsOnBoot(resume: (id: string) => void): () => void {
+/** Once boot finishes, resume the threads that were open at quit. Agents
+ *  still running under a host (Keep GUI turns running) for any other thread
+ *  are ended first, so nothing lingers. */
+export function restoreThreadsOnBoot(resume: (id: string) => void, pruneHosts: (keep: string[]) => Promise<unknown> = acpHostsPrune): () => void {
   let done = false
   const run = (s: AppState) => {
     if (done || s.bootStatus !== 'ready') return
     done = true
-    for (const id of threadsToRestore(s)) resume(id)
+    const ids = threadsToRestore(s)
+    void pruneHosts(ids).finally(() => { for (const id of ids) resume(id) })
   }
   run(useAppStore.getState())
   const off = useAppStore.subscribe(s => { run(s); if (done) off() })

@@ -22,6 +22,8 @@ OS process: YAAM
 │  ├─ native file/git/worktree/watch/preview/sandbox adapters
 │  └─ optional axum mobile server and command queue
 └─ detached host processes (one per detached session, separate lifetime)
+   and, with Settings > Beta > "Keep GUI turns running", one ACP host per GUI
+   thread (`--yaam-acp-host`, see agent-api.md)
 ```
 
 The webviews share the same backend process: PTYs, Tauri commands, and

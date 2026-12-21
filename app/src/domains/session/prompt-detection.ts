@@ -1,6 +1,8 @@
 // Heuristics for detecting when a CLI is waiting on the user, and extracting
 // numbered TUI menu options from a settled terminal screen.
 import type { EscOption } from '../../core/types'
+import { matchRule, questionLine } from './detection-rules'
+import type { DetectionRule } from './detection-rules'
 
 // Explicit interactive markers for plain (non-TUI) streams. These only appear
 // when a CLI is genuinely blocked on the user — looser signals (bare
@@ -24,30 +26,35 @@ export interface PromptDetection {
   promptDetected: boolean
   /** best-guess question text (only meaningful when promptDetected). */
   question: string
+  /** the rule that decided it (busy or prompt), for the explain view */
+  rule?: DetectionRule
+  /** the line it matched */
+  line?: string
 }
 
 /**
  * Decide whether settled terminal `content` is waiting on the user. `alt` marks
  * a full-screen TUI (judged by its rendered screen) vs a plain stream tail.
- * Pure — the caller owns the surrounding session state and dedup.
+ * Pure — the caller owns the surrounding session state and dedup. The patterns
+ * are data (detection-rules.ts) so they can update without a release.
  */
 export function detectPrompt(content: string[], alt: boolean): PromptDetection {
   // Plain streams are judged by their LAST non-empty line only: a real prompt
   // is the freshest thing on screen (anything below it means the CLI moved
   // on), and older tail lines are output, not questions.
   const lastLine = [...content].reverse().find(l => l.trim())?.trim() ?? ''
+  const joined = content.join('\n')
   // TUIs show a busy marker while generating — the turn is NOT over, so any
   // question-looking text on screen is transient.
-  const busy = alt && /esc to interrupt|ctrl\+c to interrupt/i.test(content.join('\n'))
-  const promptDetected = !busy && (alt
-    ? TUI_PROMPT_RE.test(content.join('\n'))
-    : PLAIN_PROMPT_MARKER_RE.test(lastLine) || /\?\s*$/.test(lastLine))
-  const question = (
-    content.find(l => QUESTION_LINE_RE.test(l)) ||
-    content.find(l => QUESTION_MARK_LINE_RE.test(l.trim())) ||
-    lastLine
-  ).trim()
-  return { busy, promptDetected, question }
+  const busyRule = alt ? matchRule('busy', joined) : undefined
+  const promptRule = busyRule ? undefined : alt ? matchRule('tui-prompt', joined) : matchRule('plain-prompt', lastLine)
+  const rule = busyRule ?? promptRule
+  const matcher = rule && new RegExp(rule.pattern, rule.flags)
+  const question = (questionLine(content) || lastLine).trim()
+  return {
+    busy: !!busyRule, promptDetected: !!promptRule, question,
+    ...(rule && { rule, line: (alt ? content.find(l => matcher!.test(l)) : lastLine)?.trim().slice(0, 200) }),
+  }
 }
 
 // Volatile glyphs that change every frame without changing meaning: braille /

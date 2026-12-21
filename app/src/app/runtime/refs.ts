@@ -24,6 +24,9 @@ export interface RuntimeRefs {
   toolApprovalsRef: MutableRefObject<Set<string>>
   /** fast task→session bindings before React commits agentId */
   taskSessionsRef: MutableRefObject<Map<string, { taskId: string; workspaceId: string }>>
+  /** the command registry (set once it exists); agent sessions reach board
+   *  commands through it with their own actor */
+  execCommandRef: MutableRefObject<(name: string, input: unknown, ctx: import('../commands/types').CommandContext) => Promise<unknown>>
 }
 
 /** Plain (non-React) construction of the cycle-ref bundle — plain mutable
@@ -41,6 +44,7 @@ export function createRuntimeRefs(): RuntimeRefs {
     startIntegrationsRef: { current: () => {} },
     userStoppedRef: { current: new Set() },
     toolApprovalsRef: { current: new Set() },
+    execCommandRef: { current: async () => { throw new Error('commands are not ready') } },
     taskSessionsRef: { current: new Map() },
   }
 }

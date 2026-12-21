@@ -14,6 +14,7 @@ export function createDefaultPolicy(getAddonGrants: (addonId: string) => AddonPe
       case 'master':
       case 'watcher':
       case 'chat':
+      case 'session':
         return 'allow'
       case 'addon':
         return getAddonGrants(actor.addonId).includes(command.capability) ? 'allow' : 'deny'

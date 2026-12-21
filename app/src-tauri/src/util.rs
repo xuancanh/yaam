@@ -55,6 +55,50 @@ pub const PARENT_AGENT_ENV: &[&str] = &[
     "AI_AGENT",
 ];
 
+/// `~/.yaam/bin`, where the `yaam` CLI shim lives.
+pub fn yaam_bin_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(expand_tilde("~/.yaam/bin"))
+}
+
+/// What every process YAAM launches for a session gets: its session id, so
+/// hooks and the `yaam` CLI can say who is calling, and `yaam` on its PATH.
+pub fn session_env(id: &str) -> Vec<(&'static str, String)> {
+    let bin = yaam_bin_dir();
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut env = vec![
+        ("YAAM_SESSION", id.to_owned()),
+        // authenticates the resume command the program may report (OSC 7577)
+        ("OSC7577_TOKEN", crate::domains::osc::token(id)),
+        ("YAAM_BIN", bin.join("yaam").to_string_lossy().into_owned()),
+    ];
+    if !path.split(':').any(|p| std::path::Path::new(p) == bin) {
+        env.push(("PATH", format!("{}:{path}", bin.to_string_lossy())));
+    }
+    env
+}
+
+/// Write `~/.yaam/bin/yaam`, a shim that runs this binary as the CLI. Run at
+/// startup so it follows the installed app when it moves or updates.
+pub fn install_cli_shim() -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let dir = yaam_bin_dir();
+    std::fs::create_dir_all(&dir)?;
+    let quoted = exe.to_string_lossy().replace('\'', "'\\''");
+    let body = format!("#!/bin/sh\n# Written by YAAM: the yaam CLI. Rewritten at each app start.\nexec '{quoted}' --yaam-cli \"$@\"\n");
+    let path = dir.join("yaam");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(body.as_str()) {
+        let tmp = dir.join(".yaam.tmp");
+        std::fs::write(&tmp, body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        }
+        std::fs::rename(&tmp, &path)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod claude_dir_tests {
     use super::claude_project_dir;

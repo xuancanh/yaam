@@ -14,6 +14,9 @@ export type Actor =
   | { kind: 'watcher'; taskId: string }
   | { kind: 'chat'; sessionId: string }
   | { kind: 'addon'; addonId: string }
+  /** an agent session driving YAAM (MCP tools, the `yaam` CLI); the user's
+   *  "sessions can coordinate each other" setting gates it upstream */
+  | { kind: 'session'; sessionId: string }
 
 /** Capabilities gate commands. Addon capabilities reuse the addon permission
  *  scopes so one policy governs both addon RPC and every other caller. */
@@ -58,7 +61,7 @@ export class CommandDenied extends Error {
 export function approvalKey(actor: Actor, command: string): string {
   const who = actor.kind === 'addon' ? `addon:${actor.addonId}`
     : actor.kind === 'watcher' ? `watcher:${actor.taskId}`
-    : actor.kind === 'chat' ? `chat:${actor.sessionId}`
+    : actor.kind === 'chat' || actor.kind === 'session' ? `${actor.kind}:${actor.sessionId}`
     : actor.kind
   return `${who}/${command}`
 }

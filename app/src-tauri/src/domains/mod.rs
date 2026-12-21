@@ -1,7 +1,9 @@
 //! Backend domains. Each module keeps its managed state, business logic,
 //! Tauri command boundary, and unit tests together.
 pub mod acp;
+pub mod acp_host;
 pub mod bedrock;
+pub mod cli;
 pub mod fs;
 pub mod git;
 pub mod github;
@@ -9,6 +11,7 @@ pub mod hooks;
 pub mod mcp;
 pub mod open;
 pub mod opencode;
+pub mod osc;
 pub mod power;
 pub mod detach;
 pub mod icons;

@@ -6,7 +6,9 @@
 // removed, server gone), the scanner resumes as the safety net. Never
 // persisted — a fresh app run re-earns coverage from live events.
 
-export type StructuredSource = 'hooks' | 'opencode-bus'
+/** `reported`: the agent states its own status (task_done, report_state,
+ *  OSC 7501 in its terminal output) */
+export type StructuredSource = 'hooks' | 'opencode-bus' | 'reported'
 
 /** structured events older than this no longer suppress the scanner */
 export const STRUCTURED_FRESH_MS = 10 * 60 * 1000

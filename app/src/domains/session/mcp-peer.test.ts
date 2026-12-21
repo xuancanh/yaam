@@ -87,7 +87,7 @@ describe('applyPeerCall', () => {
   it('spawns a known agent type in the caller workspace and folder', async () => {
     const { deps } = setup([me])
     const r = await applyPeerCall(deps, me, 'spawn_session', { agent: 'claude' })
-    expect(deps.launchSession).toHaveBeenCalledWith('claude', '/p', undefined, 'claude', 'w1')
+    expect(deps.launchSession).toHaveBeenCalledWith('claude', '/p', undefined, 'claude', 'w1', { isolate: false })
     expect(body(r)).toContain('id=new1')
     expect((await applyPeerCall(deps, me, 'spawn_session', { agent: 'nope' })).isError).toBe(true)
   })

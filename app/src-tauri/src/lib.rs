@@ -21,6 +21,11 @@ pub fn detach_entry() -> bool {
 #[cfg(unix)]
 pub use domains::sandbox::check_write_sandbox;
 
+/// The `yaam` command line (see domains::cli). Never boots the app.
+pub fn cli_main(args: Vec<String>) -> i32 {
+    domains::cli::main(args)
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -153,6 +158,10 @@ pub fn run() {
             domains::hooks::hooks_info,
             domains::hooks::kiro_hooks_install,
             domains::hooks::mcp_serve_respond,
+            domains::cli::cli_skill_status,
+            domains::osc::osc_resume_verify,
+            domains::acp_host::acp_hosts_prune,
+            domains::cli::cli_skill_install,
             domains::hooks::mcp_serve_set_peer_tools,
             domains::transcript::transcript_watch,
             domains::transcript::claude_transcript_exists,

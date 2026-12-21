@@ -7,6 +7,7 @@ import type { AppState } from '../../core/types'
 import type { SessionProcessPort } from '../../domains/session/ports'
 import { realSessionProcessPort } from '../../domains/session/ports'
 import { promptGui } from '../../domains/session/acp-events'
+import { whenNotTyping } from '../../domains/session/draft-wait'
 import type { CommandRegistry } from './registry'
 
 export interface SendToSessionInput {
@@ -35,6 +36,8 @@ export interface SessionCommandDeps {
   /** prompt-answer verbs, wired through the runtime ref once actions exist */
   promptAnswer?: MutableRefObject<{ answerPrompt: (aid: string, num: number) => void; approve: (aid: string) => void; deny: (aid: string) => void }>
   port?: SessionProcessPort
+  /** hold while the user types into the session (injectable for tests) */
+  whenNotTyping?: (id: string) => Promise<void>
 }
 
 export function registerSessionCommands(registry: CommandRegistry, deps: SessionCommandDeps): void {
@@ -45,7 +48,10 @@ export function registerSessionCommands(registry: CommandRegistry, deps: Session
     name: 'send_to_session',
     capability: 'sessions:send',
     validate: i => { if (!i.sessionId) throw new Error('send_to_session: sessionId is required') },
-    handler: i => {
+    handler: async (i, ctx) => {
+      // Master, watchers, addons and other sessions wait while you are typing
+      // into that session, so their message never lands in your sentence.
+      if (ctx.actor.kind !== 'user') await (deps.whenNotTyping ?? whenNotTyping)(i.sessionId)
       // ignore writes to sessions that no longer exist (they may have exited)
       const agent = deps.stateRef.current.agents.find(a => a.id === i.sessionId)
       if (agent?.acp) return promptGui(i.sessionId, String(i.text), port.acpPrompt)

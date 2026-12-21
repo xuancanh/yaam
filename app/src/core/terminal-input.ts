@@ -5,6 +5,11 @@ export class TerminalInputBuffer {
   private cursor = 0
   private bracketedPaste = false
 
+  /** typed text not yet submitted with Enter */
+  hasText(): boolean {
+    return this.chars.some(c => c.trim())
+  }
+
   feed(data: string): string[] {
     const submitted: string[] = []
     let i = 0

@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { StatusExplain } from '../session/StatusExplain'
 import { useActions, useConductorSelector, shallowEqual } from '../../store'
 import { LOG_COLORS } from '../../core/data'
 import type { Agent } from '../../core/types'
@@ -121,6 +122,7 @@ function AgentBody({ agent }: { agent: Agent }) {
             </div>
           </div>
         )}
+        {agent.kind === 'real' && <StatusExplain agent={agent} />}
         <div className="mono" style={{ fontSize: 11, fontWeight: 600, letterSpacing: 0.4, color: 'var(--mut)', marginBottom: 10 }}>RESUME POINTS</div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 20 }}>
           {agent.snaps.map((sn, i) => (

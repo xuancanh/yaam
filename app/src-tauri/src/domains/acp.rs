@@ -1247,6 +1247,7 @@ pub fn acp_start(
     approval: Option<String>,
     remote: Option<bool>,
     history: Option<bool>,
+    persist: Option<bool>,
 ) -> Result<(), String> {
     let approval = approval.filter(|a| matches!(a.as_str(), "safe" | "edits" | "full"));
     // An agent on another machine (over ssh): `cwd` is its folder there, so
@@ -1262,12 +1263,32 @@ pub fn acp_start(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "zsh".to_string());
     let mut cmd = Command::new(&sh);
+    for (key, value) in crate::util::session_env(&agent) {
+        cmd.env(key, value);
+    }
     // Claude Code omits thinking text on recent models unless asked; the
     // GUI shows it, and its headings, the way the terminal does.
-    if command.contains("claude") && std::env::var_os("CLAUDE_CODE_THINKING_DISPLAY").is_none() {
+    let thinking = command.contains("claude") && std::env::var_os("CLAUDE_CODE_THINKING_DISPLAY").is_none();
+    if thinking {
         cmd.env("CLAUDE_CODE_THINKING_DISPLAY", "summarized");
     }
-    cmd.args(["-lc", &format!("exec {command}")])
+    // Keep the agent running when YAAM quits (experimental, local ACP threads):
+    // a host process owns the agent, and this connection runs an attach that
+    // relays to it. A host already running means YAAM restarted mid-thread.
+    let persist = persist.unwrap_or(false) && !remote && !codex;
+    let spawned = if persist {
+        let mut env: Vec<(String, String)> = crate::util::session_env(&agent).into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+        if thinking {
+            env.push(("CLAUDE_CODE_THINKING_DISPLAY".into(), "summarized".into()));
+        }
+        let (attach, _reattached) = super::acp_host::ensure(super::acp_host::HostSpec {
+            id: agent.clone(), command: command.clone(), cwd: cwd.clone(), shell: sh.clone(), env, ..Default::default()
+        })?;
+        attach
+    } else {
+        command.clone()
+    };
+    cmd.args(["-lc", &format!("exec {spawned}")])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1434,6 +1455,12 @@ pub fn acp_start(
                 None => true,
             }
         };
+        // The connection ended while YAAM is running (a stop, sleep, failure
+        // or a reattach that never completed): the agent under the host goes
+        // too. Only quitting YAAM leaves it running.
+        if current && persist {
+            super::acp_host::stop(&agent);
+        }
         if current {
             let _order = EVENT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
             let _ = app.emit(

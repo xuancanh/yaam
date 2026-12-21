@@ -4,6 +4,8 @@
 // factory over StatePort + ClockPort with an explicit start/dispose lifecycle
 // (start arms the deterministic TUI-scan interval); useSessionSettle is a thin
 // React adapter binding it to the real store + browser clock.
+import { matchRule, questionLine } from './detection-rules'
+import { explainState } from './detection-explain'
 import { useEffect, useMemo } from 'react'
 import type { MutableRefObject } from 'react'
 import type { AppState, EscOption, LogLine, NotifKind } from '../../core/types'
@@ -17,10 +19,10 @@ import { finishedLine } from './runs'
 import { flowFor } from './session-flow'
 import { isDetachedAgent } from '../workspace/state'
 import {
-  detectPrompt, extractOptions, stableScreenKey, QUESTION_LINE_RE, QUESTION_MARK_LINE_RE, TUI_PROMPT_RE,
+  detectPrompt, extractOptions, stableScreenKey,
 } from './prompt-detection'
 import { clearNeedsFlagSource, isScannerNeedsFlag, markScannerNeedsFlag, resetNeedsFlagSources } from './needs-provenance'
-import { hasAuthoritativeSignals, resetStructuredSignals, dropStructuredSignals } from './signal-sources'
+import { hasAuthoritativeSignals, resetStructuredSignals, dropStructuredSignals, structuredSourceOf } from './signal-sources'
 import { NOTE_PROGRESS } from '../board/watcher-notes'
 import { untrustedBlock } from '../../llm/untrusted'
 
@@ -230,9 +232,15 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
     // is visible — any question-looking text on screen is transient then.
     // Authoritative sessions skip the regexes: their busy state is the
     // hook/bus-maintained responding flag, and prompts arrive as events.
-    const { busy, promptDetected, question } = authoritative
+    const detected = authoritative
       ? { busy: !!agent.responding, promptDetected: false, question: '' }
       : detectPrompt(content, alt)
+    const { busy, promptDetected, question } = detected
+    const structured = agent.acp ? 'acp' : structuredSourceOf(id)
+    explainState(id, structured
+      ? { source: structured, verdict: agent.status === 'needs' ? 'blocked' : busy ? 'working' : 'idle' }
+      : { source: 'rule', verdict: promptDetected ? 'blocked' : busy ? 'working' : 'idle',
+          ...('rule' in detected && detected.rule && { ruleId: detected.rule.id, note: detected.rule.note, line: detected.line }) })
 
     if (promptDetected) {
       const already = (agent.status === 'needs' && lastFlagged.get(id) === question) || dismissed.get(id) === question
@@ -395,13 +403,11 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
       const screen = readScreen(a.id)
       if (!screen.length) continue
       const joined = screen.join('\n')
-      if (TUI_PROMPT_RE.test(joined)) {
+      const rule = matchRule('tui-prompt', joined)
+      if (rule) {
         if (a.status !== 'running') continue
-        const question = (
-          screen.find(l => QUESTION_LINE_RE.test(l)) ||
-          screen.find(l => QUESTION_MARK_LINE_RE.test(l.trim())) ||
-          screen[screen.length - 1]
-        ).trim()
+        const question = (questionLine(screen) || screen[screen.length - 1]).trim()
+        explainState(a.id, { source: 'rule', verdict: 'blocked', ruleId: rule.id, note: rule.note, line: question.slice(0, 200) })
         if (lastFlagged.get(a.id) === question || dismissed.get(a.id) === question) continue
         lastFlagged.set(a.id, question)
         // the scan runs only for status 'running' above, so this flag is

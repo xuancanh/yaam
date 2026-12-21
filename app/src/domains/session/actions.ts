@@ -273,7 +273,7 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
         dispatch(s => ({
           ...s,
           agents: s.agents.map(a => a.id === id
-            ? { ...a, ...changed, status: 'running' as const, escReason: undefined, acpLive, responding: false, log: a.log.concat([{ t: 'sys' as const, x: 'acp session restarted' }]) }
+            ? { ...a, ...changed, status: 'running' as const, escReason: undefined, acpLive, acpHibernated: undefined, responding: false, log: a.log.concat([{ t: 'sys' as const, x: 'acp session restarted' }]) }
             : a),
         }))
         const env = stateRef.current.agentTypes.find(t => t.id === agent.typeId && t.acp && t.enabled)?.env
@@ -326,6 +326,12 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
               ? `reattaching to ${machine.label} · tmux ${tmuxName(id)}`
               : `restarting on ${machine.label}`
           }
+        } else if (agent.reportedResume) {
+          // The agent told us how to resume its conversation (OSC 7577 or
+          // `yaam report --resume`); that beats the type's generic command.
+          cmd = agent.reportedResume
+          resumeNote = agent.detached ? 'reattaching detached session (if it had ended: resuming via the command the agent reported)'
+            : `resuming via the command the agent reported · ${cmd}`
         } else if (type?.resumeCmd) {
           // Local sessions, detached included: a live detached host ignores
           // this command and is simply reattached, but a DEAD host relaunches

@@ -5,6 +5,9 @@ use tauri::{App, Manager};
 /// Set the dock icon in dev, start the hook listener, and enable logging in
 /// debug builds.
 pub fn init(app: &App) -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(e) = crate::util::install_cli_shim() {
+        log::warn!("yaam CLI shim not installed: {e}");
+    }
     crate::domains::secrets::init(&app.config().identifier);
     // `tauri dev` runs a bare binary (no .app bundle), so macOS falls back to a
     // generic dock icon that doesn't match the bundled app — set it here.

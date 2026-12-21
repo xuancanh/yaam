@@ -13,6 +13,7 @@ import { DeveloperSection } from './DeveloperSection'
 import { PowerSection } from './PowerSection'
 import { MonitorRows } from './MonitorRows'
 import { BetaSection } from './BetaSection'
+import { AgentSkillRow } from './AgentSkillRow'
 
 /** One connect link with a copy button (transient ✓ feedback). */
 function ConnectLink({ label, url }: { label: string; url: string }) {
@@ -343,10 +344,23 @@ export function SettingsView() {
               <div style={{ flex: 1 }}>
                 <div style={{ fontSize: 13.5, fontWeight: 600 }}>Sessions can coordinate each other</div>
                 <div style={{ fontSize: 12, color: 'var(--mut)', marginTop: 2 }}>
-                  Gives agent sessions MCP tools to list, read, prompt, wait on and start the other sessions in their workspace. They can never answer another session's approval prompt. New sessions pick it up; running ones after a restart.
+                  Lets agent sessions list, read, prompt, wait on and start the other sessions in their workspace, read and update its board, and follow its events, through MCP tools or the <span className="mono">yaam</span> command. They can never answer another session's approval prompt. New sessions pick it up; running ones after a restart.
                 </div>
               </div>
               <Switch on={Boolean(s.settings.peerTools)} onToggle={() => updateSettings({ peerTools: !s.settings.peerTools })} />
+            </div>
+            <AgentSkillRow />
+            <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '14px 0', borderBottom: '1px solid var(--line-soft)' }}>
+              <div style={{ flex: 1 }}>
+                <div style={{ fontSize: 13.5, fontWeight: 600 }}>Idle GUI threads sleep</div>
+                <div style={{ fontSize: 12, color: 'var(--mut)', marginTop: 2 }}>
+                  A thread left idle this long stops its agent to save memory; your next message wakes it with the conversation intact. Threads that cannot resume their conversation, or have anything in flight, never sleep.
+                </div>
+              </div>
+              <select className="select-field" aria-label="Idle GUI threads sleep after" value={String(s.settings.guiHibernateMinutes ?? 30)}
+                onChange={e => updateSettings({ guiHibernateMinutes: Number(e.target.value) })} style={{ ...FIELD_STYLE, width: 'auto' }}>
+                {[[0, 'Never'], [15, 'After 15 min'], [30, 'After 30 min'], [60, 'After 1 hour'], [240, 'After 4 hours']].map(([v, l]) => <option key={v} value={String(v)}>{l}</option>)}
+              </select>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '14px 0' }}>
               <div style={{ flex: 1 }}>

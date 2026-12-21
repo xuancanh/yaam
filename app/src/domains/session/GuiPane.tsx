@@ -26,6 +26,7 @@ import { ProposedChanges } from '../../components/ProposedChanges'
 import { Markdown } from '../../components/Markdown'
 import { Icon } from '../../components/ui'
 import { deliverAcpAnswer, guiError, interruptGui, patchGui, setGuiDraft } from './acp-events'
+import { wakeGui } from './gui-hibernate'
 import { failedItem, turnEndLabel, workSummary } from './gui-work'
 import { ActivityLine, EventRow, FoldedSteps, LimitMeters, PlanCard, Step } from './GuiSteps'
 import { StepCwd, liveActivity, stepDone, toolColor, tokens, withoutHeading } from './gui-steps'
@@ -305,7 +306,7 @@ function EarlierMessages({ id, feed, scroller, name, steps, railPlan, handle }: 
 export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, openShell }: {
   agent: Agent; active: boolean; toggleChanges: () => void; changesOpen: boolean; openShell?: () => void
 }) {
-  const { sendPrompt, updateSettings, newThread, sideThread } = useActions()
+  const { sendPrompt, updateSettings, newThread, sideThread, resume } = useActions()
   const steps = useConductorSelector(s => s.settings.guiSteps) ?? 'summary'
   const look = useGuiLook()
   const rail = useConductorSelector(s => s.settings.guiRail) ?? true
@@ -317,6 +318,8 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
   const pending = live?.pending ?? []
   const decision = pending[0]
   const stopped = status === 'idle' || status === 'error'
+  // asleep: the agent stopped while idle; the composer stays and wakes it
+  const sleeping = status === 'idle' && !!agent.acpHibernated
   const ready = !stopped && live?.ready
   const busy = !!live?.busy && !stopped
   const [reading, setReading] = useState(false)
@@ -348,7 +351,7 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
     else text.current?.focus({ preventScroll: true })
   }, [active, stopped, requestId])
   const follow = useRef(true)
-  const blocked = reading || !!live?.cancelling || !ready || !!decision || sending || !!live?.changingModel || !!live?.sendingQueued || !draft.trim()
+  const blocked = reading || !!live?.cancelling || (!ready && !sleeping) || !!decision || sending || !!live?.changingModel || !!live?.sendingQueued || !draft.trim()
   const disabled = blocked || (busy && (queue.length >= 5 || !!live?.queuePaused))
   useLayoutEffect(() => {
     const el = scroller.current
@@ -379,6 +382,13 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
     const steer = mode === 'send' && busy && !!live?.steering
     if (mode === 'interrupt' ? blocked || !busy : steer ? blocked || live?.turnId == null : disabled) return
     const pendingDraft = { text: draft.trim(), attachments }
+    if (sleeping) {
+      // wake the agent; the text goes as its first message once it is back
+      // (attachments wait in the composer until it is ready)
+      wakeGui(id, sid => resume(sid), attachments.length ? undefined : pendingDraft.text)
+      if (!attachments.length) setGuiDraft(id, '')
+      return
+    }
     // Codex goal controls act on the goal, not as a message.
     const goalAction = agent.typeId === 'codex-app-server' && /^\/goal\s+(pause|resume|clear)\s*$/i.exec(pendingDraft.text)?.[1]?.toLowerCase()
     if (goalAction && !attachments.length) {
@@ -539,7 +549,8 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
           </div>}
           <InterruptedQueue agent={agent} onRestore={() => text.current?.focus()} />
           {busy && live?.cancelling && <WaitingForStop key={JSON.stringify([live.connection, live.turnId])} agent={agent} />}
-          {stopped ? <GuiRecovery key={id} agent={agent} /> : <>
+          {sleeping && <div role="status" style={{ ...secondary, marginBottom: 6 }}>Asleep to save resources · your next message wakes it with the conversation intact</div>}
+          {stopped && !sleeping ? <GuiRecovery key={id} agent={agent} /> : <>
             {!decision && live?.questions?.[0] && <QuestionCard key={live.questions[0].requestId} agentId={id} question={live.questions[0]}
               onDone={() => text.current?.focus()} />}
             {decision && <div ref={permission} role="group" tabIndex={-1} aria-label="Permission request" aria-describedby={requestDescription}

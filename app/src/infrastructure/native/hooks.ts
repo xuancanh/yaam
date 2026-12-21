@@ -58,6 +58,20 @@ export async function mcpServeSetPeerTools(enabled: boolean): Promise<void> {
   await invoke('mcp_serve_set_peer_tools', { enabled }).catch(() => {})
 }
 
+export interface SkillInstall { path: string; installed: boolean; current: boolean }
+
+/** Whether the `yaam` agent skill is installed (and current) for Claude Code and Codex. */
+export async function cliSkillStatus(): Promise<SkillInstall[]> {
+  if (!isTauri) return []
+  return invoke<SkillInstall[]>('cli_skill_status').catch(() => [])
+}
+
+/** Install or update the `yaam` agent skill; returns the files written. */
+export async function cliSkillInstall(): Promise<string[]> {
+  if (!isTauri) throw new Error('Installing the skill needs the desktop app')
+  return invoke<string[]>('cli_skill_install')
+}
+
 /** Subscribe to manager-tool calls from sessions; returns an unsubscribe fn. */
 export function onMcpServeCall(cb: (e: McpServeCall) => void): () => void {
   if (!isTauri) return () => {}
@@ -80,4 +94,10 @@ export function onAgentHook(cb: (e: AgentHookEvent) => void): () => void {
     else fn()
   })
   return () => { alive = false; unlisten() }
+}
+
+/** Check a resume report (OSC 7577) a session printed; null when not authentic. */
+export async function oscResumeVerify(id: string, body: string): Promise<{ clear: boolean; argv: string[]; cwd?: string | null } | null> {
+  if (!isTauri) return null
+  return invoke<{ clear: boolean; argv: string[]; cwd?: string | null } | null>('osc_resume_verify', { id, body }).catch(() => null)
 }

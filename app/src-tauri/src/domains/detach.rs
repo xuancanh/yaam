@@ -147,6 +147,7 @@ pub fn run_host(spec: &DetachedSpec, sock: &PathBuf) -> i32 {
     cb.args(args);
     cb.env("TERM", "xterm-256color");
     for key in crate::util::PARENT_AGENT_ENV { cb.env_remove(key); }
+    for (key, value) in crate::util::session_env(&spec.id) { cb.env(key, value); }
     if let Some(shell) = shell_env { cb.env("SHELL", shell); }
     if let Some(cwd) = spec.cwd.as_ref().filter(|c| !c.is_empty()) {
         cb.cwd(PathBuf::from(crate::util::expand_tilde(cwd)));
@@ -332,6 +333,13 @@ pub fn detach_entry() -> bool {
         spec2.pid = Some(std::process::id() as i32);
         let _ = write_spec(&spec_path(&id), &spec2);
         std::process::exit(run_host(&spec2, &sock_path(&id)));
+    }
+    // GUI threads kept running across app restarts (acp_host)
+    if let Some(i) = args.iter().position(|a| a == "--yaam-acp-host") {
+        std::process::exit(crate::domains::acp_host::run_host(args.get(i + 1).map(String::as_str).unwrap_or("")));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--yaam-acp-attach") {
+        std::process::exit(crate::domains::acp_host::run_attach(args.get(i + 1).map(String::as_str).unwrap_or("")));
     }
     if let Some(i) = args.iter().position(|a| a == "--yaam-attach") {
         let sock = PathBuf::from(args.get(i + 1).cloned().unwrap_or_default());

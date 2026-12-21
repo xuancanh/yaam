@@ -166,6 +166,8 @@ export interface SessionRuntimeState {
     scroll?: number
     /** first prompt, sent once the agent is ready (templates and board tasks) */
     boot?: string
+    /** the message that woke a sleeping thread, sent once it has resumed */
+    wake?: string
     /** a one-shot session ended its turn and is closing; the exit is its outcome */
     finished?: 'ok' | 'failed'
   }
@@ -352,6 +354,13 @@ export interface SessionRecord {
   history?: HistoryEntry[]
   /** the CLI's own session/conversation id, captured after launch for resume */
   cliSessionId?: string
+  /** the command the agent reported for resuming this conversation (OSC 7577,
+   *  `yaam report --resume`); preferred over the agent type's resume command */
+  reportedResume?: string
+  /** a GUI thread put to sleep while idle: its agent stopped, the next message wakes it */
+  acpHibernated?: { at: number }
+  /** the session's task_done report: once per board task */
+  workerDone?: { taskId?: string; result: 'ok' | 'failed'; summary: string; artifacts?: string[]; at: number }
   /** ACP sessions have a native conversation pane and no PTY. */
   acp?: boolean
   acpFeed?: AcpItem[]
@@ -892,6 +901,13 @@ export interface OrchestrationSettings {
   registryUrl: string
   /** addon registries: http(s) index URLs or local folder/index.json paths */
   registries?: { name: string; url: string }[]
+  /** experimental: GUI threads (local ACP agents) keep working while YAAM quits or updates */
+  guiKeepRunning?: boolean
+  /** minutes a GUI thread may sit idle before its agent sleeps; 0 = never (default 30) */
+  guiHibernateMinutes?: number
+  /** terminal detection rules downloaded from the registry (newer than the
+   *  built-in set); see domains/session/detection-rules.ts */
+  detectionRules?: { version: number; rules: { id: string; kind: string; pattern: string; flags?: string; note?: string }[] }
   /** Claude plugin marketplaces (repos with .claude-plugin/marketplace.json);
    *  installing a plugin imports its skills/commands + MCP servers for chat */
   pluginRegistries?: { name: string; url: string }[]

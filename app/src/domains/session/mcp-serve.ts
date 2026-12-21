@@ -10,6 +10,8 @@ import type { McpServeCall } from '../../core/native'
 import { markStructuredSignal } from './signal-sources'
 import { PEER_TOOLS, applyPeerCall } from './mcp-peer'
 import type { PeerDeps } from './mcp-peer'
+import { reportState, taskAsk, taskDone } from './worker-contract'
+import type { WorkerDeps } from './worker-contract'
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
 
@@ -24,6 +26,8 @@ export interface McpServeDeps {
   subscribe?: (cb: (e: McpServeCall) => void) => () => void
   /** peer-coordination tools (list/read/prompt/wait/spawn); absent = refused */
   peer?: Omit<PeerDeps, 'stateRef'>
+  /** the worker contract (task_done, task_ask, report_state); absent = refused */
+  worker?: Omit<WorkerDeps, 'stateRef' | 'applyAgentStatus' | 'taskForSession'>
 }
 
 /** Answer one manager-tool call (exported for tests). */
@@ -50,13 +54,29 @@ export function applyMcpServeCall(deps: McpServeDeps, e: McpServeCall): Record<s
         criteria ? `Acceptance criteria:\n${criteria}` : '',
       ].filter(Boolean).join('\n\n'))
     }
+    case 'task_done':
+    case 'task_ask':
+    case 'report_state': {
+      if (!deps.worker) return errorResult('YAAM cannot take this report in this window')
+      const w: WorkerDeps = { ...deps.worker, stateRef: deps.stateRef, applyAgentStatus: deps.applyAgentStatus, taskForSession: deps.taskForSession }
+      const a = e.arguments ?? {}
+      if (e.name === 'task_done') return taskDone(w, agent, a)
+      if (e.name === 'task_ask') return taskAsk(w, agent, a)
+      return reportState(w, agent, { state: typeof a.state === 'string' ? a.state : '', message: typeof a.message === 'string' ? a.message : undefined,
+        seq: typeof a.seq === 'number' ? a.seq : undefined, resume: typeof a.resume === 'string' ? a.resume : undefined })
+    }
     default:
       return errorResult(`unknown tool: ${e.name ?? '(none)'}`)
   }
 }
 
+/** Tools that change state: only the main window answers them, so a
+ *  satellite never applies a report twice. */
+const MAIN_ONLY = new Set(['task_done', 'task_ask', 'report_state'])
+
 /** Answer any manager-tool call, including the async peer tools. */
 export async function answerMcpServeCall(deps: McpServeDeps, e: McpServeCall): Promise<Record<string, unknown> | null> {
+  if (e.name && MAIN_ONLY.has(e.name) && !deps.worker) return null
   if (!e.name || !PEER_TOOLS.has(e.name)) return applyMcpServeCall(deps, e)
   // every window hears the call; only the one holding peer deps (main) answers,
   // so a satellite can never double-send a prompt

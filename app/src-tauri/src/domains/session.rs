@@ -464,6 +464,9 @@ impl SessionManager {
         for key in crate::util::PARENT_AGENT_ENV {
             cmd.env_remove(key);
         }
+        for (key, value) in crate::util::session_env(&id) {
+            cmd.env(key, value);
+        }
         if let Some(shell) = shell_env {
             cmd.env("SHELL", shell);
         }

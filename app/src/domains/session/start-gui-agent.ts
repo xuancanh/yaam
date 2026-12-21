@@ -4,6 +4,7 @@ import type { SessionProcessPort } from './ports'
 import { envPrefix } from './command'
 import { sandboxLocalWrap } from './sandbox'
 import { wrapAcpRemote } from './remote-machine'
+import { useAppStore } from '../../core/store'
 
 /** Both launch and restart go through the same fail-closed wrapper, using the
  * actual worktree directory. Never persist the environment-expanded command. */
@@ -28,5 +29,7 @@ export async function startGuiAgent(port: SessionProcessPort, agent: Agent, cwd:
     ...(resume && !agent.acpFeed?.length && { history: true }), ...(mcpServers?.length && { mcpServers }),
     ...(codex && agent.acpLive?.bootApproval && { approval: agent.acpLive.bootApproval }),
     ...(machine && { remote: true }),
+    // experimental: the agent keeps running when YAAM quits (local ACP threads)
+    ...(!machine && !codex && useAppStore.getState().settings?.guiKeepRunning && { persist: true }),
   })
 }

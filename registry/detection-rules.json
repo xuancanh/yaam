@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "tui.busy.interrupt",
+      "kind": "busy",
+      "pattern": "esc to interrupt|ctrl\\+c to interrupt",
+      "flags": "i",
+      "note": "Claude Code and Codex show this while generating"
+    },
+    {
+      "id": "claude.do-you-want",
+      "kind": "tui-prompt",
+      "pattern": "do you want to (proceed|make this edit|run|allow)",
+      "flags": "i",
+      "note": "Claude Code approval dialog"
+    },
+    {
+      "id": "generic.requires-approval",
+      "kind": "tui-prompt",
+      "pattern": "requires approval",
+      "flags": "i"
+    },
+    {
+      "id": "generic.dont-ask-again",
+      "kind": "tui-prompt",
+      "pattern": "don'?t ask again",
+      "flags": "i",
+      "note": "the \"always allow\" option of an approval"
+    },
+    {
+      "id": "claude.yes-and",
+      "kind": "tui-prompt",
+      "pattern": "yes, and",
+      "flags": "i"
+    },
+    {
+      "id": "generic.grant-access",
+      "kind": "tui-prompt",
+      "pattern": "grant (access|permission)",
+      "flags": "i"
+    },
+    {
+      "id": "generic.allow-this",
+      "kind": "tui-prompt",
+      "pattern": "allow this (command|tool|action)",
+      "flags": "i"
+    },
+    {
+      "id": "generic.yes-no",
+      "kind": "tui-prompt",
+      "pattern": "\\[y\\/n\\]|\\(y\\/n\\)",
+      "flags": "i"
+    },
+    {
+      "id": "generic.password",
+      "kind": "tui-prompt",
+      "pattern": "password:",
+      "flags": "i"
+    },
+    {
+      "id": "tui.enter-to-select",
+      "kind": "tui-prompt",
+      "pattern": "enter to select",
+      "flags": "i",
+      "note": "a selection menu"
+    },
+    {
+      "id": "tui.arrows-to-navigate",
+      "kind": "tui-prompt",
+      "pattern": "[↑↓]\\/[↑↓] to navigate",
+      "flags": "i",
+      "note": "a selection menu"
+    },
+    {
+      "id": "tui.numbered-cursor",
+      "kind": "tui-prompt",
+      "pattern": "❯\\s*\\d+\\.",
+      "flags": "i",
+      "note": "a numbered menu with a cursor"
+    },
+    {
+      "id": "plain.yes-no",
+      "kind": "plain-prompt",
+      "pattern": "(\\[y\\/n\\]|\\(y\\/n\\)|\\(yes\\/no\\)|yes\\/no)",
+      "flags": "i"
+    },
+    {
+      "id": "plain.password",
+      "kind": "plain-prompt",
+      "pattern": "password:",
+      "flags": "i"
+    },
+    {
+      "id": "plain.press-enter",
+      "kind": "plain-prompt",
+      "pattern": "press enter to",
+      "flags": "i"
+    },
+    {
+      "id": "plain.esc-to-cancel",
+      "kind": "plain-prompt",
+      "pattern": "\\(esc to cancel\\)",
+      "flags": "i"
+    },
+    {
+      "id": "plain.question-mark",
+      "kind": "plain-prompt",
+      "pattern": "\\?\\s*$",
+      "note": "the last line ends in a question mark"
+    },
+    {
+      "id": "question.approval",
+      "kind": "question-line",
+      "pattern": "(do you want[^?]*\\??|requires approval|allow [^?]*\\??|permission|\\[y\\/n\\]|\\(y\\/n\\))",
+      "flags": "i"
+    },
+    {
+      "id": "question.mark",
+      "kind": "question-line",
+      "pattern": "^[^│┌└─]*\\S[^?]*\\?\\s*$"
+    }
+  ]
+}
