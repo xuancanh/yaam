@@ -350,7 +350,12 @@ export function GitReview({ root, target }: { root: string; target?: ReviewTarge
         <span className="mono" style={{ fontSize: 10, fontWeight: 700, color: STATUS_COLOR[f.status === '??' ? '??' : (isStaged ? f.index : f.work)] ?? 'var(--amber)', flexShrink: 0, width: 20 }}>
           {f.status === '??' ? 'NEW' : isStaged ? f.index : f.work}
         </span>
-        <span className="name mono" style={{ fontSize: 12 }}>{f.path}</span>
+        {/* the file name first, whole; its folder under it, so a deep path
+            never hides which file changed */}
+        <span style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+          <span className="name mono" style={{ fontSize: 12 }}>{f.path.slice(f.path.lastIndexOf('/') + 1)}</span>
+          {f.path.includes('/') && <span className="meta mono" style={{ fontSize: 10.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.path.slice(0, f.path.lastIndexOf('/'))}</span>}
+        </span>
       </div>
     </button>
   )

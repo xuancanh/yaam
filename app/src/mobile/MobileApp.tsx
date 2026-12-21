@@ -5,7 +5,7 @@
 import { createContext, useContext, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Markdown, MarkdownLinks } from '../components/Markdown'
 import { resolveTermPath } from '../core/terminal-links'
-import { DecisionBar, loadTermFont, persistTermFont, SessionKeyBar } from './SessionControls'
+import { AnswerButtons, DecisionBar, loadTermFont, persistTermFont, SessionKeyBar, type Answer } from './SessionControls'
 import { useTailWindow } from './Windowed'
 import { getMobileState, patchMobileSnap, setMobileOnline, setMobileSnap, useMobileSelector } from './store'
 
@@ -691,10 +691,10 @@ function ChatDetail({ snap, id }: { snap: RemoteSnapshot; id: string }) {
           )
         })()}
         {pending && (
-          <div className="btnrow">
-            <button className="btn ghost" onClick={() => void sendCommand({ kind: 'approve_chat', id: pending.id, agent_id: c.id, ok: false })}>Deny</button>
-            <button className="btn primary" onClick={() => void sendCommand({ kind: 'approve_chat', id: pending.id, agent_id: c.id, ok: true })}>Allow</button>
-          </div>
+          <AnswerButtons answerKey={'chat:' + pending.id} className="btnrow" answers={[
+            { label: 'Deny', className: 'btn ghost', send: () => sendCommand({ kind: 'approve_chat', id: pending.id, agent_id: c.id, ok: false }) },
+            { label: 'Allow', className: 'btn primary', send: () => sendCommand({ kind: 'approve_chat', id: pending.id, agent_id: c.id, ok: true }) },
+          ]} />
         )}
       </div>
       <Composer
@@ -889,7 +889,7 @@ function GuiConversation({ session, workspace, gui, onTasks }: { session: Sessio
           {decision?.proposal ? <ProposedChanges changes={decision.proposal} />
             : decision?.hasProposal && <div className="guidetail">Edit too large for the phone. Review it on desktop.</div>}
           {decision?.options.map(option => (
-            <button key={option.num} className="btn ghost" disabled={busy || !gui.ready}
+            <button key={option.num} className={option.kind === 'allow_once' ? 'btn primary' : 'btn ghost'} disabled={busy || !gui.ready}
               onClick={() => void act({ action: 'answer', requestId, choice: option.num })}>
               {permissionLabel(option.label, option.kind)}
             </button>
@@ -1199,10 +1199,7 @@ function MasterApprovals({ snap }: { snap: RemoteSnapshot }) {
             <strong>{a.label}</strong>
             <span>{a.detail}</span>
           </div>
-          <div className="btnrow">
-            <button className="btn primary" onClick={() => void sendCommand({ kind: 'approve_master', id: a.id, ok: true })}>Approve</button>
-            <button className="btn ghost" onClick={() => void sendCommand({ kind: 'approve_master', id: a.id, ok: false })}>Deny</button>
-          </div>
+          <ToolApprovalButtons a={a} />
         </div>
       ))}
     </div>
@@ -1374,16 +1371,25 @@ function SessionRequestButtons({ session, open, compact }: { session: SessionRow
   const { id, gui } = session
   const primary = compact ? 'pbtn go' : 'btn primary'
   const secondary = compact ? 'pbtn ghost' : 'btn ghost'
+  const answers: Answer[] = gui ? [] : [
+    { label: 'Approve', className: primary, send: () => sendCommand({ kind: 'prompt_approve', id }) },
+    { label: 'Deny', className: compact ? 'pbtn' : secondary, send: () => sendCommand({ kind: 'prompt_deny', id }) },
+  ]
   return (
-    <div className={compact ? 'aacts' : 'btnrow'}>
-      {!gui && (
-        <>
-          <button className={primary} onClick={() => void sendCommand({ kind: 'prompt_approve', id })}>Approve</button>
-          <button className={compact ? 'pbtn' : secondary} onClick={() => void sendCommand({ kind: 'prompt_deny', id })}>Deny</button>
-        </>
-      )}
+    <AnswerButtons answerKey={id + '\n' + session.actionNeeded} answers={answers} className={compact ? 'aacts' : 'btnrow'}>
       <button className={gui ? primary : secondary} onClick={() => open({ kind: 'session', id })}>{gui ? 'Review request' : 'Open'}</button>
-    </div>
+    </AnswerButtons>
+  )
+}
+
+/** Approve / Deny for a Master or chat-agent tool call. */
+function ToolApprovalButtons({ a, className = 'btnrow' }: { a: RemoteSnapshot['approvals'][number]; className?: string }) {
+  const kind = a.kind === 'master' ? 'approve_master' : 'approve_chat'
+  return (
+    <AnswerButtons answerKey={a.kind + ':' + a.id} className={className} answers={[
+      { label: 'Approve', className: 'btn primary', send: () => sendCommand({ kind, id: a.id, agent_id: a.agentId, ok: true }) },
+      { label: 'Deny', className: 'btn ghost', send: () => sendCommand({ kind, id: a.id, agent_id: a.agentId, ok: false }) },
+    ]} />
   )
 }
 
@@ -1439,6 +1445,22 @@ function InstallCard() {
   )
 }
 
+/** Where each list tab was scrolled to, so switching tabs or coming back
+ *  from a detail lands where you left that list (not at another tab's offset). */
+const listScroll = new Map<string, number>()
+function useListScroll(key: string) {
+  const ref = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!el) return
+    el.scrollTop = listScroll.get(key) ?? 0
+    const save = () => listScroll.set(key, el.scrollTop)
+    el.addEventListener('scroll', save, { passive: true })
+    return () => el.removeEventListener('scroll', save)
+  }, [key])
+  return ref
+}
+
 function Lists({ tab, snap, open, selected, onNewChat }: {
   tab: Tab
   snap: RemoteSnapshot
@@ -1450,10 +1472,11 @@ function Lists({ tab, snap, open, selected, onNewChat }: {
   // design pickups: status filter chips on Agents, live search on Chat
   const [filter, setFilter] = useState<'all' | Triage>('all')
   const [query, setQuery] = useState('')
+  const bodyRef = useListScroll(tab)
   if (tab === 'tasks') {
     const tasks = [...snap.tasks].sort((a, b) => COL_ORDER.indexOf(a.col) - COL_ORDER.indexOf(b.col))
     return (
-      <div className="body">
+      <div className="body" ref={bodyRef}>
         {tasks.length === 0 && <div className="empty">No tasks on the board.</div>}
         {tasks.map(t => <TaskCard key={t.id} t={t} sel={selected === t.id} open={open} />)}
       </div>
@@ -1465,7 +1488,7 @@ function Lists({ tab, snap, open, selected, onNewChat }: {
     if (q) {
       const chats = snap.chats.filter(c => (c.name + ' ' + (c.msgs[c.msgs.length - 1]?.text ?? '')).toLowerCase().includes(q))
       return (
-        <div className="body">
+        <div className="body" ref={bodyRef}>
           <input className="searchbox" type="search" value={query} placeholder="Search chats" aria-label="Search chats" onChange={e => setQuery(e.target.value)} />
           {chats.length === 0 && <div className="empty">No chats match.</div>}
           {chats.map(chatRow)}
@@ -1481,7 +1504,7 @@ function Lists({ tab, snap, open, selected, onNewChat }: {
     // snapshots from an older desktop have no durables — flat recency list
     const orphans = snap.chats.filter(c => !durables.some(d => d.id === c.durableAgentId)).sort(byRecency)
     return (
-      <div className="body">
+      <div className="body" ref={bodyRef}>
         <input className="searchbox" type="search" value={query} placeholder="Search chats" aria-label="Search chats" onChange={e => setQuery(e.target.value)} />
         {groups.length === 0 && orphans.length === 0 && <div className="empty">No chat conversations.</div>}
         {groups.map(({ d, items }) => (
@@ -1493,7 +1516,7 @@ function Lists({ tab, snap, open, selected, onNewChat }: {
               <button
                 title={`New conversation with ${d.name}`}
                 onClick={() => onNewChat?.(d.id)}
-                style={{ marginLeft: 'auto', flexShrink: 0, width: 24, height: 24, borderRadius: 7, border: '1px solid var(--line)', background: 'var(--panel2)', color: 'var(--mut2)', fontSize: 14, lineHeight: 1 }}
+                style={{ marginLeft: 'auto', flexShrink: 0, width: 34, height: 34, borderRadius: 9, border: '1px solid var(--line)', background: 'var(--panel2)', color: 'var(--mut2)', fontSize: 14, lineHeight: 1 }}
               >
                 ＋
               </button>
@@ -1516,7 +1539,7 @@ function Lists({ tab, snap, open, selected, onNewChat }: {
       .map(([id, label]) => ({ id, label, items: sessions.filter(x => triageOf(x) === id) }))
       .filter(g => g.items.length > 0)
     return (
-      <div className="body">
+      <div className="body" ref={bodyRef}>
         <InstallCard />
         {snap.sessions.length > 0 && (
           <div className="stats" role="tablist" aria-label="Filter agents">
@@ -1556,7 +1579,7 @@ function Lists({ tab, snap, open, selected, onNewChat }: {
   const blocked = snap.sessions.filter(x => x.actionNeeded || x.status === 'needs')
   const waitingTasks = snap.tasks.filter(t => t.awaitingUser)
   return (
-    <div className="body">
+    <div className="body" ref={bodyRef}>
       {inboxCount(snap) === 0 && <div className="empty">All clear. Nothing is waiting on you.</div>}
       {blocked.map(x => (
         <div key={`s:${x.id}`} className="inboxcard">
@@ -1588,10 +1611,7 @@ function Lists({ tab, snap, open, selected, onNewChat }: {
           </div>
           <div className="ititle">{a.label}</div>
           <div className="icmd">{a.detail}</div>
-          <div className="btnrow">
-            <button className="btn primary" onClick={() => void sendCommand({ kind: a.kind === 'master' ? 'approve_master' : 'approve_chat', id: a.id, agent_id: a.agentId, ok: true })}>Approve</button>
-            <button className="btn ghost" onClick={() => void sendCommand({ kind: a.kind === 'master' ? 'approve_master' : 'approve_chat', id: a.id, agent_id: a.agentId, ok: false })}>Deny</button>
-          </div>
+          <ToolApprovalButtons a={a} />
         </div>
       ))}
       <PushCard />
@@ -1780,17 +1800,30 @@ export function MobileApp() {
   useEffect(() => {
     const vv = window.visualViewport
     if (!vv) return
+    const root = document.documentElement
+    // the tallest viewport seen at this width: a software keyboard is up when
+    // a text field has focus and the viewport is well short of it
+    let full = { w: 0, h: 0 }
     const sync = () => {
-      document.documentElement.style.setProperty('--vvh', `${Math.round(vv.height)}px`)
+      root.style.setProperty('--vvh', `${Math.round(vv.height)}px`)
       if (window.scrollY) window.scrollTo(0, 0)
+      const w = Math.round(vv.width)
+      if (w !== full.w) full = { w, h: 0 }
+      full.h = Math.max(full.h, vv.height)
+      const el = document.activeElement
+      const typing = el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && !['checkbox', 'radio', 'button', 'file', 'range'].includes(el.type))
+      root.classList.toggle('kb', typing && vv.height < full.h - 150)
     }
     sync()
     vv.addEventListener('resize', sync)
     vv.addEventListener('scroll', sync)
+    window.addEventListener('focusout', sync)
     return () => {
       vv.removeEventListener('resize', sync)
       vv.removeEventListener('scroll', sync)
-      document.documentElement.style.removeProperty('--vvh')
+      window.removeEventListener('focusout', sync)
+      root.style.removeProperty('--vvh')
+      root.classList.remove('kb')
     }
   }, [])
 
