@@ -7,6 +7,9 @@ architecture.
 
 ## Product roadmaps
 
+- [Roadmap, December 2026](roadmap-2026-12.md) (current) and its
+  [Herdr and Orca research notes](research-herdr-orca-2026-12.md)
+- [Roadmap, August 2026](roadmap-2026-08.md) (superseded; mostly shipped)
 - [Desktop coding tools and phone handoff](desktop-coding-feature-audit.md)
 - [Desktop coding UX study and proposal](desktop-coding-ux.md)
 - [Original product roadmap](roadmap.md)

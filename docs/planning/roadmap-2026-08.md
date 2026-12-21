@@ -1,5 +1,8 @@
 # YAAM Roadmap, August 2026
 
+*Superseded by [roadmap-2026-12.md](roadmap-2026-12.md), which records what
+of this plan shipped.*
+
 Synthesis of four research passes: Claude Code integration surfaces, OpenCode and Codex
 integration surfaces, the competitive landscape, and a map of YAAM's own integration
 architecture. Sources and full detail live in the research notes; this doc is the plan.
