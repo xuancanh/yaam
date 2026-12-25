@@ -128,6 +128,43 @@ export async function listFilesRecursive(path: string, root?: string): Promise<s
   return await invoke<string[]>('list_files_recursive', { path, root })
 }
 
+/** One line that matched a text search. */
+export interface SearchMatch {
+  /** relative to the searched folder, '/'-separated */
+  path: string
+  /** 1-based */
+  line: number
+  /** 1-based character column of the match in `text` */
+  col: number
+  /** the line, clipped around the match when long */
+  text: string
+}
+
+export interface SearchResult {
+  matches: SearchMatch[]
+  filesScanned: number
+  /** more matches existed than were returned */
+  truncated: boolean
+}
+
+export interface SearchOptions {
+  regex?: boolean
+  caseSensitive?: boolean
+  wholeWord?: boolean
+  maxResults?: number
+}
+
+/** Search the text files under `path` line by line. The backend skips .git,
+ *  dependency and build folders, binaries and files over 2 MB. */
+export async function searchText(path: string, query: string, opts: SearchOptions = {}, root?: string): Promise<SearchResult> {
+  if (!isTauri) return { matches: [], filesScanned: 0, truncated: false }
+  const r = await invoke<{ matches: SearchMatch[]; files_scanned: number; truncated: boolean }>('search_text', {
+    path, root, query,
+    regex: !!opts.regex, caseSensitive: !!opts.caseSensitive, wholeWord: !!opts.wholeWord, maxResults: opts.maxResults,
+  })
+  return { matches: r.matches, filesScanned: r.files_scanned, truncated: r.truncated }
+}
+
 /** A coalesced batch of filesystem changes under a watched root. */
 export interface FsChange {
   root: string

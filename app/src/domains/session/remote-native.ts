@@ -7,11 +7,42 @@
 import type { Machine } from '../../core/types'
 import {
   createDir, deletePath, execCommand, gitCommit, gitDiff, gitFileDiff, gitFileDiffSide, gitStage, gitStatus, gitUnstage,
-  listDir, listFilesRecursive, movePath, readFileB64, readTextFile, writeTextFile,
+  listDir, listFilesRecursive, movePath, readFileB64, readTextFile, searchText, writeTextFile,
 } from '../../core/native'
-import type { DirEntryInfo, GitStatusResult } from '../../core/native'
+import type { DirEntryInfo, GitStatusResult, SearchMatch, SearchOptions, SearchResult } from '../../core/native'
 import { detectRepoDirs, detectRepoDirsVia } from '../../shared/git-repos'
 import { shq, sshPrefix } from './remote-machine'
+
+const REMOTE_SEARCH_CAP = 2000
+/** Folders a text search skips, as the native search does. */
+const SEARCH_SKIP_DIRS = ['.git', 'node_modules', 'target', 'dist', 'build', '.next', '.venv', '__pycache__']
+const SEARCH_LINE_CHARS = 240
+
+/** Parse `grep -rn` output (`./path:line:text`) into search matches. */
+export function parseGrep(output: string, query: string, opts: SearchOptions, cap: number): SearchResult {
+  let re: RegExp | undefined
+  try {
+    const src = opts.regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    re = new RegExp(opts.wholeWord ? `\\b(?:${src})\\b` : src, opts.caseSensitive ? '' : 'i')
+  } catch { re = undefined }
+  const matches: SearchMatch[] = []
+  const files = new Set<string>()
+  let truncated = false
+  for (const raw of output.split('\n')) {
+    const m = /^(?:\.\/)?(.+?):(\d+):(.*)$/.exec(raw)
+    if (!m) continue
+    if (matches.length >= cap) { truncated = true; break }
+    const text = m[3]
+    const at = re?.exec(text)?.index ?? 0
+    const from = text.length > SEARCH_LINE_CHARS ? Math.max(0, at - Math.floor(SEARCH_LINE_CHARS / 3)) : 0
+    const clipped = from || text.length > SEARCH_LINE_CHARS
+      ? (from ? '…' : '') + text.slice(from, from + SEARCH_LINE_CHARS) + (from + SEARCH_LINE_CHARS < text.length ? '…' : '')
+      : text
+    files.add(m[1])
+    matches.push({ path: m[1], line: Number(m[2]), col: at - from + 1 + (from ? 1 : 0), text: clipped })
+  }
+  return { matches, filesScanned: files.size, truncated }
+}
 
 // execCommand caps output at ~40 KB; keep binary reads under that (base64 ~4/3)
 const REMOTE_B64_CAP = 24_000
@@ -31,6 +62,8 @@ export interface SessionFs {
   /** every file under a root, relative '/'-separated (quick open). Optional:
    *  adapters without it leave quick open to already-known paths. */
   listFilesRecursive?(root: string): Promise<string[]>
+  /** search the text files under a folder, line by line (Search panel) */
+  searchText?(root: string, query: string, opts?: SearchOptions): Promise<SearchResult>
   gitStatus(cwd: string): Promise<GitStatusResult>
   gitDiff(cwd: string): Promise<string>
   gitFileDiff(cwd: string, path: string): Promise<string>
@@ -68,6 +101,7 @@ function localFs(root?: string): SessionFs {
     movePath: (from, to) => movePath(needRoot(), from, to),
     deletePath: path => deletePath(needRoot(), path),
     listFilesRecursive: dir => listFilesRecursive(dir, root),
+    searchText: (dir, query, opts) => searchText(dir, query, opts, root),
     detectRepos: detectRepoDirs,
     remote: false,
   }
@@ -172,6 +206,20 @@ export function remoteFs(machine: Machine, id: string): SessionFs {
         .map(l => l.trim())
         .filter(l => l.startsWith('./') && l.length > 2)
         .map(l => l.slice(2))
+    },
+    async searchText(root, query, opts = {}) {
+      const cap = opts.maxResults ?? REMOTE_SEARCH_CAP
+      const flags = ['-rnI', opts.regex ? '-E' : '-F', opts.caseSensitive ? '' : '-i', opts.wholeWord ? '-w' : '']
+        .filter(Boolean).join(' ')
+      const excludes = SEARCH_SKIP_DIRS.map(d => `--exclude-dir=${shq(d)}`).join(' ')
+      // One line past the cap tells a full page from a truncated one. The
+      // pipeline's status is head's, so grep's own errors are read from its
+      // output (`grep: ...` lines), and only matter when nothing matched.
+      const r = await run(`cd ${shq(root)} && grep ${flags} ${excludes} -e ${shq(query)} . 2>&1 | head -n ${cap + 1}`, 30_000)
+      const result = parseGrep(r.output, query, opts, cap)
+      const err = r.output.split('\n').find(l => l.startsWith('grep:') && !/Permission denied|No such file/.test(l))
+      if (!result.matches.length && (err || r.code !== 0)) throw new Error(err?.replace(/^grep:\s*/, '') || r.output.trim() || 'search failed on the remote host')
+      return result
     },
     async readFileB64(path) {
       // execCommand caps its output (~40 KB) and base64 inflates ~4/3, so a big

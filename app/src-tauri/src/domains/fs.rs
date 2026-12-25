@@ -175,6 +175,137 @@ fn list_files_with_limit(root: Option<&str>, path: &str, max_files: usize) -> Re
     Ok(out)
 }
 
+/// Directories a text search never descends: VCS metadata, dependencies and
+/// build output, which would drown real matches.
+const SEARCH_SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", "dist", "build", ".next", ".venv", "__pycache__"];
+/// Files bigger than this are skipped by the text search (bundles, dumps).
+const SEARCH_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const SEARCH_DEFAULT_RESULTS: usize = 2000;
+/// Characters of context kept around a match on a long line.
+const SEARCH_LINE_CHARS: usize = 240;
+
+#[derive(Serialize, Debug, PartialEq)]
+pub struct SearchMatch {
+    /// relative to the searched folder, '/'-separated
+    path: String,
+    /// 1-based
+    line: usize,
+    /// 1-based character column of the match in `text`
+    col: usize,
+    text: String,
+}
+
+#[derive(Serialize, Debug)]
+pub struct SearchResult {
+    matches: Vec<SearchMatch>,
+    files_scanned: usize,
+    truncated: bool,
+}
+
+/// Keep a long line readable: about SEARCH_LINE_CHARS characters around the
+/// match, with ellipses where it was cut. Returns the text and the match's
+/// 1-based column within it.
+fn clip_line(line: &str, start_byte: usize) -> (String, usize) {
+    let chars: Vec<char> = line.chars().collect();
+    let col0 = line[..start_byte].chars().count();
+    if chars.len() <= SEARCH_LINE_CHARS {
+        return (line.to_string(), col0 + 1);
+    }
+    let from = col0.saturating_sub(SEARCH_LINE_CHARS / 3);
+    let to = (from + SEARCH_LINE_CHARS).min(chars.len());
+    let mut out = String::new();
+    if from > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[from..to]);
+    if to < chars.len() {
+        out.push('…');
+    }
+    (out, col0 - from + 1 + usize::from(from > 0))
+}
+
+fn search_text_impl(
+    root: Option<&str>,
+    path: &str,
+    query: &str,
+    regex: bool,
+    case_sensitive: bool,
+    whole_word: bool,
+    max_results: usize,
+) -> Result<SearchResult, String> {
+    if query.is_empty() {
+        return Ok(SearchResult { matches: Vec::new(), files_scanned: 0, truncated: false });
+    }
+    let mut pattern = if regex { query.to_string() } else { regex::escape(query) };
+    if whole_word {
+        pattern = format!(r"\b(?:{pattern})\b");
+    }
+    let re = regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .size_limit(1 << 20)
+        .build()
+        .map_err(|e| format!("invalid pattern: {e}"))?;
+    let base = scoped_path(root, path)?;
+    let mut matches = Vec::new();
+    let mut files_scanned = 0usize;
+    let mut stack = vec![base.clone()];
+    let mut files: Vec<PathBuf> = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if dir == base => return Err(e.to_string()),
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            // file_type does not follow symlinks: a symlink is neither
+            // descended nor read, so the walk stays inside the scoped root
+            let Ok(file_type) = entry.file_type() else { continue };
+            if file_type.is_dir() {
+                if !SEARCH_SKIP_DIRS.iter().any(|d| name == *d) {
+                    stack.push(entry.path());
+                }
+            } else if file_type.is_file() {
+                files.push(entry.path());
+            }
+        }
+        if files.len() >= MAX_RECURSIVE_FILES {
+            break;
+        }
+    }
+    files.truncate(MAX_RECURSIVE_FILES);
+    files.sort();
+    let mut truncated = false;
+    'files: for file in files {
+        match std::fs::metadata(&file) {
+            Ok(m) if m.len() <= SEARCH_MAX_FILE_BYTES => {}
+            _ => continue,
+        }
+        let Ok(bytes) = std::fs::read(&file) else { continue };
+        if bytes[..bytes.len().min(8192)].contains(&0) {
+            continue;
+        }
+        files_scanned += 1;
+        let text = String::from_utf8_lossy(&bytes);
+        let rel = file
+            .strip_prefix(&base)
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (i, line) in text.lines().enumerate() {
+            if let Some(m) = re.find(line) {
+                if matches.len() >= max_results {
+                    truncated = true;
+                    break 'files;
+                }
+                let (clipped, col) = clip_line(line, m.start());
+                matches.push(SearchMatch { path: rel.clone(), line: i + 1, col, text: clipped });
+            }
+        }
+    }
+    Ok(SearchResult { matches, files_scanned, truncated })
+}
+
 /// Read one UTF-8 text file, authorized against an optional workspace root.
 fn read_text_impl(root: Option<&str>, path: &str) -> Result<String, String> {
     let full = scoped_path(root, path)?;
@@ -455,6 +586,22 @@ pub async fn list_files_recursive(path: String, root: Option<String>) -> Result<
     blocking(move || list_files_recursive_impl(root.as_deref(), &path)).await
 }
 
+/// Search the text files under `path` for a literal or regex, line by line.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn search_text(
+    path: String,
+    root: Option<String>,
+    query: String,
+    regex: bool,
+    case_sensitive: bool,
+    whole_word: bool,
+    max_results: Option<usize>,
+) -> Result<SearchResult, String> {
+    let cap = max_results.unwrap_or(SEARCH_DEFAULT_RESULTS).clamp(1, 20_000);
+    blocking(move || search_text_impl(root.as_deref(), &path, &query, regex, case_sensitive, whole_word, cap)).await
+}
+
 #[tauri::command]
 pub async fn read_text_file(path: String, root: Option<String>) -> Result<String, String> {
     blocking(move || read_text_impl(root.as_deref(), &path)).await
@@ -531,7 +678,7 @@ mod tests {
         copy_path_impl, create_dir_impl, delete_path_impl, exec_command_impl, list_dir_impl,
         list_dir_with_limit, list_files_recursive_impl, list_files_with_limit,
         move_path_impl, read_text_impl, read_text_range_impl, resolve_in_root,
-        run_credential_command_impl, run_credential_command_with_limits, write_text_impl,
+        run_credential_command_impl, run_credential_command_with_limits, search_text_impl, write_text_impl,
     };
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -558,6 +705,54 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn search_text_finds_literals_and_skips_build_dirs_and_binaries() {
+        let dir = TestDir::new("search");
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("node_modules/x")).unwrap();
+        std::fs::create_dir_all(dir.path().join("target")).unwrap();
+        std::fs::write(dir.path().join("src/a.ts"), "const fooBar = 1\nfoo(bar)\n").unwrap();
+        std::fs::write(dir.path().join("node_modules/x/i.js"), "foo").unwrap();
+        std::fs::write(dir.path().join("target/out.txt"), "foo").unwrap();
+        std::fs::write(dir.path().join("bin.dat"), b"foo\0bar").unwrap();
+        let base = dir.path().to_string_lossy().to_string();
+
+        let r = search_text_impl(None, &base, "FOO(", false, false, false, 100).unwrap();
+        assert_eq!(r.matches.len(), 1);
+        assert_eq!((r.matches[0].path.as_str(), r.matches[0].line, r.matches[0].col), ("src/a.ts", 2, 1));
+        assert_eq!(r.files_scanned, 1);
+        assert!(!r.truncated);
+
+        // case sensitive and whole word narrow it down
+        assert!(search_text_impl(None, &base, "FOO", false, true, false, 100).unwrap().matches.is_empty());
+        let words = search_text_impl(None, &base, "foo", false, false, true, 100).unwrap();
+        assert_eq!(words.matches.iter().map(|m| m.line).collect::<Vec<_>>(), vec![2]);
+    }
+
+    #[test]
+    fn search_text_supports_regex_caps_results_and_rejects_bad_patterns() {
+        let dir = TestDir::new("search-regex");
+        std::fs::write(dir.path().join("n.txt"), "a1\nb22\nc333\n").unwrap();
+        let base = dir.path().to_string_lossy().to_string();
+        let r = search_text_impl(None, &base, r"\d{2,}", true, false, false, 1).unwrap();
+        assert_eq!(r.matches.len(), 1);
+        assert_eq!((r.matches[0].line, r.matches[0].col), (2, 2));
+        assert!(r.truncated);
+        assert!(search_text_impl(None, &base, "(", true, false, false, 10).is_err());
+    }
+
+    #[test]
+    fn search_text_clips_long_lines_around_the_match() {
+        let dir = TestDir::new("search-long");
+        let line = format!("{}needle{}", "x".repeat(1000), "y".repeat(1000));
+        std::fs::write(dir.path().join("l.txt"), &line).unwrap();
+        let base = dir.path().to_string_lossy().to_string();
+        let m = &search_text_impl(None, &base, "needle", false, false, false, 10).unwrap().matches[0];
+        assert!(m.text.chars().count() <= 242);
+        let at: String = m.text.chars().skip(m.col - 1).take(6).collect();
+        assert_eq!(at, "needle");
     }
 
     #[test]
