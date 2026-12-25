@@ -45,8 +45,9 @@ function highlight(text: string, query: string, opts: SearchState['opts'], col: 
 }
 
 export function SearchPanel({ agent }: { agent: Agent }) {
-  const fs = useMemo(() => sessionFs(agent.machine, agent.id), [agent.machine, agent.id])
   const cwd = agent.cwd ?? ''
+  // scoped to the session folder like Files: the search never walks out of it
+  const fs = useMemo(() => sessionFs(agent.machine, agent.id, cwd || undefined), [agent.machine, agent.id, cwd])
   const [st, setSt] = useState<SearchState>(() => memory.get(agent.id) ?? BLANK)
   const [busy, setBusy] = useState(false)
   const [cursor, setCursor] = useState(0)

@@ -7,9 +7,10 @@ import { parseGrep } from './remote-native'
 
 const searchText = vi.fn<(root: string, query: string, opts?: object) => Promise<SearchResult>>()
 const requestOpenFile = vi.fn()
+const sessionFs = vi.fn((..._a: unknown[]) => ({ searchText }))
 vi.mock('./remote-native', async orig => ({
   ...(await orig()),
-  sessionFs: () => ({ searchText }),
+  sessionFs: (...a: unknown[]) => sessionFs(...a),
 }))
 vi.mock('./open-file-bus', () => ({ requestOpenFile: (...a: unknown[]) => requestOpenFile(...a) }))
 vi.mock('../../components/FileIcon', () => ({ FileIcon: () => null }))
@@ -42,6 +43,8 @@ describe('SearchPanel', () => {
     render(<SearchPanel agent={agent()} />)
     await search('needle')
     expect(searchText).toHaveBeenCalledWith('/repo', 'needle', { regex: false, caseSensitive: false, wholeWord: false })
+    // scoped to the session folder, like the Files panel
+    expect(sessionFs).toHaveBeenCalledWith(undefined, expect.stringMatching(/^s\d+$/), '/repo')
     expect(screen.getByRole('status').textContent).toBe('3 results in 2 files')
     expect(screen.getAllByRole('treeitem').map(t => t.getAttribute('aria-label'))).toEqual(['src/a.ts', 'README.md'])
     const marks = document.querySelectorAll('mark')
