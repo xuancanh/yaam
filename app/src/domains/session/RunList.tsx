@@ -59,7 +59,8 @@ export function RunTicker({ id, onOpen }: { id: string; onOpen: () => void }) {
       title={`${RUN_STATUS[run.status].label}${live && step ? ' · ' + step : ''}\n${run.ask || 'Prompt not captured'}${run.result ? '\n\n' + plain(run.result).slice(0, 400) : ''}\n\nClick for all tasks`}
       onClick={e => { e.stopPropagation(); onOpen() }}
       style={{
-        flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 7, margin: '0 6px', padding: '4px 8px',
+        // a narrow pane squeezes it to the dot: clip rather than spill the time over the header icons
+        flex: 1, minWidth: 0, overflow: 'hidden', display: 'flex', alignItems: 'center', gap: 7, margin: '0 6px', padding: '4px 8px',
         background: 'transparent', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 11.5, textAlign: 'left',
       }}
     >

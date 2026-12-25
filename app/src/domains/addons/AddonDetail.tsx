@@ -126,7 +126,7 @@ export function AddonDetail({ a, inTab }: { a: Addon; inTab?: boolean }) {
         <button className="deny-btn" style={{ flex: 'none', padding: '8px 16px' }} onClick={() => { void confirmAction({ title: `Uninstall addon “${a.name.slice(0, 40)}”?`, detail: 'Removes the addon, its tools, hooks, and stored data. Reinstalling starts fresh.', confirmLabel: 'Uninstall' }).then(ok => { if (ok) removeAddon(a.id) }) }}>Uninstall</button>
       </div>
       <div style={{ fontSize: 11, color: 'var(--dim)', lineHeight: 1.5, marginTop: 18 }}>
-        ⚠ Tools, hooks, and agents run with app privileges (bounded by the granted scopes above). Views stay sandboxed.
+        ⚠ Views, tools and hooks run in network-denied sandboxes. Tools, hooks and the agent can act only through the scopes granted above.
       </div>
     </div>
   )

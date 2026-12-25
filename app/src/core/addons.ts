@@ -1,7 +1,8 @@
 // Addon runtime: package validation, the API surface exposed to addon code,
-// and execution of addon tools / hooks. Addons are data (a JSON package) —
-// views render in a sandboxed iframe; tool handlers and hooks are JS run in
-// the app context against this curated API, so only install trusted packages.
+// and execution of addon tools / hooks. Addons are data (a package): views
+// render in a sandboxed iframe, and tool handlers and hooks run in an
+// opaque-origin, network-denied frame that reaches the app only through this
+// curated, permission-checked API.
 import type { Addon, AddonHookName, AddonPermission, AddonTool, AppState } from './types'
 import { parseContributes } from './addon-contributes'
 import { cronValidationError } from '../shared/cron-validation'
