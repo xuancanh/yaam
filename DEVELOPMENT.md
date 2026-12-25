@@ -8,13 +8,14 @@ Current implementation architecture is documented under [docs/](docs/README.md):
 - [Backend domains](docs/backend-domains.md)
 - [Security model](docs/security.md)
 - [Current implementation design](docs/design-runtime-2026-07.md)
+- [Agents driving YAAM](docs/agent-api.md)
 - [Addon authoring](docs/addons.md)
 
 ## Prerequisites
 
-YAAM requires Node.js 20+, Rust through `rustup`, and Tauri's platform
-prerequisites. On macOS, install Xcode command-line tools. Run application
-commands from `app/` and ensure Cargo is on `PATH`.
+YAAM requires Node.js 20.19+ or 22.12+ (Vite 8's floor), Rust through `rustup`,
+and Tauri's platform prerequisites. On macOS, install Xcode command-line tools.
+Run application commands from `app/` and ensure Cargo is on `PATH`.
 
 ```sh
 cd app
@@ -30,7 +31,7 @@ solution-style; bare `tsc --noEmit` does not check the application.
 ```sh
 cd app
 npx tsc --noEmit -p tsconfig.app.json
-npm test
+npm test                      # or: npx vitest run <path> for one file
 npm run lint
 (cd src-tauri && cargo check)
 (cd src-tauri && cargo test --lib)
@@ -40,11 +41,17 @@ Additional gates:
 
 ```sh
 npm run build          # production frontend
+npm run build:mobile   # phone companion bundle (after src/mobile or shared edits)
 npm run tauri build    # desktop bundles
 ```
 
-The known `only-export-components` warnings in shared UI/component-helper files
-are non-fatal.
+`npm run lint` exits 0 with known warnings (mostly `only-export-components`
+in files that export a component and helpers, plus a few `exhaustive-deps` and
+one `no-control-regex`). Don't add new ones.
+
+`build:mobile` writes `src-tauri/src/domains/remote-app.html` and
+`src-tauri/src/domains/remote-dist/assets/`; the Rust server embeds both at
+compile time, so commit them with the mobile change.
 
 ## Current architecture in one page
 
@@ -61,25 +68,38 @@ The runtime composes four subsystems:
 
 State is data-only in Zustand. UI components use narrow selectors; domain
 actions are plain factories composed by the app layer. Rust owns privileged OS
-capabilities and exposes Tauri commands through `core/native.ts`.
+capabilities and exposes Tauri commands through the adapters in
+`infrastructure/native/` (re-exported by the `core/native.ts` barrel).
 
 ## Repository map
 
 ```text
 app/src/
-  app/                    runtime composition, actions, global effects
-  core/                   shared types/store/ports/native/terminals/MCP/addons
+  app/                    runtime composition, actions, command registry, global effects
+  core/                   shared types/store/ports/terminals/MCP/addons/agent adapters
   domains/                activity, session, board, master, chat, schedules,
-                          addons, settings, workspace, shell
-  infrastructure/         persistence schema, hydration, subscriptions, runtime
-  llm/client.ts           providers, credentials, protocol and streaming adapters
-  shared/                 ids, zip and file-text helpers
+                          addons, settings, workspace, shell, remote
+  infrastructure/         persistence (schema, hydration, subscriptions, runtime)
+                          and native (Tauri command adapters)
+  llm/                    providers, credentials, protocol and streaming adapters
+  mobile/                 phone companion app (second Vite build)
+  shared/                 ids, office/file-text, file preview, git-repo helpers
   store.tsx               provider lifecycle glue
 
 app/src-tauri/src/
+  main.rs                 helper-mode dispatch (detached/ACP hosts, `yaam` CLI)
   lib.rs                  Tauri state and command registration
-  domains/                session, fs, git, state, MCP, search, Bedrock, secrets
+  domains/                session, detach, acp (GUI threads), thread history,
+                          fs, git, github, worktree, sandbox, state, MCP, search,
+                          Bedrock, secrets, hooks/cli/osc/transcript/opencode
+                          (sensing), remote (phone server), watch, open,
+                          preview, icons, power
   setup.rs, util.rs       platform setup and shared helpers
+
+registry/                 seed addon registry, durable-agent profiles,
+                          detection rules
+sdk/, toolkit/            addon SDK and build tools; vanilla addon kit
+scripts/                  addon build/pack/validate, release.sh
 ```
 
 ## State and side-effect rules
@@ -103,8 +123,10 @@ app/src-tauri/src/
 Main state and sessions have separate selectors and writers. Adding durable
 data requires:
 
-1. Update `PersistedState` and `AppState` in `core/types.ts`.
-2. Seed a default in `core/data.ts`.
+1. Update `PersistedState` in `core/entities.ts` and the owning domain's slice
+   in `domains/<domain>/slice.ts` (composed into `AppState` by `core/types.ts`).
+2. Seed a default in that slice's `fresh…Slice()`, which `core/data.ts`
+   `seedState()` spreads.
 3. Hydrate defensively in `infrastructure/persistence/hydrate.ts`.
 4. Add it to `selectMainState` or `selectSession`.
 5. Add its reference to the correct change detector in
@@ -151,6 +173,28 @@ Important invariants:
 - shell and stdio MCP execution is user-authority code, not sandboxed code;
 - Tauri commands validate sizes, paths, names, and timeouts at the privileged
   boundary.
+
+## Releases
+
+Bump the version in `app/package.json`, `app/package-lock.json`,
+`app/src-tauri/Cargo.toml`, `app/src-tauri/Cargo.lock`, and
+`app/src-tauri/tauri.conf.json` (the script does not), then run `scripts/release.sh` from your own terminal (the DMG's Finder layout
+needs Automation permission). The script:
+
+1. reads the version from `tauri.conf.json` and refuses if tag `v<version>`
+   already exists;
+2. loads the updater signing key from `TAURI_SIGNING_PRIVATE_KEY` or
+   `~/.tauri/yaam.key`;
+3. runs `npm run build:mobile`, then `npm run tauri build`. If Finder
+   scripting is denied after the app bundle was built (or `SKIP_DMG_LAYOUT=1`
+   is set), it rebuilds the app bundle only and makes a plain-layout DMG;
+4. checks the `.app.tar.gz`, its `.sig`, and the DMG exist, and writes
+   `latest.json` for the updater (version, date, `darwin-aarch64` signature and
+   download URL);
+5. tags and pushes `v<version>` and creates a GitHub release with `gh`
+   (generated notes) carrying the DMG, the updater archive, and `latest.json`.
+
+It needs an authenticated `gh` CLI. Builds are ad-hoc signed and not notarized.
 
 ## Documentation changes
 

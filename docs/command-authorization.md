@@ -3,11 +3,13 @@
 ## Purpose and status
 
 The application command layer is the shared use-case boundary for actions that
-can be requested by the UI, Master, task watchers, chat agents, or addons. It
-is implemented under `app/src/app/commands/` and is deliberately separate from
-the Rust IPC boundary. The registry is active, but migration is incomplete:
-session send/stop, board, and schedule commands use it, while many older Master,
-watcher, chat, and addon paths still use their domain-specific gates.
+can be requested by the UI, Master, task watchers, chat agents, addons, or
+agent sessions. It is implemented under `app/src/app/commands/` and is
+deliberately separate from the Rust IPC boundary. The registry is active, but
+migration is incomplete: session, board, and schedule commands use it from the
+UI, addons, Master (session commands only), and agent sessions (board commands
+only), while watcher and chat tools and Master's board and schedule tools still
+use their domain-specific gates.
 
 ## Actors and capabilities
 
@@ -20,16 +22,19 @@ Every invocation carries one explicit actor:
 | `watcher` | `watcher:<taskId>` | task-scoped watcher tools and acceptance workflow |
 | `chat` | `chat:<sessionId>` | chat Ask/Auto mode and remembered tool approvals |
 | `addon` | `addon:<addonId>` | the addon's granted permission scopes |
+| `session` | `session:<sessionId>` | an agent session using the local API (`yaam` CLI or manager MCP); the "Sessions can coordinate each other" setting and the open-workspace check apply upstream |
 
 Capabilities are the same `AddonPermission` vocabulary used by the addon API:
 `sessions:send`, `sessions:launch`, `tasks`, `schedules`, `agent`,
 `master:prompt`, `ui`, `storage`, `http`, `secrets`, and `exec` (plus
 `state:read`). A command declares exactly one required capability.
 
-The default policy allows trusted orchestration actors at this layer and checks
-the addon's live grants for addon actors. This is intentional layering: Master
-tool policy, chat Ask mode, task-specific watcher rules, and UI confirmation
-remain stricter gates where those workflows are defined.
+The default policy allows the user, Master, watcher, chat and session actors at
+this layer and checks the enabled addon's live grants for addon actors (a
+disabled addon has none). It never returns `ask`; that path exists for custom
+policies. This is intentional layering: Master tool policy, chat Ask mode,
+task-specific watcher rules, the coordination setting for sessions, and UI
+confirmation remain stricter gates where those workflows are defined.
 
 ## Command lifecycle
 
@@ -47,9 +52,10 @@ definition contains:
 
 Execution is ordered and side-effect-safe:
 
-1. Look up the name; unknown names fail as `CommandDenied`.
+1. Look up the name; unknown names fail as `CommandDenied` without an audit
+   entry.
 2. Validate the input. Validation runs before authorization so malformed input
-   never reaches a policy or handler.
+   never reaches a policy or handler; a validation error is thrown as is.
 3. Ask the policy for `allow`, `ask`, or `deny`.
 4. For `ask`, consume a matching one-shot approval from the caller's approval
    set. The key is `<actor identity>/<command>`; approvals cannot be reused by
@@ -65,24 +71,31 @@ partial operation.
 
 The registry keeps a bounded in-memory ring of the newest 200 entries. Each
 entry records command name, actor, decision (`allow`, `ask-approved`, or
-`deny`), timestamp, and an optional denial reason. A caller may provide an
-`onAudit` sink for activity/logging; the ring itself is runtime-only and is not
-persisted as product history.
+`deny`), timestamp, and an optional denial reason. An optional `onAudit` sink
+receives every entry too; `conductor-runtime.ts` forwards them to telemetry
+(denials as warnings). The ring is runtime-only and is not persisted as product
+history.
 
-Denied and unknown commands are recorded. A missing approval is recorded as a
-denial with `awaiting approval`; the handler is never called in either case.
+Policy denials are recorded. A missing approval is recorded as a denial with
+`awaiting approval`; the handler is never called in either case. Unknown
+commands and validation failures throw before a decision and are not recorded.
 
 ## Current registration map
 
-- `session-commands.ts`: `send_to_session` and `stop_session`, used by UI
-  session actions through the user actor.
-- `board-commands.ts`: task add/update/move/remove/start/restart/chat/review
-  operations under `tasks`.
-- `schedule-commands.ts`: schedule add/toggle/remove operations under
-  `schedules`.
-- App runtime composition registers these definitions and passes the registry
-  into domain action factories. Addon calls carry their addon id so the same
-  policy and audit path can distinguish package activity.
+- `session-commands.ts` (`sessions:send`): `send_to_session`, `stop_session`,
+  `answer_permission_prompt`, and `interrupt_turn`. The UI uses send and stop,
+  Master uses all four, and addons use send and stop. GUI threads are prompted,
+  stopped, and interrupted through their ACP connection; terminals get a line,
+  a kill, or Escape. A `send_to_session` from any actor but the user waits
+  while the user is typing into that session (`draft-wait.ts`).
+- `board-commands.ts` (`tasks`): `add_task`, `move_task`, and `remove_task`,
+  used by the UI, addons, and (add and move) agent sessions.
+- `schedule-commands.ts` (`schedules`): `toggle_schedule` and
+  `remove_schedule`, used by the UI and addons.
+- `conductor-runtime.ts` registers these definitions and passes the registry
+  into domain action factories, the addon API, Master's session verbs, and the
+  local API dispatcher. Addon calls carry their addon id and session calls
+  their session id, so the same policy and audit path can tell them apart.
 
 The registry is not a substitute for native validation. Rust still validates
 paths, identifiers, sizes, timeouts, and command-specific limits, and the

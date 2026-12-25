@@ -36,8 +36,10 @@ sessions plus a file "brain".
 - **FR-2.1** Users compose a message with free text and send it; Enter sends,
   and unsent text (draft) is **preserved** across navigation and restarts.
 - **FR-2.2** Users can **attach files** by drag-and-drop or picker; text files
-  are attached as text, images as image attachments (vision). Attachment
-  descriptors persist with the turn.
+  are attached as text, Office documents and PDFs as extracted text, and images
+  as image attachments (vision). Other binary files are referenced by path, not
+  inlined. If the model rejects image input, the turn is retried once with
+  images omitted. Attachment descriptors persist with the turn.
 - **FR-2.3** `@`-mentions: typing `@` lists files in the working folder ranked
   (basename-prefix, then basename-substring, then path-substring); picking one
   attaches it like a dropped file.
@@ -54,7 +56,8 @@ sessions plus a file "brain".
 ## 3. The turn loop & tools
 
 - **FR-3.1** A turn runs a **provider-neutral streaming LLM loop** supporting up
-  to **24 tool rounds** per turn.
+  to **24 tool rounds** per turn. Transient provider errors (429, 5xx) get one
+  bounded retry with backoff.
 - **FR-3.2** The loop streams the **answer** and **thinking** channels
   separately; thinking is shown distinctly and excluded from provider history
   reconstruction.
@@ -62,6 +65,10 @@ sessions plus a file "brain".
   - local **file / navigation / edit / exec** tools;
   - **web** and raw **HTTP** tools;
   - **board, schedule, and skill** tools;
+  - macOS app control via **AppleScript**;
+  - **workspace memory** tools (save a fact, search shared memory);
+  - a **capability request** tool that files a board task and notification
+    for the user to review and grants nothing by itself;
   - tools discovered from **enabled MCP** sessions;
   - **local and registry skills**.
 - **FR-3.4** Tool calls with **truncated / malformed arguments are refused**
@@ -81,7 +88,8 @@ sessions plus a file "brain".
 - **FR-4.3** For a paused tool the user can: **allow once**, **allow always**
   (remember the exact tool+preview for this chat), **allow the whole tool**
   ("always allow tool"), or **deny**.
-- **FR-4.4** In **Auto** mode, tools run without prompting.
+- **FR-4.4** In **Auto** mode, tools run without prompting, except
+  self-modification (`update_my_profile`), which always asks.
 - **FR-4.5** Remembered approvals are scoped to the chat and persisted;
   self-modification tools are never eligible for blanket "always allow tool".
 
@@ -123,8 +131,9 @@ sessions plus a file "brain".
   unlimited), configurable per chat.
 - **FR-7.2** Turns older than the recent provider window feed a **bounded
   extractive context summary** (no extra LLM call) to preserve continuity.
-- **FR-7.3** **Compaction**: at a configurable provider-input threshold or on
-  `/compact`, an LLM replaces private provider history with a structured
+- **FR-7.3** **Compaction**: when the actual context size (the last round's
+  provider input, default **80k** tokens, `0` disables) reaches a configurable
+  threshold, or on `/compact`, an LLM replaces private provider history with a structured
   summary; the session persists the summary and a **visible-message cutoff**.
 - **FR-7.4** After restart, provider history is rebuilt from the summary plus
   only messages newer than the cutoff; the **visible transcript is unchanged**.
@@ -135,8 +144,9 @@ sessions plus a file "brain".
 
 - **FR-8.1** Visible transcripts are persisted; **tool and thinking messages are
   excluded** when reconstructing provider history after restart.
-- **FR-8.2** Chat transcript changes debounce a **full rebuild of the in-memory
-  search index**, making conversations searchable.
+- **FR-8.2** Chat transcript changes debounce a sync of the **embedded
+  full-text search index**: a full reindex on first sync, then incremental
+  upserts and removals, making conversations searchable.
 - **FR-8.3** Chat runtime state is keyed by chat id and **cancellable** via the
   abort registry; disposing a chat tears down its runtime cleanly.
 
@@ -146,7 +156,9 @@ sessions plus a file "brain".
   model, a pickable model list, optional API key / base URL, and an optional
   persona system prompt; types can be enabled/disabled.
 - **FR-9.2** Supported providers include Anthropic, OpenAI, DeepSeek, Kimi,
-  Gemini, GLM, Bedrock, a custom endpoint, and Anthropic-compatible endpoints.
+  Gemini, GLM, Bedrock, a keyless local server (Ollama, LM Studio,
+  llama-server), a custom OpenAI-compatible endpoint, and Anthropic-compatible
+  endpoints.
 - **FR-9.3** A type with no API key **shares the Master Brain credentials** when
   the provider matches.
 - **FR-9.4** Per session, users can change the **agent type, model, and
@@ -172,8 +184,9 @@ sessions plus a file "brain".
   `JOURNAL.md`, and user/agent-maintained files under `knowledge/`.
   Conversations load **bounded tails** of the brain into the system prompt and
   expose **ranked home-folder search**.
-- **FR-11.4** Completed work can be **distilled** into serialized, size-bounded
-  appends to the brain. A git-backed brain **auto-commits only the brain paths**.
+- **FR-11.4** Conversations are **distilled** in the background (once enough
+  new messages accumulate) into serialized, size-bounded journal and lesson
+  appends. A git-backed brain **auto-commits only the brain paths**.
 - **FR-11.5** A durable agent owns a **markdown home dashboard** and up to **12
   self-built HTML mini apps**; mini apps execute **only when opened**, inside an
   **opaque-origin, network-denied iframe**.
@@ -190,6 +203,8 @@ sessions plus a file "brain".
 
 - **FR-12.1** Each workspace has editable **durable chat memory** (a Memory
   editor); its text is injected as shared context for that workspace's chats.
+- **FR-12.2** Chat agents can append stable facts to that memory themselves;
+  durable agents without a home folder also store reflected lessons there.
 
 ## 13. Security & sandboxing (constraints)
 

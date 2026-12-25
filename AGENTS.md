@@ -6,11 +6,13 @@ alone won't tell you quickly.
 
 ## What YAAM is
 
-**YAAM — Yet Another Agent Manager.** A Tauri 2 + React 19 + TypeScript desktop
-app for orchestrating multiple **live coding-agent CLI sessions** (Claude Code,
-Codex, Aider, Gemini CLI, or any shell). It spawns real PTYs, renders them with
-xterm.js, and puts an LLM "Master" orchestrator between the user and those
-sessions. It is a real product, not a demo — there is no simulation layer left.
+**YAAM (Yet Another Agent Manager).** A Tauri 2 + React 19 + TypeScript desktop
+app for orchestrating multiple **live coding-agent sessions** (Claude Code,
+Codex, OpenCode, Gemini CLI, Kiro, or any shell). Terminal sessions are real
+PTYs rendered with xterm.js; GUI threads talk to the agent over ACP or the
+Codex app-server and render as a chat pane (`docs/desktop-coding.md`). An LLM
+"Master" orchestrator sits between the user and those sessions. It is a real
+product, not a demo; there is no simulation layer left.
 
 Three roles communicate: **user ↔ Master (LLM) ↔ agent sessions (CLI processes)**.
 Each session also has its own lightweight **monitor LLM** that watches output and
@@ -21,55 +23,76 @@ only escalates digests to Master, so Master isn't spammed by raw terminal noise.
 ```
 app/                     Tauri app (the whole product)
   src/                   React frontend. Root holds only the app hub; everything else is grouped.
-    App.tsx main.tsx     composition root + entry
-    store.tsx            32-line provider: AppRuntime lifecycle + stable ActionsCtx
-    app/                 non-React application runtime, subsystem wiring, action composition
-    infrastructure/      persistence schema, hydration, subscriptions, save/close runtime
+    App.tsx main.tsx     composition root (mounts the shell + the active domain view) + entry
+    store.tsx            small provider: AppRuntime lifecycle + stable ActionsCtx
+    app/                 non-React application runtime, subsystem wiring, action composition,
+                         commands/ (actor-aware command registry + policy)
+    infrastructure/      persistence/ (schema, hydration, subscriptions, save/close runtime)
+                         and native/ (one Tauri adapter per backend capability)
     master.ts monitor.ts compatibility barrels (llm/client + domains/master/*)
     store/               store internals: hooks (useConductor/useConductorSelector/useActions),
                          state-helpers, secrets (keychain redaction), + tests
     llm/client.ts        shared LLM core: provider defs + protocol adapters + SSE streaming
-    components/          shared UI primitives only: ui.tsx, Markdown.tsx, Confirm.tsx (imperative delete-confirmation dialog)
-    shared/              dependency-free helpers: zip/filetext (office & PDF extraction), git-repos (multi-repo cwd detection), id
+    components/          shared UI primitives only: ui.tsx, Markdown.tsx, Confirm.tsx (imperative
+                         delete-confirmation dialog), ContextMenu.tsx, HistoryList.tsx, ...
+    shared/              dependency-light helpers: zip/filetext/office-render (office & PDF),
+                         file-preview, git-repos (multi-repo cwd detection), id
+    mobile/              phone companion app (separate Vite build, embedded by the Rust server)
     core/                shared foundation used across domains:
       store.ts           Zustand store (useAppStore) + dispatch
-      types.ts data.ts context.ts ports.ts       types, seed/catalogs, ActionsCtx, runtime ports
-      native.ts mcp.ts terminals.ts               Tauri bridge, MCP client, xterm registry
+      types.ts entities.ts   AppState (composed from domains/*/slice.ts) + entity/persisted types
+      data.ts context.ts ports.ts                 seed/catalogs, ActionsCtx, runtime ports
+      native.ts mcp.ts terminals.ts               native barrel, MCP client, xterm registry
+      agent-adapters.ts                           per-CLI flags, session-id capture, hook/MCP wiring
       addons.ts highlight.ts skills.ts usage.ts   addon contract, highlighter, skills, usage est.
-    domains/             feature domains — each owns its view, components, logic (runner), actions:
-      session/           terminal-session UI: Workspace, Pane, TerminalPane, FilesPane, GitPanel
-                         (Fork-style git workbench: staging/commit/AI messages, shared by the
-                         review drawer + task drawer), NewSessionDialog (worktree isolation +
-                         OS write-sandbox toggles; sandbox wrap helpers in sandbox.ts)
+    domains/             feature domains; each owns its view, components, logic (runner), actions:
+      session/           terminal sessions + GUI threads: Workspace, Pane (panels: Files, Search,
+                         Changes, Shell, Preview, Activity, Subagents, Watcher, Prompts, addon;
+                         docked or in a side rail), TerminalPane, GuiPane, GitPanel (git workbench
+                         shared by the review drawer + task drawer), run ledger (runs.ts,
+                         run-tracker.ts), progress, NewSessionDialog (worktree + OS sandbox)
       chat/              ChatView, ChatPane, runner, agent (in-app chat agents: slash skills,
                          attachments/vision, ask-mode approvals, durable workspace memory)
       board/             Board + TaskSpecForm + ReviewPanel (review queue: diff/approve-merge/
-                         request-changes), watcher-runner + watcher, task-state (kanban; delete
-                         archives — hard delete only from the Archived viewer)
-      master/            Sidebar, runner + monitor-runner, master/tools/prompt/monitor harnesses
-      addons/            AddonsView/AddonView/AddonSource, addon-api, addon-agent/editor/gen
+                         request-changes), RunControl (Work Sidebar), watcher-runner + watcher,
+                         task-state (kanban; delete archives, hard delete only from Archived)
+      master/            Sidebar + MasterChat + MissionControl, runner + monitor-runner,
+                         master/tools/prompt/monitor harnesses
+      addons/            AddonsView/AddonView/AddonFrame, addon-api, addon-agent/editor/gen
       activity/          workspace-aware event/notification service
+      remote/            phone companion driver: snapshots, command queue, pairing, push alerts
       settings/          SettingsView, ToolsView, integrations + MCP/plugin import
       schedules/         Schedules, TemplatesView
+      workspace/         workspace switch/create/archive/delete, satellite windows
       shell/             app chrome + top-level views: TitleBar, IconRail, CommandPalette,
-                         Overview, Timeline, Drawer, SlideOver, Toast, UsageSummary
-    App.tsx              composition root (mounts the shell + the active domain view)
+                         ControlCenter, Timeline, Drawer, SlideOver, Toast, UsageSummary
   src-tauri/
-    src/                 backend domains — each module keeps its managed state,
+    src/                 backend domains; each module keeps its managed state,
                          logic, #[tauri::command] boundary, and tests together
       lib.rs             composition root: modules, managed state, invoke_handler
-      setup.rs           one-time startup (dock icon, logging); util.rs shared helpers
+      main.rs            dispatches helper modes (detached/ACP hosts, `yaam` CLI) before Tauri boots
+      setup.rs           one-time startup (CLI shim, hook listener, dock icon, logging); util.rs helpers
       domains/session.rs SessionManager PTY engine + CLI session-id detection
+      domains/detach.rs  detached PTY hosts that survive an app restart
+      domains/acp.rs, acp/, acp_host.rs   GUI threads: ACP client, Codex app-server, quit-surviving hosts
+      domains/thread_history.rs           GUI thread history files (sessions/<id>.history.jsonl)
+      domains/hooks.rs cli.rs osc.rs transcript.rs opencode.rs   structured sensing: hook/MCP/CLI
+                         listener, `yaam` CLI, OSC resume reports, transcript tails, OpenCode events
       domains/state.rs   atomic persistence: main partition + per-session files
-      domains/git.rs, domains/fs.rs   git status/diff/stage/commit; fs + timeout-bounded exec
-      domains/worktree.rs             git-worktree isolation (single- and multi-repo folders):
-                                      create/diff/merge/remove under ~/.yaam/worktrees
+      domains/git.rs, domains/fs.rs   git status/diff/stage/commit/snapshots; fs, text search,
+                                      timeout-bounded exec
+      domains/github.rs  PR status/create through the user's `gh`
+      domains/worktree.rs, worktree/  git-worktree isolation (single- and multi-repo folders):
+                                      create/diff/check/merge/remove under ~/.yaam/worktrees
       domains/sandbox.rs              OS write-sandbox wrapper for local sessions
                                       (sandbox-exec/Seatbelt on macOS, bwrap on Linux)
       domains/search.rs  tantivy full-text index over chat transcripts
       domains/mcp.rs     local stdio MCP child-process transport
       domains/bedrock.rs AWS Bedrock InvokeModel bridge + credential parsing/caching
       domains/secrets.rs OS-keychain credential storage (keyring)
+      domains/remote.rs remote_ws.rs remote_push.rs   phone companion server (axum, WS, Web Push)
+      domains/watch.rs open.rs preview.rs icons.rs power.rs   fs watch, native open, rich preview
+                                      scheme, Finder icons, keep-awake
     capabilities/default.json   Tauri ACL permissions
     tauri.conf.json      productName YAAM, identifier dev.yaam.conductor (kept for state compat)
     icons/               app icons, generated from app/app-icon.svg via `tauri icon`
@@ -79,6 +102,9 @@ registry/                seed addon registry
   src/                   EDITABLE addon sources (toolchain projects: addon.config.ts + view + TS handlers)
   packages/              GENERATED folder-format addons + packed *.yaam.json — never edit by hand
   index.json             registry index (updated by yaam-addon publish / scripts/build-addons.mjs)
+  agents/                portable durable-agent profiles (*.agent.json)
+  detection-rules.json   screen-detection rules served to installed apps (a test keeps it equal to
+                         domains/session/detection-rules.ts)
 sdk/                     addon developer toolkit (npm workspace — build with `cd sdk && npm run build`):
   addon-sdk/             @yaam/addon-sdk: typed API mirror + bridge + React bindings + testing stub + ui.css
   yaam-addon/            build tool + CLI (build/pack/publish/dev/validate)
@@ -87,6 +113,7 @@ toolkit/                 vanilla (no-build) addon kit: sdk.js + ui.css + templat
 scripts/pack-addon.mjs   folder-format addon → single-file .yaam.json (vanilla path)
 scripts/build-addons.mjs rebuild + publish every registry/src project into registry/packages
 scripts/validate-registry.mjs  registry integrity/version/scope-diff check (also runs in CI)
+scripts/release.sh       build, sign, and publish a release with OTA updater artifacts (see DEVELOPMENT.md)
 design/                  original HTML design mockups (historical reference)
 ```
 
@@ -103,14 +130,21 @@ Run everything from `app/`. Cargo must be on PATH (`export PATH="$HOME/.cargo/bi
 - `npx tsc --noEmit -p tsconfig.app.json` — typecheck the frontend. **Always run
   before committing.** (A bare `npx tsc --noEmit` silently checks NOTHING — the
   root tsconfig is a solution-style config with `files: []`.)
-- `npm run lint` — oxlint. Three pre-existing `only-export-components` warnings in
-  `ui.tsx` and files that export both a component and helpers are expected/benign.
-- `npm test` — run the full frontend Vitest suite once (`vitest run`).
-- `npm run build` — production frontend build (`tsc -b && vite build`).
+- `npm run lint`: oxlint. It exits 0 with pre-existing warnings, mostly
+  `only-export-components` in files that export both a component and helpers,
+  plus a few `exhaustive-deps` and one `no-control-regex`. Don't add new ones.
+- `npm test`: run the full frontend Vitest suite once (`vitest run`);
+  `npx vitest run <path>` runs one file.
+- `npm run build`: production frontend build (`tsc -b && vite build`).
+- `npm run build:mobile`: rebuild the phone companion bundle into
+  `src-tauri/src/domains/remote-app.html` + `remote-dist/assets` (both
+  committed). Run it after editing `src/mobile/` or shared code it imports.
 - `(cd src-tauri && cargo check)` — typecheck Rust. `cargo test --lib` runs the
   colocated backend domain tests.
-- `npm run tauri build` — release bundle (.app + .dmg). Ad-hoc signed
-  (`signingIdentity: "-"`); no notarization.
+- `npm run tauri build`: release bundle (.app + .dmg). Ad-hoc signed
+  (`signingIdentity: "-"`); no notarization. `createUpdaterArtifacts` is on, so
+  the OTA archive is signed with `TAURI_SIGNING_PRIVATE_KEY`; real releases go
+  through `scripts/release.sh`.
 
 Whole gate before a commit: `npx tsc --noEmit -p tsconfig.app.json && npm run lint && (cd src-tauri && cargo check)`.
 
@@ -145,8 +179,11 @@ drive debounced writers. Tauri close is vetoed while an awaited, 3s-bounded
 flush completes; `beforeunload` is only a browser fallback. Rust writes are
 atomic (temp + fsync + rename + `.bak`) and hydration recovers from the backup.
 When you add a new persisted top-level field, you MUST:
-1. add it to `PersistedState` and `AppState` in `types.ts`,
-2. seed it in `data.ts` `seedState()`,
+1. add it to `PersistedState` (`core/entities.ts`) and to the owning domain's
+   slice interface (`domains/<domain>/slice.ts`, composed into `AppState` in
+   `core/types.ts`),
+2. seed it in that slice's `fresh<Domain>Slice()` (spread by `core/data.ts`
+   `seedState()`),
 3. hydrate it defensively: `field: p.field ?? s.field ?? <empty>`,
 4. add it to the matching selector — `selectMainState` for a normal durable
    field or `selectSession` if it lives on an agent,
@@ -228,9 +265,17 @@ Tauri http plugin to dodge CORS.
 
 ## Settle / detection pipeline (subtle — don't casually change)
 
+Structured sources win where a session has them: lifecycle hooks (Claude,
+Kiro), the OpenCode event bus, ACP/Codex events for GUI threads, and agent
+reports (OSC 7501, `yaam`/MCP `report_status`); `signal-sources.ts` tracks that
+coverage and the screen heuristics stand down for covered sessions. See
+`docs/agent-api.md`. For everything else:
+
 Terminals, especially full-screen TUIs, redraw constantly and emit no newlines.
 Detection is driven by a **raw-activity settle timer** (~3s of quiet), then a
-screen scan of the xterm buffer (`readScreen`), not by line streaming. Key rules:
+screen scan of the xterm buffer (`readScreen`), not by line streaming. Screen
+rules are data (`domains/session/detection-rules.ts`, updatable from
+`registry/detection-rules.json`). Key rules:
 
 - Alternate-screen (TUI) sessions are exempt from the plain prompt heuristic;
   scroll/arrow/mouse CSI sequences don't count as user input (they used to spam
@@ -239,13 +284,18 @@ screen scan of the xterm buffer (`readScreen`), not by line streaming. Key rules
   `TUI_PROMPT_RE` / option extraction, with dedupe.
 - "Finished responding" is deterministic: on settle, if the session isn't the
   one being actively watched, set `attention` + notify — not gated on the LLM.
+- `Agent.ignoreNeeds` (Ignore needs action) makes `setNeedsInput` raise nothing
+  for that session (a GUI thread still shows Waiting), and settle skips its
+  Master/monitor prompt notes; only a task watcher still hears the prompt.
 
 ## Sessions, resume, ephemeral
 
-- CLI session-id capture (for resume) is by **file birthtime**, not mtime: watch
-  `~/.claude/projects/<encoded-cwd>/<uuid>.jsonl` (claude) or `~/.codex/sessions`
-  (codex) for the newest file created after spawn. mtime is unreliable because a
-  concurrent conversation can touch an older file. See `detect_cli_session`.
+- CLI session ids (for resume): Claude and Gemini get an id minted at launch
+  (`--session-id`); Claude's `/clear` and `/resume` are followed through the
+  `SessionStart` hook. Codex, OpenCode, and omp ids are captured by **file
+  birthtime**, not mtime, from their session stores (newest file created after
+  spawn; mtime is unreliable because a concurrent conversation can touch an
+  older file). See `detect_cli_session`.
 - **Ephemeral agents** (`Agent.ephemeral`, from templates in `-p`/`exec` mode):
   a clean process exit is task *completion*, not an anomaly — it's logged/notified
   as "completed", the monitor summarizes the final screen, and `autoArchive`
@@ -255,8 +305,9 @@ screen scan of the xterm buffer (`readScreen`), not by line streaming. Key rules
 
 - `AgentTemplate` (types.ts): mode `ephemeral | interactive`, prompt (`{task}`
   placeholder), system prompt, model, approval (`safe|edits|full`), cwd, extra
-  args, autoArchive. `buildTemplateCommand()` in `domains/schedules/template-command.ts` maps these to
-  real CLI flags — claude: `-p`, `--model`, `--append-system-prompt`,
+  args, autoArchive. `buildTemplateCommand()` in `domains/schedules/template-command.ts`
+  composes the prompt; the per-CLI flags live in `core/agent-adapters.ts`.
+  claude: `-p`, `--model`, `--append-system-prompt`,
   `--permission-mode acceptEdits`, `--dangerously-skip-permissions`; codex:
   `exec --skip-git-repo-check`, `-m`, `--sandbox read-only`,
   `--sandbox workspace-write`, `--dangerously-bypass-approvals-and-sandbox`.
@@ -309,7 +360,7 @@ evaluate package code in the main webview.
 
 When extending the addon API surface: add to `AddonApi` → implement in
 `makeAddonApiRaw` → map in `METHOD_PERMISSION`/`ALL_PERMISSIONS` → whitelist in
-`ADDON_RPC_METHODS` → update the LLM-facing docs in `master-tools.ts`
+`ADDON_RPC_METHODS` → update the LLM-facing docs in `domains/master/tools.ts`
 (create_addon), `addon-editor.ts`, AND `addon-gen.ts` → mirror it in the SDK
 (`sdk/addon-sdk/src/types.ts` + `permissions.ts`). The mirror is gate-enforced:
 `app/src/core/addon-sdk-compat.ts` fails the app typecheck and the SDK's

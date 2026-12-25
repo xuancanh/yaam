@@ -49,14 +49,21 @@ cleanup disposes it.
 `app/commands/` contains an actor-aware command registry, capability policy,
 audit ring, validation hook, and one-shot approval mechanism. It defines actors
 for user, Master, watcher, chat, and addon callers. `createAppRuntime` constructs
-the registry and registers the first vertical use case: `send_to_session`.
-The UI session action executes that command as the user actor. Addon
-`sendToSession` calls execute it as an addon actor carrying the package id,
-after the normal addon permission wrapper has allowed `sessions:send`.
+the registry, sends its audit entries to telemetry, and registers three groups:
 
-Migration is partial. Master, watcher, chat, and other addon operations still
-largely use their existing domain adapters and policy gates. Do not assume every
-action is centrally audited or authorized by the registry yet.
+- session (`session-commands.ts`): `send_to_session`, `answer_permission_prompt`,
+  `interrupt_turn`, `stop_session`;
+- board (`board-commands.ts`): `add_task`, `move_task`, `remove_task`;
+- schedules (`schedule-commands.ts`): `toggle_schedule`, `remove_schedule`.
+
+UI session and board actions execute them as the user actor, Master's session
+verbs as the Master actor, and addon API calls as an addon actor carrying the
+package id (addon actors are gated by their granted capabilities). See
+[Command authorization](command-authorization.md).
+
+Migration is partial. Watcher, chat, and other operations still largely use
+their existing domain adapters and policy gates. Do not assume every action is
+centrally audited or authorized by the registry yet.
 
 ## Shared foundation (`core/`, `store/`, `shared/`, `llm/`)
 
@@ -81,9 +88,11 @@ action is centrally audited or authorized by the registry yet.
 
 ### Native and terminal adapters
 
-- `core/native.ts` is the TypeScript/Tauri boundary. It maps camel-case frontend
-  types to Rust commands/events and provides browser-preview fallbacks where
-  meaningful.
+- `infrastructure/native/*` is the TypeScript/Tauri boundary, one adapter per
+  capability (session, filesystem, git, acp, hooks, transcript, remote, and so
+  on). Adapters map camel-case frontend types to Rust commands/events and
+  provide browser-preview fallbacks where meaningful; `core/native.ts` is a
+  compatibility barrel that re-exports most of them.
 - `core/terminals.ts` owns the module-level xterm registry, the single native
   output listener, per-session streaming UTF-8 decoders, ANSI-stripped line
   extraction, terminal sizing, repaint, and disposal.
@@ -101,7 +110,13 @@ The domain loops consume the common `ApiMessage`, `ApiContentBlock`,
 
 - `shared/id.ts` generates client-side entity ids.
 - `shared/zip.ts` and `shared/filetext.ts` parse attached zip-based office files
-  and extract display/prompt text.
+  and extract display/prompt text; `shared/office-render.ts` renders docx and
+  workbooks richly for the viewer, and `shared/markdown-doc.ts` turns Markdown
+  into a sandboxed preview document.
+- `shared/file-preview.tsx` holds preview primitives shared by the desktop file
+  viewer and the phone's viewer; `shared/git-repos.ts` detects multi-repo
+  folders; `shared/visibility.ts` skips background polling while the window
+  is hidden.
 - `core/highlight.ts` provides shared source highlighting.
 - `core/usage.ts` estimates output tokens and spend from retained text.
 
@@ -117,6 +132,8 @@ Route events and notifications to the workspace that owns the affected session.
 resolves a session's workspace, `logEvent` prepends a bounded 200-item activity
 entry, and `notify` prepends a bounded 30-item notification. Background
 workspace data is updated inside `workspaceData` without switching the UI.
+`history.ts` holds the pure helpers that attach a pre-built durable activity
+event to its session and task targets.
 
 ### Tests
 
@@ -139,10 +156,10 @@ structured ACP events or the direct Codex app-server connection.
 | `start-gui-agent.ts`, `acp-events.ts`, `acp-terminal.ts` | Start or resume the provider and apply events and terminal updates to the correct connection |
 | `GuiPane.tsx`, `GuiInput.tsx`, `GuiContext.tsx`, `GuiRecovery.tsx` | Conversation, composer (`@` files, `/` commands, attachments), approvals with proposed diffs, and restart options |
 | `gui-mcp.ts` | MCP servers passed to an ACP agent at launch |
-| `app/commands/session-commands.ts` | Registered `send_to_session` use case and capability |
+| `app/commands/session-commands.ts` | Registered `send_to_session`, `answer_permission_prompt`, `interrupt_turn`, and `stop_session` use cases |
 | `ports.ts` | `SessionProcessPort` over native PTY and xterm capabilities |
 | `actions.ts` | Archive, restore, delete, resume, launch, send, and stop |
-| `prompt-actions.ts` | Approve, deny, or choose a numbered terminal prompt option |
+| `prompt-actions.ts` | Approve, deny, or choose a numbered terminal prompt option; dismiss needs action (`dismissNeeds`) or ignore it per session (`setIgnoreNeeds`) |
 | `config-actions.ts` | Per-session memory/tool toggles and permissions |
 | `layout-actions.ts` | Pane/group assignment, split ratios, maximize/minimize, focus |
 | `layout-state.ts` | Pure group creation, removal, legacy migration, and focus transitions |
@@ -151,18 +168,30 @@ structured ACP events or the direct Codex app-server connection.
 | `command.ts` | Agent type matching, env prefix, key mapping, delayed Enter send |
 | `remote-machine.ts` | Pure SSH/tmux command builders (wrap launch, kill, ssh options, connection test) for machine sessions |
 | `remote-native.ts` | `SessionFs` adapter: local native fs/git, or the same operations over SSH for a machine session |
-| `attention.ts` | Screen tails, needs-input escalation, monitor status, bounded output/usage |
+| `attention.ts` | Screen tails, needs-input escalation (skipped for `ignoreNeeds` sessions), monitor status, bounded output/usage |
 | `prompt-detection.ts` | Pure prompt/menu heuristics, numbered option extraction, and stable screen identity |
-| `use-settle.ts` | Plain settle runtime plus legacy React adapter |
+| `use-settle.ts` | Plain settle runtime plus legacy React adapter; finished/attention notifications with plan progress |
 | `session-work-status.ts` | Shared task/current-action/next-action precedence for tabs and the Sidebar rail |
 | `SessionHoverPreview.tsx` | Delayed tab/Sidebar hover card with the synthesized brief plus a bounded live terminal evidence panel |
 | `exit.ts` | Pure stopped/failed/completed/exited classification |
 | `exit-handler.ts` | Effectful process-exit coordinator and native subscription |
 | `FilesPane.tsx`, `FileTree.tsx` | File explorer, quick open, git gutter, source/document/media preview |
+| `SearchPanel.tsx` | Search in the session's files (literal or regex), grouped by file; a hit opens in Files at its line |
 | `GitPanel.tsx`, `ChangeList.tsx`, `DiffViewer.tsx` | `GitWorkbench` with multi-repo staging, single/all-files and last-turn diffs, inline review, AI-draftable commits |
-| `Workspace.tsx`, `Pane.tsx`, `TerminalPane.tsx` | Pane layout and terminal/chat mounting |
+| `ActivityPanel.tsx`, `activity-model.ts` | Each ask with its actions and result (Runs tab) plus the durable event log (Log tab) |
+| `ThreadRail.tsx` | GUI thread details rail: session actions (side thread, past conversations, fork), goal, plan, preview, subagents, changes, context |
+| `SubagentsPanel.tsx`, `child-sessions.ts`, `child-view.ts` | Subagents a session started; GUI child sessions/threads keep their own bounded feeds and can be opened over the thread |
+| `PreviewPanel.tsx`, `preview-state.ts`, `dev-servers.ts` | Loopback dev-server preview: announced servers first, then common dev ports that answer |
+| `runs.ts`, `run-tracker.ts`, `RunList.tsx` | Run ledger (`Agent.runs`): one record per ask, fed from GUI turns, hooks, transcripts and terminal input; header ticker and recent-run rows |
+| `session-flow.ts`, `transcript-events.ts`, `hook-signals.ts` | Runtime flow timeline of prompts, tool calls and replies from CLI transcripts and lifecycle hooks |
+| `plan.ts`, `session-progress.ts`, `ProgressViews.tsx` | Plan/todo progress and reported OSC 7501 percentages for tabs, Sidebar rows and notifications |
+| `pane-panel-bus.ts` | Lets global shortcuts and the palette ask a mounted pane to show one of its panels |
+| `Workspace.tsx`, `Pane.tsx`, `TerminalPane.tsx` | Pane layout, panel docks and side rail, terminal/chat mounting |
 
-The Work view's Sidebar has explicit **Compact** and **Full** modes. Compact
+The Work view's Sidebar layout is the run list in `board/RunControl.tsx`
+(grouping in `board/run-state.ts`), switched with Tabs by `WorkModeSwitch.tsx`;
+picking a run makes it the active tab and the other way round. It has explicit
+**Compact** and **Full** modes (`settings.runListMode`). Compact
 uses two-line rows and automatically expands only rows that
 `runNeedsUserAction` classifies as actionable (prompt, monitor-requested action,
 attention, review, or failure); Full shows Task / Now / Next for every row. The
@@ -210,6 +239,17 @@ The terminal registry routes raw bytes directly to xterm and calls:
 
 Retained logs are capped at 200 entries. Cost and token usage are estimates from
 printable output characters.
+
+`Agent.ignoreNeeds` (the pane menu's or tab menu's **Ignore needs action**,
+`setIgnoreNeeds` in `prompt-actions.ts`) gates `setNeedsInput`: an ignored
+terminal session raises nothing, and an ignored GUI thread only shows Waiting
+with no escalation; `use-settle.ts` also skips its Master and monitor
+prompt notes (a task watcher still gets one). Turning it on also dismisses a pending needs flag.
+`dismissNeeds` clears one flag or attention mark, resolves its escalation card,
+and marks its notifications read. When a response settles, the notification
+title carries the plan count (`<name> finished · 3/7`) and its detail the plan
+outcome (`all 7 steps done`, `stopped at 3/7: <step>`) and the run's finished
+line.
 
 ### Tabs, Sidebar status, and hover preview
 
@@ -322,11 +362,44 @@ embedded newlines don't submit early. Builders live in `prompt-compose.ts`.
   diff, hover a line and click `+` to comment. Comments collect per session and
   folder (runtime only) and *Send N comments to agent* types them as one
   review prompt grouped by file. Enabled while the session is live.
-- **Flow** (`session-flow.ts`, `FlowPanel.tsx`): `transcript-events.ts` feeds
-  each transcript batch into a capped per-session ring of compact steps
-  (prompts, tool calls with categories and ok/error status, replies) for Claude
-  Code and Codex. The FLOW panel groups them by turn, filters failures and
-  opens read/edited files in the Files panel.
+### Pane panels and the side rail
+
+`Pane.tsx` hosts ten panels beside a session: Files, Search, Changes (git),
+Shell (quick terminal), Preview, Activity (`history`), Subagents, Watcher,
+Prompts, and an addon panel. Each panel docks `left`, `right`, `bottom`, or
+`view`; hand-picked docks are kept per session and reset when the mode changes.
+`settings.paneViews` picks the mode (Settings > Appearance > Session panels, or
+the pane's more menu): `dock` (default) places panels beside or below the
+session, while `rail` defaults every panel to `view`, an entry in `PaneRail` on
+the pane's left edge that replaces the session's content while selected (the
+agent avatar returns to the session). A panel can still be docked by hand in
+either mode. `pane-panel-bus.ts` lets shortcuts and the
+palette open a panel in the pane that hosts a session.
+
+### Runs, flow, activity, and progress
+
+- **Flow** (`session-flow.ts`): a capped, runtime-only, per-session ring of
+  compact steps (prompts, tool calls with categories and ok/error status,
+  replies). `transcript-events.ts` feeds Claude Code transcripts and Codex
+  rollouts; `hook-signals.ts` maps lifecycle-hook payloads to signals that
+  fill in for CLIs without a transcript and arrive first for those with one. A
+  step seen by both is kept once.
+- **Run ledger** (`runs.ts`, `run-tracker.ts`): `Agent.runs` keeps one
+  persisted `SessionRun` per ask (prompt, status, steps/errors, changed files,
+  result, cost), built from structured signals only, never an LLM summary. A
+  run spans one GUI protocol turn, a hook prompt-submit to Stop, or one
+  responding stretch for terminals without hooks; terminal runs take git
+  snapshots to know the files they changed. `RunList.tsx` renders the header
+  `RunTicker` and the compact `RecentRuns`/`RunBrief`/`RecentWork` rows for
+  the hover card and Control Center.
+- **Activity panel** (`ActivityPanel.tsx`, `activity-model.ts`): pairs each
+  run with its flow steps (older runs keep their summary when the runtime
+  timeline is gone) and offers the durable event log in a second tab.
+- **Progress** (`plan.ts`, `session-progress.ts`, `ProgressViews.tsx`): the
+  latest plan from a GUI thread's feed or a terminal agent's plan tool
+  (TodoWrite, `update_plan`), plus runtime-only OSC 7501 `progress=` reports,
+  drawn as a count and bar on tabs (`TabProgress`) and Sidebar rows
+  (`RowProgress`) and used in settle notifications.
 
 ### Remote machines
 
@@ -359,8 +432,10 @@ instead of the local fs watch. Templates, board tasks, and schedules all carry a
 
 Tests cover launch plans/runtime, controller effects through fake ports, action
 cleanup, prompt actions/detection, settle timing, exit classification/fan-out,
-layout behavior indirectly through state helpers, and the pure remote-machine
-builders + remote-native parsers/adapters.
+layout behavior indirectly through state helpers, the pure remote-machine
+builders + remote-native parsers/adapters, the run tracker and flow ingestion
+(hooks and transcripts), activity grouping, progress, the Search panel, and GUI
+thread events, history, and subagents.
 
 ## Board domain
 
@@ -382,6 +457,13 @@ per-task watcher agents, diff review, and scheduled task metadata.
   drawer shows the answer live.
 - `watcher-runtime.ts` owns private histories, busy state, queued notes, and
   keyed cancellation.
+- `watcher-notes.ts` tags watcher notes so routine progress collapses to the
+  newest screen while discrete events (prompts, exits, user messages) are each
+  delivered.
+- `run-state.ts` folds tasks and loose sessions into one triage-ordered list of
+  runs (Needs you first); `RunControl.tsx` renders it as the Work Sidebar.
+- `WatcherChat.tsx` is the watcher conversation and review footer shared by the
+  task drawer and Mission Control.
 - `Board.tsx` and `TaskSpecForm.tsx` implement kanban and specification UI.
   `ReviewPanel.tsx` uses the shared `DiffViewer` for unified or side-by-side
   review alongside conflict checks, approval, and feedback. The task drawer
@@ -431,8 +513,15 @@ prompt construction, tool execution, approval handling, and sidebar UI.
 - `monitor-runtime.ts` owns per-session histories, busy set, bounded note queue, and
   abort registry.
 - `actions.ts` implements composer send and Master tool approval decisions.
-- `Sidebar.tsx` renders chat, routes, escalations, build results, collapsed
-  traces, and pending Ask-first approvals.
+- `MasterChat.tsx` renders the one Master conversation (messages, routes,
+  escalations, build results, collapsed traces, pending Ask-first approvals,
+  composer); `Sidebar.tsx` docks it and `MissionControl.tsx` (the full-screen
+  deck that stages sessions needing a decision) hosts it too. `mission-bus.ts`
+  lets escalation cards stage a session without loading the deck chunk.
+- `assistant-memory.ts` holds the shared per-workspace memory files that
+  monitors, watchers, Master, and chat agents read; `harness-stats.ts` scores
+  the assistants from implicit user feedback for the Settings scorecard and a
+  per-role calibration note.
 
 ### Policy
 
@@ -485,6 +574,9 @@ Provide in-app LLM agents that operate on files and applications without a PTY.
   apps, active-workspace conversation history, and the agent's schedules.
 - `ChatPane.tsx` renders messages, attachments, files panel, tool traces,
   approval bubbles, slash menu, retry/copy/export, and stop/send controls.
+- `mentions.ts` ranks working-folder files for `@` mentions; `artifacts.ts`
+  detects renderable HTML/SVG blocks and shows them in a sandboxed,
+  network-denied iframe.
 
 ### Tools
 
@@ -558,8 +650,16 @@ webview authority.
 - `addon-gen.ts` generates and retries validation of new packages.
 - `actions.ts` covers install/export/remove, grants, RPC, registry URLs, and AI
   generation.
+- `AddonFrame.tsx` is the one sandboxed view host (rail tab, docked pane panel,
+  popup) with its own bridge; `view-csp.ts` builds its network-denying CSP.
+- `contributions.ts` runs `contributes` entry points (palette commands,
+  shortcuts, session menu items, terminal link handlers); `AddonPopup.tsx`
+  hosts a view opened by one.
+- `dev-watch.ts` polls dev-installed folders (`Addon.devPath`) and reinstalls
+  on change.
 - `AddonView.tsx` hosts sandboxed previews, source view, and customization chat.
-- `AddonsView.tsx` provides installed/registry lists and generation UI.
+- `AddonsView.tsx` provides installed/registry lists and generation UI;
+  `AddonDetail.tsx` is the per-addon settings and permissions panel.
 
 ### Isolation
 
@@ -617,7 +717,10 @@ schedules to continue.
 switches, creates, renames, archives/restores, and permanently deletes archived
 workspaces. It also moves sessions between workspaces, assigns workspace accent
 colors, opens a workspace in a satellite window, and reclaims or merges
-detached workspace state when that window closes. Switching replays queued
+detached workspace state when that window closes. `ArchivedWorkspacesView.tsx`
+lists archived workspaces to restore and is the only place one can be
+permanently deleted.
+Switching replays queued
 Master notes after loading the target slice. Deletion cancels Master, kills and
 disposes owned sessions, removes their persisted files, and removes the
 workspace data.
@@ -655,7 +758,8 @@ Own global navigation and overlays rather than feature data.
 - `Drawer.tsx` hosts agent detail and live git diff review.
 - `SlideOver.tsx` hosts memory/tool configuration.
 - `CommandPalette.tsx` offers keyboard navigation/actions.
-- `Toast.tsx` renders transient feedback.
+- `Toast.tsx` renders transient feedback; `SaveErrorBanner.tsx` stays up while
+  a persistence partition keeps failing to save.
 
 Global keyboard/error/appearance listeners live in the application layer because
 they are process-wide effects, not shell state transitions.
@@ -695,9 +799,17 @@ approval — without granting the remote any capability the desktop UI lacks.
   answer/approve/deny, and approvals) through the normal conductor actions, and
   turns pairing requests into `confirmAction` dialogs — approval mints the device
   token and persists it in settings.
+- `gui-snapshot.ts`, `gui-history.ts`, `gui-command.ts`, and `gui-link.ts`
+  carry GUI threads to the phone: bounded thread items (no thinking), paged
+  older items, phone commands (send with image attachments, steer, interrupt,
+  cancel, answer, configure, review), and opaque notification links. `push-events.ts` derives lock-screen alerts
+  with stable keys so each fires once per condition; `authorization.ts` and
+  `git-review.ts` keep phone file and git reads inside authorized session
+  folders.
 - `src/mobile/` is the phone app itself: a second Vite build target
-  (`vite.mobile.config.ts` + vite-plugin-singlefile, `npm run build:mobile`)
-  that emits one self-contained HTML file embedded by the Rust server, styled
+  (`vite.mobile.config.ts`, `npm run build:mobile`) that emits a small HTML
+  shell plus content-hashed, code-split chunks the Rust server embeds at
+  compile time (rerun it after mobile edits), styled
   in the Conductor Mobile design language (Space Grotesk headers, tinted
   avatar cards with pulsing status pills, inbox-style approvals, assistant
   chat, pill composer). `api.ts` keeps all fetches relative
@@ -753,6 +865,5 @@ debounce, close flush, and cleanup.
 
 Tests are colocated with domains. Pure functions use direct fixtures; effectful
 runtimes use fake `StatePort`, `ClockPort`, process ports, frames, and abort
-signals. The current suite includes 106 files and 634 test cases in this
-snapshot. UI behavior is covered selectively with jsdom and Testing Library;
+signals. The suite has 197 test files in this snapshot. UI behavior is covered selectively with jsdom and Testing Library;
 most coverage focuses on domain and runtime invariants.

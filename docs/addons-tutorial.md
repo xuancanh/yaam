@@ -16,7 +16,7 @@ a folder-format addon and/or a single `.yaam.json`:
 
 ## 0. Prerequisites
 
-- Node 18+ and npm.
+- Node 20.19+ or 22.12+ (what Vite 8 requires) and npm.
 - A YAAM checkout or install. Inside the yaam repo the SDK packages are used
   straight from the workspace (`file:` links); build them once:
 
@@ -32,7 +32,9 @@ node sdk/create-yaam-addon/index.mjs my-addon --name "My Addon" --icon 🧩
 cd my-addon && npm install
 ```
 
-You get a normal Vite project:
+`--template vanilla` scaffolds the no-build kit instead (`addon.yaml`,
+`view.html`, `sdk.js`, `ui.css`). The default `react-ts` template gives you a
+normal Vite project:
 
 ```
 my-addon/
@@ -97,8 +99,14 @@ export default defineAddon({
   hosts: ['api.example.com'],                     // https-only allowlist for http.request
   secrets: [{ name: 'API_TOKEN', label: 'what to paste' }],
   agent: { system: 'prompts/agent.md', on: ['onTaskMoved'] },
+  // minAppVersion: '0.11.0',                     // refuse install on older apps
+  // contributes: { panel: { title: 'Mine' } },   // panels, commands, links (needs 'ui')
 })
 ```
+
+`contributes` takes the same shape as in the YAML manifest
+([`addons.md` §4.5](addons.md)); JSON-style strings mean regex backslashes are
+escaped (`'\\.'`). `yaam-addon validate` checks the config without building.
 
 `yaam-addon build` validates this against the same rules the host applies
 (permission ids, host/secret shapes, cron syntax), lints handler sources for
@@ -131,6 +139,10 @@ function Panel() {
   const spawn = () => void guard(api.tasks.add('Triage inbox', 'backlog', { criteria: ['inbox empty'] }))
 }
 ```
+
+`useViewContext()` says where the view is shown (tab, panel or popup, with the
+session, URL or selection that opened it) and `useStateDenied()` is true while
+`state:read` is not granted.
 
 Rules the sandbox imposes (the build can't lift these):
 
@@ -177,8 +189,9 @@ The build bundles each handler (imports work at build time — shared helpers,
 small npm packages) into the sandbox's function-body form. The sandbox has no
 module system, DOM, or network: node builtins and packages with runtime
 `require` fail the build on purpose. Every `api.*` method except `getState()`
-returns a Promise — **always await**. Thrown handlers are logged and dropped;
-contain your own errors.
+returns a Promise, so **always await**. A throwing hook is logged to the
+Activity feed and dropped; a throwing tool returns `addon tool error: …` to
+Master. Contain your own errors.
 
 Hook payloads (`HookEvents` in the SDK): `onSessionExit {sessionId, name,
 code}` · `onNeedsInput {sessionId, name, question}` · `onTaskMoved {taskId,
@@ -212,11 +225,12 @@ Compiled hooks can be executed exactly like the host sandbox does:
 ```bash
 npm run build     # dist/ — installable folder (addon.json + view.html + hooks/ + tools/)
 npm run pack      # dist/ → my-addon.yaam.json — single file for URL/registry install
-yaam-addon publish dist --registry ../yaam/registry
+npx yaam-addon publish dist --registry ../registry   # path to a registry checkout
 ```
 
 `publish` packs into `registry/packages/<slug>.yaam.json`, updates
-`registry/index.json`, refuses to publish without a version bump, and prints
+`registry/index.json` (package URLs follow the existing entries, or pass
+`--url-base <raw-url-prefix>`), refuses to publish without a version bump, and prints
 the **security diff** (new permissions/hosts/secrets vs the published pack).
 It never commits — open a PR with the diff in the description; registry CI
 (`.github/workflows/registry-validate.yml`) re-validates every PR and calls

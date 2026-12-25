@@ -1,5 +1,13 @@
 # YAAM engineering audit and improvement plan (2026-07)
 
+> **Historical record.** This ledger reflects July 2026 and is not kept
+> current. Some "Next" items have since shipped (for example remote replies
+> scoped to the requesting device in `remote.rs`), and later features such as
+> the agent local API, GUI threads and the phone's WebSocket transport are not
+> covered. For the current state see
+> [security.md](security.md), [architecture.md](architecture.md) and
+> [the documentation index](README.md).
+
 This is the working ledger for the repository-wide quality goal. Assessments cover
 correctness, reliability, performance, security, and usability. “Verified” means
 the relevant focused tests plus the repository gates pass; it does not mean a

@@ -17,7 +17,7 @@ rendered by either the main window or a satellite window.
 | --- | --- | --- |
 | Main window | durable persistence, hydration with keychain resolution, Master, scheduler, addon hooks/agents, integrations, and satellite protocol | — |
 | Workspace satellite | one workspace's UI, PTY/session rendering, local settle/monitor/watcher work, and `ws:sync`/`ws:reattach` messages | persistence writes, keychain resolution, Master/scheduler, addon hooks, integrations |
-| Rust host | PTYs, filesystem/git, state files, keychain, MCP children, search, Bedrock, remote HTTP server | product workflow state and actor policy |
+| Rust host | PTYs, GUI thread agent processes, filesystem/git, state files, keychain, MCP children, loopback hook listener, search, Bedrock, remote HTTP server | product workflow state and actor policy |
 
 The satellite is pinned to `?win=ws&ws=<id>`. Its scoped slice and matching
 agents are debounced into the main window through `ws:sync`; closing it sends a
@@ -57,6 +57,9 @@ screen snapshot (or the persisted log tail when no rendered screen exists) as
 separate evidence; it never attaches or moves the registry-owned terminal DOM,
 so previewing a session cannot disturb its active pane.
 
+Later change (2026-12): tabs and Sidebar rows also show plan progress from
+`session-progress.ts` (done of total, with the active item on rows).
+
 Both layouts share one selection: picking a run in Sidebar mode makes it the
 active tab, and a tab focused from anywhere else selects its run, so switching
 layouts never changes which session you are looking at. Sidebar mode has no tab
@@ -78,8 +81,17 @@ open/reveal/VS Code actions pass through validated Rust commands. Rich HTML and
 office previews are stashed behind the `yaampreview` custom scheme so preview
 JavaScript and network access can be explicit per-viewer options without
 loosening the privileged app CSP. The preview store is bounded and cleared on
-viewer close. Terminal find, URL/path ctrl/cmd-click, and full-tab Files/Changes/
-Watcher views are presentation features on this same pipeline.
+viewer close. Terminal find, URL/path ctrl/cmd-click, and full-tab panel views
+are presentation features on this same pipeline.
+
+Later change (2026-12): a session pane's panels are Files, Search, Changes,
+Shell, Preview, Activity, Subagents, Watcher, Prompts, and addon panels. Search
+calls the Rust `search_text` command (literal or regex, skipping `.git`,
+dependency and build folders, binaries and files over 2 MB); SSH sessions run
+`grep` on the remote host instead. With `settings.paneViews: 'rail'`, panels
+become entries in a rail on the pane's left edge, and picking one replaces the
+session's content until the session entry is picked again; `'dock'` (the
+default) keeps them docked beside it.
 
 ## 4. Remote companion design
 
@@ -87,7 +99,9 @@ Remote Control is an opt-in axum server. Each request needs both the persisted
 URL token and a per-device token minted by an explicit desktop pairing approval.
 The server stores a capped snapshot, command queue, and RPC response store; it
 never executes commands or holds provider credentials. The desktop drains the
-queue through normal conductor actions.
+queue through normal conductor actions. (Later: fixed-byte key presses for a
+published session are written straight to its PTY, and the server also keeps
+uploaded photos and Web Push subscriptions.)
 
 The JSON snapshot is scoped to the active workspace and includes bounded
 sessions, chats, tasks, approvals, and Master state. Only the phone-focused
@@ -95,7 +109,9 @@ session's terminal buffer is serialized in snapshots. Live terminal focus uses
 `/api/term`: Rust sends a bounded ring backlog followed by raw PTY tap bytes over
 SSE, and the focused device's fitted dimensions resize the real PTY. Desktop
 interaction or phone blur takes focus back. Files and Git use an RPC bridge
-answered by the desktop's normal, path-scoped adapters.
+answered by the desktop's normal, path-scoped adapters. Since 2026-11 the phone
+prefers one multiplexed WebSocket (`/api/ws`) carrying snapshot patches,
+commands, RPC answers and binary PTY frames, with the SSE routes as fallback.
 
 Satellite workspaces can be reclaimed by the phone flow: the main window closes
 or reattaches the selected workspace, then the phone receives the same scoped
@@ -183,12 +199,20 @@ polls coalesce; user actions and intervening milestones do not. Deleting an
 entity deletes its own timeline, while snapshot names and task-side copies keep
 linked history understandable after a contributing session is removed.
 
+Later change (2026-12): alongside this timeline each session keeps a run ledger
+(`SessionRecord.runs`, newest 100): one entry per ask with its prompt, steps,
+changed files, cost and last reply, written by `run-tracker.ts` from GUI turns,
+lifecycle hooks, CLI transcripts and typed input. A runtime-only flow ring
+(`session-flow.ts`) holds the steps. The pane's Activity panel shows the runs
+with their steps next to this timeline (its Log tab).
+
 ## 8. Design decisions and non-goals
 
 - One persistence owner is preferred over cross-window locking; satellites sync
   their workspace slice instead of writing the file themselves.
 - Remote Control is a command relay, not a second application server; all
-  execution stays behind desktop actions and approvals.
+  execution stays behind desktop actions and approvals (fixed key presses to a
+  published terminal are the one direct path).
 - The write sandbox limits accidental writes but does not make shell commands,
   MCP binaries, or user-selected CLIs untrusted OS processes.
 - Historical `design/` HTML is a visual reference, not a contract for runtime

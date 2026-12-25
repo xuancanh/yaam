@@ -17,13 +17,17 @@ OS process: YAAM
 ├─ optional workspace satellite webviews (same Rust host)
 ├─ Rust managed state
 │  ├─ PTY session manager → one agent CLI/shell process tree per session
+│  ├─ ACP manager → one stdio agent per GUI thread (ACP or `codex app-server`)
 │  ├─ MCP manager → one stdio child per configured server
+│  ├─ hook listener → loopback axum server (CLI hooks, MCP, `yaam` local API)
+│  ├─ transcript tailers, OpenCode event clients, keep-awake assertion
 │  ├─ search index, Bedrock clients, keychain adapter
 │  ├─ native file/git/worktree/watch/preview/sandbox adapters
 │  └─ optional axum mobile server and command queue
-└─ detached host processes (one per detached session, separate lifetime)
-   and, with Settings > Beta > "Keep GUI turns running", one ACP host per GUI
-   thread (`--yaam-acp-host`, see agent-api.md)
+└─ separate-lifetime hosts:
+   ├─ one detached host per detached terminal session (`--yaam-host`)
+   └─ with Settings > Beta > "Keep GUI turns running", one ACP host per local
+      GUI thread (`--yaam-acp-host`, see agent-api.md)
 ```
 
 The webviews share the same backend process: PTYs, Tauri commands, and
@@ -32,8 +36,13 @@ a second application instance with its own durable store.
 
 ## Startup and boot order
 
-1. The binary checks for detached host/attach arguments before Tauri boots.
+1. The binary checks its first arguments before Tauri boots: the write-sandbox
+   self-check, detached and ACP host/attach modes, and `--yaam-cli` (the
+   `yaam` command agents run) all exit without starting the app.
 2. Tauri creates managed Rust state and registers command handlers/plugins.
+   Setup rewrites the `~/.yaam/bin/yaam` shim and starts the hook listener on
+   loopback, reusing the previous run's port and token when it can so
+   reattached sessions reach it.
 3. The webview reads its role from the URL (`main` or `ws=<workspace>`).
 4. `createAppRuntime()` builds the kernel and four plain subsystems: session/
    board, addon, chat/boot, and Master/scheduler.
@@ -41,8 +50,11 @@ a second application instance with its own durable store.
    restores sessions to idle. Live PTYs are reattached; detached hosts are
    reconnected; dead sessions receive a relaunch marker.
 6. The main role resolves keychain values, marks persistence ready, starts
-   integrations, then starts Master/addon/scheduler loops. Satellites skip
-   keychain resolution, persistence, integrations, Master, and scheduler.
+   integrations, then starts Master/addon/scheduler loops, reconnects GUI
+   threads that were open at quit, and ends ACP hosts that will not reattach.
+   Satellites skip keychain resolution, persistence, integrations, Master,
+   scheduler, thread-history archiving, PR watching, GUI sleep, and OSC
+   report handling.
 7. Both roles may run local session settle/monitor/watcher machinery for the
    workspace they render. Satellite changes sync back to main through the
    workspace event protocol.
@@ -76,15 +88,37 @@ The normal app process later starts an attach client inside its own PTY. Stop
 terminates the host process group and removes its socket/spec; stale specs are
 pruned by `detached_list`.
 
+### GUI thread
+
+A GUI thread has no PTY. `acp_start` runs the agent command through the login
+shell (`<shell> -lc exec <command>`) with piped stdio and speaks
+newline-delimited JSON-RPC to it: ACP for most agents, the Codex app-server
+protocol for direct Codex. A thread on a saved machine runs the same command
+through an `ssh` pipe, with the local client started in the home folder. The
+child's exit emits the same `session-exit` event a PTY does. An idle thread
+can sleep (its agent is stopped) and wakes on the next message.
+
+With the "Keep GUI turns running" beta, a local ACP thread's command is an
+attach (`--yaam-acp-attach`) that relays stdio to a host process
+(`--yaam-acp-host`, sockets and specs in `~/.yaam/acp-hosts`). The host owns the
+agent and buffers up to 8 MB of output while no app is attached.
+
 ## Other child processes and threads
 
 - MCP stdio servers are child processes supervised by `McpManager`; requests
   serialize per server and teardown kills the process.
+- The hook listener runs on its own thread with a current-thread Tokio
+  runtime. It forwards Claude Code hook POSTs as `agent-hook` events and
+  relays MCP and `/rpc` tool calls to the frontend, which owns the answers.
+- Transcript tailers poll a CLI's JSONL transcript; OpenCode clients hold an
+  SSE connection to each OpenCode TUI's loopback server. On macOS, keep-awake
+  is a `caffeinate -i -w <pid>` child that exits if YAAM dies.
 - Credential, git, filesystem, search, and sandbox helper commands are bounded
   one-shot subprocesses where needed; they do not become long-lived YAAM
   services.
-- The remote axum server runs on a dedicated thread/current-thread Tokio runtime
-  and stores only a snapshot, queues, pairing state, and capped RPC answers.
+- The remote axum server runs on a dedicated thread with a two-worker Tokio
+  runtime and stores only a snapshot, queues, pairing state, push
+  subscriptions, and capped RPC answers.
 - Session PTY readers, exit waiters, watcher callbacks, and detached socket loops
   are native threads/tasks with generation/ownership checks to prevent stale
   exits from clobbering replacement sessions.
@@ -99,8 +133,11 @@ destroys itself. Browser builds use a best-effort `beforeunload` fallback.
 
 A webview reload does not imply process shutdown: live PTYs remain in Rust and
 are discovered via `live_sessions`; terminals repaint rather than replaying
-scrollback into an alternate-screen TUI. Detached hosts and remote tmux
-sessions outlive both reloads and ordinary app quits by design.
+scrollback into an alternate-screen TUI. Detached hosts, ACP hosts, and remote
+tmux sessions outlive both reloads and ordinary app quits by design. Without
+the ACP host beta, a GUI thread's turn does not survive a quit; threads that
+were connected reconnect on the next launch and reload their conversation
+where the agent supports it.
 
 ## Ownership and failure rules
 

@@ -15,7 +15,7 @@ commands into sandboxed operating-system processes.
 | Rust host and shipped frontend | Trusted application code | Tauri commands, AppRuntime, built-in actions |
 | User configuration | Explicitly trusted capability | CLI commands, credential/refresh commands, MCP binaries, Auto mode |
 | LLM output | Untrusted instructions/data | Master tools, chat tools, monitors, watchers, addon agents |
-| Agent/MCP output | Untrusted content from trusted processes | Terminal screens, JSON-RPC tool results, command output |
+| Agent/MCP output | Untrusted content from trusted processes | Terminal screens, hook events, OSC status reports, local API calls, JSON-RPC tool results, command output |
 | Addon package JavaScript/HTML | Untrusted code | Views, Master tool handlers, hooks |
 | Remote registries/web content | Untrusted external data | Addon manifests, skills, plugins, fetched pages |
 | Persisted local state | User-private but not encrypted | Main JSON, per-session JSON, output/chat history |
@@ -137,6 +137,23 @@ include small proposals (up to 16 KB) so a phone can review them. A missing tool
 fields from the same live ACP v1 call. The bridge clears this lookup on turn
 completion and discards it on process replacement.
 
+GUI threads on a saved machine run the agent over a plain `ssh` pipe into
+the remote login shell, with the remote account's authority. They never get
+the OS write sandbox (the option is hidden), local MCP servers, worktrees,
+previews or pull requests.
+
+With Settings > Beta > "Keep GUI turns running when YAAM quits", a local ACP
+agent runs under a `--yaam-acp-host` process that outlives the app. Its spec
+(launch command and environment) and socket live in `~/.yaam/acp-hosts`
+(directory 0700, files 0600). As with detached terminals, the boundary is the
+user account: any local process of the user that can open the socket can drive
+the agent. The host keeps up to 8 MB of unread output.
+
+GUI items older than the live window are written to
+`sessions/<id>.history.jsonl` (0600, at most 256 MB per thread) through the
+same durable-item filter as session files. Deleting a session removes its
+file; orphaned files untouched for 14 days are pruned.
+
 Agent processes on Unix start in their own process groups. Stopping a live
 peer targets the group while YAAM owns the unreaped child. A tool that
 creates another process group can outlive it. The delayed stop control
@@ -188,28 +205,80 @@ same permission-wrapped `AddonApi` exposed to the package.
 
 `app/commands/` implements an actor-aware command registry with validation,
 capabilities, allow/ask/deny policy, bounded audit history, and one-shot
-approvals. `AppRuntime` constructs it; UI `send_to_session` calls execute as the
-user actor, while addon calls execute as an addon actor carrying the package id.
-The default policy derives addon capabilities from the enabled addon's grants.
+approvals. `AppRuntime` constructs it. UI session, board and schedule actions
+run as the `user` actor; Master's send, stop, prompt-answer and interrupt run
+as `master`; addon calls run as an `addon` actor carrying the package id; and
+board changes from agent sessions run as a `session` actor. The default policy
+derives addon capabilities from the enabled addon's grants and allows the
+other actors, whose own gates apply upstream.
 
-Migration is incomplete: Master, watcher, chat, and most addon operations have
-not been moved through registered commands. The registry is therefore an active
-but partial boundary, not yet the single authorization or audit path for every
-actor.
+Migration is incomplete: watcher and chat tools, and Master's board and
+schedule tools, still use their domain-specific gates. The registry is
+therefore an active but partial boundary, not yet the single authorization or
+audit path for every actor. See [command-authorization.md](command-authorization.md).
 
-### Session peer tools
+### Agent sessions driving YAAM (local API)
 
-Settings → General → "Sessions can coordinate each other" (off by default)
-adds `list_sessions`, `read_session`, `prompt_session`, `wait_for_session` and
-`spawn_session` to YAAM's in-session MCP server (`domains/hooks.rs`,
-`domains/session/mcp-peer.ts`). They are listed only while enabled and the
-setting is re-checked on every call. A session can only reach the other
-sessions of its own workspace, never itself. Prompting a session that is
-blocked on an approval is refused, so a peer can never answer another
-session's permission prompt. Screens are returned as untrusted data. Only the
-main window answers these calls, so a satellite window cannot double-send.
-Residual risk: with the setting on, a prompt-injected agent can type into its
-workspace peers; leave it off unless the sessions are trusted.
+Sessions YAAM launches get `$YAAM_SESSION`, `OSC7577_TOKEN` and the `yaam`
+command on their PATH ([agent-api.md](agent-api.md)). The hook listener
+(`domains/hooks.rs`) binds `127.0.0.1` only. Its port and bearer token are
+saved in `~/.yaam/hook-listener.json` (0600; `hook-listener-dev.json` for debug
+builds) and reused across restarts so detached sessions keep reporting.
+`/hook` and `/mcp` take the token as a query parameter, so it also appears in
+the hook and MCP URLs on Claude and Codex command lines and in
+`~/.kiro/hooks/yaam-bridge.json`. `/rpc`, used by the `yaam` CLI, takes it as a
+bearer header. Hook posts are sensing only: they are forwarded as events and
+acknowledged with `{}`, never a decision.
+
+The token identifies a local process of this user, not a session. The caller's
+session is self-declared (`agent=` in the URL, or `session` in the `/rpc` body),
+so any process that can read the listener file can act as any live session,
+including a sandboxed agent (sandbox reads are unrestricted). The frontend
+dispatcher (`domains/session/mcp-serve.ts`) answers only for live, unarchived
+sessions, and only these tools exist:
+
+- Worker tools (`report_status`, `get_task`, `task_done`, `task_ask`,
+  `report_state`): status, the session's own task, and its resume command.
+  The state-changing ones are answered only by the main window.
+- Coordination, board and event tools (`list_sessions`, `read_session`,
+  `prompt_session`, `wait_for_session`, `spawn_session`, `list_tasks`,
+  `add_task`, `move_task`, `events`), behind Settings → General → "Sessions can
+  coordinate each other" (off by default). MCP lists them only while it is on,
+  and every call re-checks the setting, including `/rpc` calls. A session
+  reaches only its own workspace, never itself. Prompting a session blocked on
+  an approval is refused, so a peer can never answer another session's
+  permission prompt. Screens and transcripts are returned as untrusted data.
+  Board changes need the session's workspace to be the open one and go through
+  the command registry. Only the main window answers, so a satellite cannot
+  double-send.
+
+Each call waits for the frontend at most 10 s; `spawn_session` gets 30 s and
+waiting tools their requested wait (up to 600 s) plus 10 s. Automated
+messages to a session wait while the user is typing into it. Residual risk:
+with coordination on, a prompt-injected agent can type into its workspace
+peers, start sessions and change the board; leave it off unless the sessions
+are trusted. Settings can install the agent guide as a skill under
+`~/.claude/skills/yaam/` and `~/.codex/skills/yaam/`.
+
+### Terminal status reports (OSC 7501 and 7577)
+
+The desktop terminal consumes OSC 7501 and 7577 sequences in terminal-session
+output (`core/terminals.ts`, `domains/session/osc-reports.ts`); GUI threads have
+no terminal and are not affected. OSC 7501 is unauthenticated: anything printed
+to the terminal, such as a log line or a `cat` of a file, can set the session's
+state, raise a needs-input flag with its message (title and message are clipped
+to 200 and 300 characters), or report a progress percentage. It changes displayed state,
+notifications and watcher or Master wake-ups, not execution.
+
+OSC 7577 names a resume command YAAM may run later, so Rust
+(`domains/osc.rs`, `osc_resume_verify`) requires `mac = sha256(body ":"
+OSC7577_TOKEN)` and a timestamp within 60 s. Each session's token is derived
+from `~/.yaam/osc-secret` (0600) and is exported into that session, so a valid
+report proves it came from a process in the session, not that the command is
+benign. A verified report, or `report_state`'s `resume` field over the local
+API, is stored as the session's `reportedResume` and preferred by resume for
+local sessions. It runs with the session's authority, inside its sandbox
+wrapper when the session is sandboxed.
 
 ### Addon contributions
 
@@ -249,6 +318,19 @@ Chat `create_dir`, `move_path`, `copy_path`, and `delete_path` use dedicated Rus
 commands that authorize destinations against the canonical workspace root.
 Moves authorize both paths, deletion refuses the root itself, and recursive
 copies reject symlinks. `delete_path` remains approval-gated in Ask mode.
+
+### File search
+
+`search_text` (the session Search panel, `domains/fs.rs`) accepts the same
+optional root as the other file commands; the panel calls it without one, on
+the session's working folder. The walk never follows symlinks (they are
+neither descended nor read), skips `.git`, `node_modules`, `target`, `dist`,
+`build`, `.next`, `.venv` and `__pycache__`, considers at most 20,000 files,
+skips files over 2 MiB or with a NUL byte in the first 8 KiB, and returns at
+most 2,000 matches by default (20,000 max) with lines clipped to about 240
+characters. Patterns use Rust's linear-time `regex` engine with a 1 MiB
+compiled-size limit. On a saved machine the search runs as `grep` over SSH
+with shell-quoted arguments and the same skip list.
 
 ## Process execution
 
@@ -369,8 +451,8 @@ to both package and destination, not a non-disclosure boundary.
 ### Mobile companion server
 
 The opt-in mobile companion (Settings → Remote Control) is the one place YAAM
-*listens* on the network: a Rust axum server on `0.0.0.0:8712`. Its exposure
-is deliberately layered:
+*listens* beyond loopback (the local API listener binds `127.0.0.1`): a Rust
+axum server on `0.0.0.0:8712`. Its exposure is deliberately layered:
 
 - **Pairing credential vs device credential.** The 24-character URL token is
   the pairing credential: it lets a device ask to pair, nothing more
@@ -393,7 +475,10 @@ is deliberately layered:
   chat/start, session input/stop/resume, approvals), so a paired phone's
   authority is exactly the desktop UI's. Routes with a body check the device
   before reading it (no unauthenticated 12 MB buffering), and the terminal
-  byte stream is limited to sessions in the published snapshot.
+  byte stream (SSE `/api/term` or the multiplexed `/api/ws` WebSocket) is
+  limited to sessions in the published snapshot. Earlier GUI thread messages
+  (`rpc_gui_history`) are paged only for unarchived GUI sessions in the open,
+  non-detached workspace, without the agent's private thoughts.
 
 - **Device-scoped responses.** The desktop uses a request key scoped to the
   authenticated device for both WebSocket and HTTP replies. Devices can reuse
@@ -411,7 +496,10 @@ is deliberately layered:
   Subscription endpoints must be https on a known push service (FCM, Apple,
   Mozilla, WNS); a paired phone cannot aim the desktop's outbound POST at
   another host. `/sw.js`, the manifest and the icon are public and hold no
-  secrets.
+  secrets. Alert text can still show on a locked phone: terminal-session and
+  task alerts carry session names, the question or result line, task titles
+  and watcher notes, and Master or chat alerts carry a reply excerpt. GUI
+  thread alerts use generic text.
 
 Paired phones CAN type into live session terminals, message chat agents,
 stream raw terminal output, and browse files/diffs under live session working
@@ -497,9 +585,17 @@ endpoints, and images/frames/objects explicitly allow only the app assets,
 `yaampreview`, and the documented local preview origins. Rich HTML previews use
 the separate `yaampreview` scheme so opting into preview JavaScript or network
 does not weaken the privileged main document. Frames may also load
-`http://localhost:*` and `http://127.0.0.1:*` so a GUI thread can preview the
-dev server its agent started; that frame is sandboxed and cross-origin, so the
-page cannot reach the app or IPC. A script-injection vulnerability
+`http://localhost:*` and `http://127.0.0.1:*` for the session Preview panel
+(`domains/session/PreviewPanel.tsx`). It loads only loopback `http://`
+addresses (other addresses open in the external browser) in an iframe with
+`sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals
+allow-downloads"`. The page keeps its own localhost origin, which is
+cross-origin to the app, so it cannot reach app state or IPC. With no address
+chosen, the main webview checks the servers a GUI agent announced plus common
+dev ports (3000, 5173, 8080, 8000, 4200, 4321, 5000, 3001, 8888) with
+`no-cors` fetches and a 1.5 s timeout, using only whether they answer. The
+panel shows servers on this computer, never on a remote machine. A
+script-injection vulnerability
 in first-party UI code would still be high impact; keep untrusted content in
 sandboxed frames or escaped React rendering.
 
@@ -520,6 +616,7 @@ Effective controls are the executable boundaries:
 - Master catalog/session policy;
 - chat Ask mode and canonical write root;
 - addon permission wrapper and iframe isolation;
+- the coordination setting and workspace scope for agent sessions;
 - bounded/cancellable runtimes;
 - Rust path/name validation.
 
@@ -532,6 +629,10 @@ requests as executable trust decisions.
   sizes in Rust, register it in `lib.rs`, and add a typed native adapter.
 - New chat tool: classify whether it needs Ask-mode approval, root enforcement,
   timeout/output bounds, and cancellation.
+- New local API tool: add it to `hooks.rs` and the `mcp-serve.ts` dispatcher,
+  decide whether it is a worker tool or sits behind the coordination setting,
+  answer state changes only in the main window, and return other sessions'
+  output as untrusted data. Remember the caller's session id is self-declared.
 - New addon API method: update the API type, method-permission map, whitelist,
   raw implementation, sandbox tests, and addon documentation.
 - New persisted secret: add keychain account mapping, redaction, hydration, and

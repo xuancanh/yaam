@@ -6,13 +6,18 @@ The Rust/Tauri process is YAAM's privileged host. It does not own product
 workflow state; it owns capabilities that require native access or should not be
 implemented in the webview:
 
-- live PTYs and process lifecycle;
-- filesystem and git access;
+- live PTYs, detached hosts, and process lifecycle;
+- GUI agent connections (ACP over stdio, the Codex app-server) and their
+  history files;
+- filesystem, text search, git, worktree, and GitHub (`gh`) access;
 - bounded one-shot command execution;
 - durable files and OS credentials;
 - stdio MCP child processes;
+- structured session sensing: the loopback hook/MCP/CLI listener, transcript
+  tails, OpenCode events, and OSC resume reports;
 - embedded chat search;
 - AWS Bedrock authentication and invocation;
+- keep-awake power assertions;
 - the mobile-companion server (axum).
 
 Each module under `src-tauri/src/domains` keeps managed state, domain logic,
@@ -20,49 +25,74 @@ Tauri command handlers, and tests together.
 
 ## Composition root
 
-`lib.rs` builds the Tauri application, installs dialog and HTTP plugins,
-registers managed state, registers every command, and coordinates close
-flushing.
+`lib.rs` builds the Tauri application, installs the dialog, notification, HTTP,
+updater, and process plugins, registers managed state and the `yaampreview`
+URI scheme, registers every command, and coordinates close flushing.
 
 Managed process-wide states are:
 
-- `SessionManager` — live PTYs keyed by session id;
-- `McpManager` — live stdio MCP processes keyed by server id;
-- `ChatSearchState` — optional in-memory Tantivy engine;
-- `BedrockState` — cached AWS clients keyed by credential configuration;
-- `RemoteManager` — the optional mobile-companion axum server: URL token,
+- `SessionManager`: live PTYs keyed by session id;
+- `AcpManager`: live GUI agent connections (ACP or Codex app-server) keyed by
+  session id;
+- `McpManager`: live stdio MCP processes keyed by server id;
+- `HookListener`: the loopback hook/MCP/CLI listener (port, token, pending
+  tool calls);
+- `TranscriptManager` and `OpencodeManager`: per-session transcript tails and
+  OpenCode event clients;
+- `WatchManager`: recursive file-pane watchers;
+- `ChatSearchState`: optional in-memory Tantivy engine;
+- `BedrockState`: cached AWS clients keyed by credential configuration;
+- `PowerState`: the keep-awake assertion;
+- `PreviewStore`: transient rich-preview payloads;
+- `RemoteManager`: the optional mobile-companion axum server: URL token,
   paired devices, pending pairing requests, latest published snapshot, and
   queued commands.
 
-On `CloseRequested`, Rust prevents the close and emits `close-requested`. The
-frontend flushes state and explicitly destroys the window, avoiding an
-unawaitable webview teardown write.
+On `CloseRequested`, Rust prevents the close and emits `close-requested` with
+the window's label. Each window compares the label to its own; the closing one
+flushes state and explicitly destroys itself, avoiding an unawaitable webview
+teardown write.
 
-`setup.rs` installs the development logger and sets the macOS dock icon when
-running the unbundled development binary. `util.rs` contains leading-tilde path
-expansion.
+`main.rs` dispatches helper invocations of the same binary before Tauri boots:
+`--yaam-check-write-sandbox`, the detached terminal host/attach
+(`--yaam-host`/`--yaam-attach`), the GUI-thread host/attach
+(`--yaam-acp-host`/`--yaam-acp-attach`), and the `yaam` CLI (`--yaam-cli`).
+
+`setup.rs` writes the `~/.yaam/bin/yaam` CLI shim, sets the keychain service to
+the app identifier, sets the macOS dock icon for the unbundled development
+binary, starts the hook listener eagerly (reattached sessions need it before any
+new spawn), and installs the debug logger. `util.rs` holds tilde expansion,
+Claude project-dir lookup, the per-session environment (`YAAM_SESSION`, `yaam`
+on `PATH`), the bounded subprocess runner used by git and worktree, and
+pid-recycling-safe signalling.
 
 ## IPC command map
 
 | Rust domain | Commands | Frontend adapter |
 | --- | --- | --- |
-| Session | `spawn_session`, `write_session`, `resize_session`, `kill_session`, `live_sessions`, `detect_cli_session` | `core/native.ts`, `SessionProcessPort` |
-| Git | `git_diff`, `git_status`, `git_file_diff`, `git_file_diff_side`, `git_stage`, `git_unstage`, `git_commit` | `core/native.ts`, FilesPane/Drawer/GitWorkbench |
-| Worktree | `worktree_create`, `worktree_diff`, `worktree_merge`, `worktree_remove` | `infrastructure/native/worktree.ts`, launch runtime + review surfaces |
-| Filesystem | `list_dir`, `read_text_file`, `read_text_range`, `read_file_b64`, `write_text_file`, `run_credential_command`, `exec_command` | `core/native.ts`, chat/files/settings |
-| State | `save_state`, `load_state`, `load_state_backup`, `save_partition`, `load_partition`, `save_session`, `remove_session`, `load_sessions` | persistence runtime/loaders |
+| Session | `spawn_session`, `write_session`, `resize_session`, `kill_session`, `live_sessions`, `detect_cli_session` | `infrastructure/native/session.ts`, `SessionProcessPort` |
+| GUI agents (ACP / Codex) | `acp_start`, `acp_prompt`, `acp_steer`, `acp_cancel`, `acp_stop`, `acp_model`, `acp_respond_permission`, `acp_answer_question`, `acp_rewind`, `acp_fork`, `acp_set_title`, `acp_list_sessions`, `acp_goal`, `acp_window_boundary`, `acp_task_stop`, `acp_background_stop`, `acp_child_history`, `acp_child_stop`, `acp_hosts_prune`, `gui_installed`, `gui_install` | `infrastructure/native/acp.ts`, `start-gui-agent.ts`, GUI pane |
+| Thread history | `thread_history_append`, `thread_history_read`, `thread_history_search`, `thread_history_clear`, `thread_history_prune` | `infrastructure/native/thread-history.ts`, GUI thread paging/find |
+| Git | `git_diff`, `git_status`, `git_file_diff`, `git_file_diff_side`, `git_stage`, `git_unstage`, `git_commit`, `git_snapshot`, `git_snapshot_diff` | `infrastructure/native/git.ts`, FilesPane/Drawer/GitWorkbench, last-turn and run diffs |
+| GitHub | `github_pr`, `github_pr_create` | `infrastructure/native/github.ts`, PR card |
+| Worktree | `worktree_create`, `worktree_diff`, `worktree_check`, `worktree_merge`, `worktree_remove` | `infrastructure/native/worktree.ts`, launch runtime + review surfaces |
+| Filesystem | `list_dir`, `list_files_recursive`, `search_text`, `read_text_file`, `read_text_range`, `read_file_b64`, `write_text_file`, `create_dir`, `move_path`, `copy_path`, `delete_path`, `run_credential_command`, `exec_command` | `infrastructure/native/filesystem.ts`, chat/files/search/settings |
+| State | `save_state`, `load_state`, `load_state_backup`, `preserve_state`, `save_partition`, `load_partition`, `save_session`, `remove_session`, `load_sessions` | persistence runtime/loaders |
+| Sensing | `hooks_info`, `kiro_hooks_install`, `mcp_serve_respond`, `mcp_serve_set_peer_tools`, `cli_skill_status`, `cli_skill_install`, `osc_resume_verify`, `transcript_watch`, `transcript_unwatch`, `claude_transcript_exists`, `discover_sessions`, `free_port`, `opencode_watch`, `opencode_unwatch` | `infrastructure/native/{hooks,transcript,opencode}.ts`, session ports and launch, `mcp-serve.ts` |
 | MCP | `mcp_stdio_start`, `mcp_stdio_request`, `mcp_stdio_notify`, `mcp_stdio_stop` | `core/mcp.ts` through native adapters |
-| Search | `chat_search_reindex`, `chat_search` | chat search indexer/view |
+| Search | `chat_search_reindex`, `chat_search_upsert`, `chat_search_remove`, `chat_search` | chat search indexer/view |
 | Bedrock | `bedrock_invoke` | `llm/client.ts` through native adapter |
 | Secrets | `secret_set`, `secret_get`, `secret_delete` | persistence secret mirror |
-| Remote | `remote_start`, `remote_stop`, `remote_publish`, `remote_take_commands`, `remote_pending_pairs`, `remote_approve_pair`, `remote_deny_pair`, `remote_set_devices`, `remote_respond`, `remote_wait_commands`, `remote_push`, `remote_push_count` | `infrastructure/native/remote.ts`, `RemoteCompanion` |
+| Remote | `remote_start`, `remote_stop`, `remote_publish`, `remote_active`, `remote_take_commands`, `remote_wait_commands`, `remote_pending_pairs`, `remote_approve_pair`, `remote_deny_pair`, `remote_set_devices`, `remote_respond`, `remote_attachment`, `remote_push`, `remote_push_count` | `infrastructure/native/remote.ts`, `RemoteCompanion` |
 | Detach | `detached_spawn`, `detached_list`, `detached_kill` | `infrastructure/native/detach.ts`, launch runtime + session actions |
 | Sandbox | `sandbox_wrapper` | session/template launch runtime |
-| Open/preview | `open_external`, `open_path`, `preview_stash`, `preview_clear` | FilesPane/TerminalPane rich preview and native-open actions |
+| Open/preview | `open_external`, `open_path`, `open_devtools`, `preview_stash`, `preview_clear`, `file_icon` | FilesPane/TerminalPane rich preview, native-open actions, Settings developer mode |
+| Power | `keep_awake_set`, `keep_awake_active` | `infrastructure/native/power.ts`, `app/keep-awake.ts` |
 | Watch | `watch_dir`, `unwatch_dir` | FilesPane native recursive watcher |
 
-Tauri serializes command input/output with serde. `native.ts` performs any
-snake-case/camel-case conversion required by the frontend.
+Tauri serializes command input/output with serde. The capability adapters in
+`infrastructure/native/*` (most re-exported by the `core/native.ts` barrel)
+perform any snake-case/camel-case conversion required by the frontend.
 
 ## Session domain (`domains/session.rs`)
 
@@ -106,9 +136,12 @@ or children without a pid use the immediate portable-pty killer.
 
 ### I/O and events
 
-One reader thread per session reads up to 8 KiB chunks, base64-encodes raw PTY
-bytes, and emits `session-data`. A second thread waits for process exit, removes
-the matching generation, and emits `session-exit` with an optional exit code.
+One reader thread per session reads up to 8 KiB chunks into a bounded queue.
+An emitter thread coalesces queued chunks (12 ms batching window while output
+streams, up to 64 KiB per event), base64-encodes the raw PTY bytes, and emits
+`session-data`; a bounded tap ring also feeds the remote `/api/term` stream. A
+third thread waits for process exit, removes the matching generation, and emits
+`session-exit` with an optional exit code.
 
 Commands write and flush PTY input, resize the master (generating normal
 terminal resize behavior), kill/remove a handle, and list live ids.
@@ -152,10 +185,33 @@ only expands a leading tilde.
 
 ### File operations
 
-- Directory listing returns folders first with case-insensitive ordering.
-- Text read/write uses UTF-8; write creates parent directories.
+Every file-pane command runs on the blocking pool so a large directory or read
+never freezes the window.
+
+- Directory listing returns folders first with case-insensitive ordering and
+  fails past 10,000 entries.
+- `list_files_recursive` (quick open) returns relative paths, skips noise
+  directories, does not follow symlinked directories, and truncates at 20,000
+  files instead of failing.
+- Text read/write uses UTF-8 with a 16 MiB cap; write creates parent
+  directories. `read_text_range` reads a line window.
 - Binary read returns base64 and rejects files over the supplied/default 25 MiB
   limit.
+- `create_dir`, `move_path`, `copy_path`, and `delete_path` always take a root,
+  resolve both ends through `resolve_in_root`, and refuse to move or delete the
+  root itself.
+
+### Text search
+
+`search_text` (the pane's Search panel) matches a literal or a regex (`regex`
+crate, size-limited) line by line, with case-sensitive and whole-word options.
+The walk stays inside the scoped path, never follows symlinks, skips `.git`,
+`node_modules`, `target`, `dist`, `build`, `.next`, `.venv`, and `__pycache__`,
+skips files over 2 MiB or with a NUL byte in their first 8 KiB, and scans at
+most 20,000 files. Results default to 2,000 matches (clamped to 1..20,000) and
+report `files_scanned` and `truncated`; long lines are clipped to about 240
+characters around the match. Remote machine sessions run the same search with
+`grep` over SSH from the frontend.
 
 ### Credential commands
 
@@ -173,8 +229,10 @@ at 40,000 bytes, preserving the tail.
 
 ### Tests
 
-Tests cover text round trips, directory ordering, credential output/error,
-merged execution output, timeout enforcement, relative and new scoped paths,
+Tests cover text round trips, directory ordering, recursive listing caps and
+symlink handling, text search (literals, regex, skipped directories and binaries,
+result caps, line clipping, bad patterns), credential output/error, merged
+execution output, timeout enforcement, relative and new scoped paths,
 traversal/absolute escape, symlinked file/directory escape, and missing roots.
 
 ### Native watch, open, and preview adapters
@@ -208,10 +266,20 @@ The git domain shells out to the `git` executable in the session cwd:
   per-side diffs (`--cached` for staged, plain for unstaged);
 - staging operations for the git workbench: `git_stage` (`add`), `git_unstage`
   (`restore --staged`), and `git_commit` (rejects empty messages, returns
-  git's summary line).
+  git's summary line);
+- working-tree snapshots: `git_snapshot` writes the whole tree (including
+  untracked files) through a scratch index and returns a tree id without moving
+  any ref; `git_snapshot_diff` diffs a snapshot against the tree now. Last-turn
+  review and the run ledger's changed files use them.
 
-Porcelain parsing normalizes renamed destinations and quoted paths. Pushes and
-history rewrites remain out of scope — the UI never leaves the local repo.
+Git subprocesses run under the shared wall-clock timeout and output cap in
+`util.rs`. Porcelain parsing normalizes renamed destinations and quoted paths.
+History rewrites remain out of scope.
+
+`domains/github.rs` reads the current branch's pull request (`github_pr`) and
+pushes the branch and opens a PR filled from its commits (`github_pr_create`)
+through the user's own `gh` CLI in their login shell. The script is fixed and
+inputs are positional, never interpolated.
 
 Tests cover modified/staged/untracked parsing, rename destinations, and quoted
 paths.
@@ -230,6 +298,11 @@ repo** (multi-repo workspace); both are mirrored under
   `workdir` is what the session uses as its cwd.
 - `worktree_diff` — per-repo diff against the fork ref, with `git add -A -N`
   (intent-to-add) first so brand-new files appear.
+- `worktree_check` (`worktree/preflight.rs`): a real three-way merge
+  calculation per repo in an isolated index and object directory, including
+  uncommitted and new worktree files; no refs move. It returns one line per
+  repo (files to integrate, no conflicts detected) or an error naming the repo
+  and the conflict, so the review surface can warn before merging.
 - `worktree_merge` — per repo: stage + commit outstanding work on the
   isolation branch, skip repos with no commits ahead, verify the source
   checkout is still on the fork branch, then `merge --no-ff`; a conflict
@@ -259,7 +332,15 @@ All files live under Tauri's application-data directory:
 
 - `conductor-state.json` for the main partition;
 - arbitrary validated legacy/named partitions;
-- `sessions/<id>.json` for each session.
+- `sessions/<id>.json` for each session;
+- `sessions/<id>.history.jsonl` for a GUI thread's older items
+  (`domains/thread_history.rs`, below).
+
+`preserve_state` copies an unreadable main file and its backup aside as
+`conductor-state.unreadable-<stamp>.json[.bak]` before the frontend starts
+fresh, so a failed hydration never overwrites the user's data.
+`remove_session` also deletes the session's thread history unless
+`keep_draft` is set (an archived workspace keeps it).
 
 The legacy `conductor` name and app identifier are intentionally preserved for
 installed-state compatibility.
@@ -318,12 +399,13 @@ missing-server errors.
 
 The chat search domain holds an optional in-memory Tantivy engine. Reindexing
 creates a new schema/index and replaces the previous engine atomically under a
-mutex. Fields store chat id, message id, role, and searchable text. Each message
+mutex; after the initial full reindex, `chat_search_upsert` (replace by message
+id) and `chat_search_remove` keep it current without a rebuild. Fields store chat id, message id, role, and searchable text. Each message
 is truncated at a valid UTF-8 boundary to 20,000 bytes.
 
 Search uses Tantivy's lenient query parser and returns scored top documents,
 defaulting to 30 and capping at 100. The index is intentionally non-durable;
-the frontend rebuilds it from persisted transcripts after changes.
+the frontend rebuilds it from persisted transcripts on load.
 
 Tests cover search-before-index, metadata/limit behavior, replacement of old
 documents, and Unicode-safe truncation.
@@ -355,7 +437,7 @@ and auth-error classification.
 ## Remote domain (`domains/remote.rs`)
 
 The mobile-companion server, built on **axum** (dedicated thread running a
-current-thread tokio runtime; the listener is bound synchronously so port
+two-worker multi-thread tokio runtime; the listener is bound synchronously so port
 conflicts surface to the caller, and `remote_stop` shuts down gracefully via a
 oneshot; the bind retries briefly so a stop→start token change survives the
 old listener's shutdown). `remote_start` accepts the frontend's persisted URL
@@ -375,8 +457,15 @@ serve) rather than relying on a raw public address.
 
 Routes:
 
-- `GET /` and fallback — the embedded single-file mobile app (`include_str!`
-  of `remote-app.html`, produced by `npm run build:mobile`);
+- `GET /` and fallback: the embedded mobile app shell (`include_str!` of
+  `remote-app.html`, served gzip-compressed when accepted);
+- `GET /assets/{name}`: the code-split mobile bundle chunks, embedded at
+  compile time from `remote-dist/assets` by `build.rs`. `npm run build:mobile`
+  produces both;
+- `GET /api/ws?t&d`: the multiplexed WebSocket transport (`remote_ws.rs`):
+  snapshot deltas, binary PTY frames, commands, RPC answers, and presence over
+  one socket, with a decoupled bounded writer so a slow link never blocks
+  incoming keys; the HTTP/SSE routes below remain as the fallback;
 - `GET /api/ping?t` — URL-token check before the pairing screen;
 - `POST /api/pair/request?t` — queue a pairing request (device id validated,
   pending list capped at 5 and deduped);
@@ -396,7 +485,10 @@ Routes:
 - `GET /api/rpc?t&d&id` — pick up a desktop rpc answer (consumed on read,
   store capped; answered via the `remote_respond` command).
 - `POST /api/upload?t&d` — raw image body (sniffed type, 12MB cap) saved to
-  `~/.yaam/remote-uploads`; answers the absolute path;
+  `~/.yaam/remote-uploads`; answers the absolute path. `remote_attachment`
+  later reads an upload back for a phone-sent GUI prompt, only when it is a
+  fresh (under 24 hours), non-symlinked, single-link JPEG/PNG/WebP file in
+  that folder (4 MiB cap);
 - `GET /api/push/key?t&d`, `POST /api/push/subscribe?t&d`,
   `POST /api/push/unsubscribe?t&d` — the VAPID public key and this device's
   Web Push subscription + preferences (`remote_push.rs`);
@@ -420,8 +512,11 @@ State and command routes require BOTH the URL token and a paired device token
 i.e. an explicit user approval on the desktop — and the paired set is
 re-hydrated from frontend settings via `remote_set_devices`, so revoking a
 device in Settings locks it out. The server executes nothing and holds no
-credentials; the frontend drains commands with `remote_take_commands` and
-applies them through normal conductor actions.
+credentials; the frontend drains commands with `remote_take_commands` /
+`remote_wait_commands` and applies them through normal conductor actions.
+`remote_active` reports whether any phone is plausibly watching (a live
+subscriber or an authenticated request in the last 15s); the desktop skips
+snapshot serialization and publishing while it is false.
 
 Terminal bytes are exposed separately from the JSON snapshot: `/api/term` sends
 the bounded ring backlog followed by live PTY tap chunks. The frontend snapshot
@@ -455,6 +550,73 @@ Tests cover frame round trips and a real end-to-end host: backlog replay,
 stdin echo through the PTY, a second client reconnecting (the app-restart
 case), and the kill frame.
 
+## GUI agent domain (`domains/acp.rs`, `domains/acp/`, `domains/acp_host.rs`)
+
+GUI threads ([Coding in Work](desktop-coding.md)) run the agent as a plain
+child process with no PTY. `AcpManager` maps session ids to connections.
+
+- `acp.rs` is the ACP client: newline-delimited JSON-RPC 2.0 over stdio,
+  `initialize` → `session/new` (or `session/resume`/`session/load`) →
+  `session/prompt`, plus answers to
+  the agent's own requests (permission, questions). Inbound messages the
+  frontend needs are forwarded as `acp-event`; client methods YAAM did not
+  advertise (`fs/*`, `terminal/*`) are declined with method-not-found. Child exit
+  emits the same `session-exit` event PTY sessions use. Commands cover prompt,
+  mid-turn steer, cancel, model, rewind, fork, title, past-session listing,
+  Codex goals, background task/subagent stop, and a subagent's history.
+  `gui_installed`/`gui_install` probe for and npm-install a known adapter
+  through the login shell, the executable passed positionally.
+- `acp/codex.rs` speaks the Codex app-server protocol directly and normalizes
+  its thread events into the same session updates; `acp/v2.rs` handles the
+  ACP v2 preview (foreground activity and insertion receipts);
+  `acp/approval.rs` keeps only display fields of tool inputs for approvals.
+- `acp_window_boundary` orders GUI events at a workspace handoff between
+  windows so both see the same last delta.
+- `acp_host.rs` (Settings > Beta) runs a local ACP agent under a host process
+  that outlives YAAM, with an attach process relaying stdio
+  (`--yaam-acp-host`/`--yaam-acp-attach`); `acp_hosts_prune` ends the hosts of
+  threads that will not reattach. See [Agents driving YAAM](agent-api.md).
+
+`domains/thread_history.rs` keeps a GUI thread's older items out of app state:
+one JSON object per line in `sessions/<id>.history.jsonl`, appended as the live
+thread trims, paged back with `thread_history_read`, searched with
+`thread_history_search`, and pruned for sessions that no longer exist.
+
+## Session sensing domain (`hooks.rs`, `cli.rs`, `osc.rs`, `transcript.rs`, `opencode.rs`)
+
+Structured signals that replace screen guessing where a CLI offers them. The
+protocol and tool list are in [Agents driving YAAM](agent-api.md).
+
+- `hooks.rs` is a loopback axum listener that requires a bearer token. Its
+  port and token are saved to `~/.yaam/hook-listener.json`
+  (`hook-listener-dev.json` in debug builds) and reused on the next run, so
+  sessions that outlived the app still reach it. `POST /hook` forwards Claude Code lifecycle hooks as
+  `agent-hook` events and acknowledges with `{}` (sensing, not control).
+  `POST /mcp` serves YAAM's manager MCP tools and `POST /rpc` serves the same
+  tools to the CLI; each call round-trips to the frontend through
+  `mcp-serve-call` and `mcp_serve_respond`. `kiro_hooks_install` writes the Kiro
+  hook bridge; `mcp_serve_set_peer_tools` mirrors the peer-coordination setting.
+- `cli.rs` is the `yaam` command (`--yaam-cli`, shimmed at `~/.yaam/bin/yaam`):
+  each subcommand is one `/rpc` tool call. `cli_skill_status`/`cli_skill_install`
+  manage the agent skill (`cli-skill.md`) for Claude Code and Codex.
+- `osc.rs` verifies OSC 7577 resume reports against the session's
+  `OSC7577_TOKEN` (`osc_resume_verify`); OSC 7501 status is parsed in the
+  frontend.
+- `transcript.rs` poll-tails a Claude transcript or Codex rollout and emits
+  complete new lines as `transcript-lines` (bounded per tick, pathological lines
+  skipped). `discover_sessions` lists recent on-disk CLI sessions for adoption;
+  `claude_transcript_exists` checks a conversation before resuming it.
+- `opencode.rs` subscribes to an OpenCode TUI's own loopback server (`GET
+  /event` SSE, port pinned at launch through `free_port`) with a small
+  hand-rolled HTTP client and emits `opencode-event`.
+
+## Power domain (`domains/power.rs`)
+
+`keep_awake_set` holds a system idle-sleep assertion while sessions work. On
+macOS a `caffeinate -i -w <pid>` child holds it and exits on its own if YAAM
+dies; the display still sleeps and a closed lid still sleeps the machine. Other
+platforms accept the call but do nothing yet.
+
 ## Icons domain (`domains/icons.rs`)
 
 `file_icon(path)` returns the OS's own icon for a path — the macOS Finder
@@ -465,8 +627,9 @@ bytes for real paths.
 
 ## Secrets domain (`domains/secrets.rs`)
 
-Secrets are stored with the `keyring` crate under service
-`dev.yaam.conductor`, keyed by opaque frontend-generated account names.
+Secrets are stored with the `keyring` crate under the app identifier as the
+service (`dev.yaam.conductor`, set by `setup.rs`), keyed by opaque
+frontend-generated account names.
 
 - Set creates/replaces a password; an empty value deletes it.
 - Get maps missing entries to `None`.
@@ -479,21 +642,24 @@ durable-agent brain profiles; the backend only sees opaque account names.
 
 ## Tauri capability configuration
 
-The main window receives core/window/dialog permissions and HTTP plugin access
-to HTTPS plus localhost/127.0.0.1 HTTP. The shipped application CSP restricts
+The `main` window and workspace satellites (`ws-*`) receive core
+window/webview/event permissions, dialog, notification, updater, and
+process-restart permissions, and HTTP plugin access to HTTPS plus
+localhost/127.0.0.1 HTTP. The shipped application CSP restricts
 scripts to the app origin, permits IPC/HTTPS/local connections, and explicitly
 lists the `yaampreview`/localhost preview origins; addon frames inject their own
 more restrictive CSP and opaque-origin sandbox independently.
 
-Custom commands are registered only for the main window, but command-level Rust
-handlers generally trust the main frontend as the caller. Actor-level policy is
+Command-level Rust handlers generally trust the app frontend (main or
+satellite window) as the caller. Actor-level policy is
 implemented in frontend orchestration layers, not enforced by Rust.
 
 See [Security model](security.md) for implications.
 
 ## Backend test architecture
 
-There are 110 Rust unit tests in this snapshot. Tests are colocated inside each
+There are about 240 Rust unit tests (`#[test]` and `#[tokio::test]`) in this
+snapshot. Tests are colocated inside each
 domain module and call internal implementation functions directly, avoiding a
 running Tauri application where possible. Temporary filesystem fixtures use
 RAII cleanup. MCP uses a shell-based fake server; Bedrock tests focus on pure

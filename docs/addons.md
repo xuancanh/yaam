@@ -1,7 +1,8 @@
 # YAAM Addon Architecture & Authoring Guide
 
-Addons extend YAAM without touching core code. An addon is a single JSON
-package (`*.yaam.json`) that can ship any mix of:
+Addons extend YAAM without touching core code. An addon is a package (a
+single-file `*.yaam.json`, or a folder with an `addon.yaml` manifest, §2) that
+can ship any mix of:
 
 | Capability | What it adds | Runs where |
 |---|---|---|
@@ -9,7 +10,7 @@ package (`*.yaam.json`) that can ship any mix of:
 | **tools** | New actions in Master's tool list | Opaque-origin handler sandbox + permission-checked RPC |
 | **hooks** | Reactions to app lifecycle + Master behavior changes | Opaque-origin handler sandbox + permission-checked RPC |
 | **agent** | The addon's own LLM harness (a mini-Master whose tools are the addon's API) | LLM loop over the permission-checked API |
-| **contributes** | UI entry points: a panel docked in session panes, palette commands with shortcuts, terminal link handlers | The same sandboxed view and handler sandbox |
+| **contributes** | UI entry points: a panel docked in session panes, palette commands with shortcuts and session-tab menu items, terminal link handlers | The same sandboxed view and handler sandbox |
 
 Built-in features are implemented against the same surface an addon gets —
 the kanban board is fully reproducible as an addon
@@ -62,11 +63,15 @@ Key properties:
   state snapshots to views whose addon holds `state:read`. Tool handlers and
   hooks run in that same kind of opaque-origin sandboxed iframe (network denied
   by CSP, no DOM/Tauri access) and reach the app only through correlated `api`
-  RPC that the host validates and permission-checks — bounded by the permission
-  grants and the API surface. Handler execution is also time-bounded and its
-  results are size-capped; a runaway handler is terminated.
+  RPC that the host validates and permission-checks, bounded by the permission
+  grants and the API surface. Each addon gets its own handler frame (its own JS
+  realm), torn down on disable, removal, or after a minute idle, so one addon
+  cannot observe or replay another's calls. Handler execution is time-bounded
+  (10 s by default) and results are size-capped (256 KB); a runaway handler is
+  terminated by resetting only that addon's frame.
 - **Addons are data.** Installing, exporting, and editing an addon is JSON
-  manipulation; there is no build step and no core-code change. Packages are
+  manipulation with no core-code change (the optional toolchain in §7 compiles
+  to the same data). Packages are
   validated by `parseAddonPackage()` and persisted with the rest of app state.
 - **Global across workspaces.** Addons and their storage are app-wide;
   `tasks.*` operates on the *active* workspace's board.
@@ -76,23 +81,33 @@ Key properties:
 | File | Role |
 |---|---|
 | `app/src/core/addons.ts` | Package parsing/validation/export, `AddonApi` type, permission tables, RPC dispatch, snapshot builder, tool/hook entry points |
+| `app/src/core/addon-contributes.ts` | `contributes` validation, shortcut normalization, link matching |
+| `app/src/core/addon-sdk-compat.ts` | Typecheck gate that keeps the SDK mirror in step with `AddonApi` |
 | `app/src/app/runtime/addon.ts` | Per-addon API construction, permission wrapping, agents, hook fan-out, editor/package runtime |
 | `app/src/domains/addons/addon-api.ts` | Raw implementations behind the permission wrapper |
-| `app/src/domains/addons/sandbox.ts` | Opaque-origin handler/hook sandbox and host RPC bridge |
+| `app/src/domains/addons/sandbox.ts` | Per-addon opaque-origin handler/hook sandbox and host RPC bridge |
+| `app/src/domains/addons/AddonFrame.tsx`, `view-csp.ts` | View iframe host (state/context push, RPC bridge) and its injected CSP |
+| `app/src/domains/addons/contributions.ts` | Runs palette commands, shortcuts, menu items, and link handlers |
+| `app/src/domains/addons/agent-runtime.ts`, `addon-agent.ts` | Addon agent turn queue/cancellation and its tool harness |
+| `app/src/domains/addons/dev-watch.ts` | Dev-install folder watcher (hot reinstall) |
 | `app/src/domains/addons/actions.ts` | Install/export/toggle/grant/remove and view RPC actions |
-| `app/src/domains/addons/AddonView.tsx` | Tab shell (Preview / Source / Customize) and view iframe bridge |
+| `app/src/domains/addons/AddonView.tsx` | Tab shell (View / Source / Customize / Settings) |
 | `app/src/domains/addons/AddonSource.tsx` | Source mode: manifest form + code-editor blocks |
 | `app/src/domains/master/tools.ts` | `create_addon` / `remove_addon` tool definitions |
 | `app/src/domains/addons/addon-editor.ts` | Per-addon Customize chat harness (`update_addon` tool) |
 | `app/src/domains/addons/addon-gen.ts` | Addon generator and author-facing API/package instructions |
-| `registry/` | Seed registry: `index.json` + example packages |
-| `toolkit/` | Author kit: view SDK (`sdk.js`), UI kit (`ui.css`), starter template, UX guidelines |
+| `registry/` | Seed registry: `index.json`, editable sources in `src/`, generated `packages/` |
+| `sdk/` | Toolchain: `@yaam/addon-sdk`, the `yaam-addon` CLI, `create-yaam-addon` |
+| `toolkit/` | No-build author kit: view SDK (`sdk.js`), UI kit (`ui.css`), starter template, UX guidelines |
 
-To **extend the API surface**: add the method to `AddonApi` + implement it in
-`domains/addons/addon-api.ts` → add its scope to `METHOD_PERMISSION` and, if new,
-to `ALL_PERMISSIONS` → whitelist in `ADDON_RPC_METHODS` if views may call it →
-mention it in the `create_addon` description and the addon-editor prompt so
-the LLMs generate against it.
+To **extend the API surface**: add the method to `AddonApi` and the
+`enforcePermissions()` wrapper, implement it in `domains/addons/addon-api.ts`,
+add its scope to `METHOD_PERMISSION` (and, if new, to `ALL_PERMISSIONS`),
+whitelist it in `ADDON_RPC_METHODS` if views may call it, and document it in
+the `create_addon` description (`domains/master/tools.ts`), `addon-editor.ts`,
+and `addon-gen.ts` so the LLMs generate against it. Then mirror it in
+`sdk/addon-sdk/src/types.ts` and `permissions.ts`: `core/addon-sdk-compat.ts`
+fails the app typecheck until both sides agree.
 
 ---
 
@@ -155,7 +170,8 @@ folder installation canonically confines references to the selected folder;
 parent toolkit references are supported by the developer pack command, which
 produces a self-contained `.yaam.json` before distribution.
 
-Install via **Settings → Addons → Install folder…**. The manifest YAML is a
+Install via **Addons view → Install folder…** (or **Dev install…** to watch
+the folder and hot-reinstall on change). The manifest YAML is a
 strict subset: `key: value` maps, `- item` lists (incl. lists of maps),
 2-space indentation, `#` comments, plain or quoted scalars — anything fancier
 fails with a line number. Values like `state:read` or URLs are safe (mappings
@@ -204,9 +220,9 @@ Validation rules (`parseAddonPackage`):
 ## 3. Permission model
 
 Packages **declare** scopes; users **grant** them. Grants are stored per addon
-(`granted`), shown as clickable chips in **Settings → Addons** (green =
-granted, struck-through = revoked), and enforced at the API boundary for all
-three entry points.
+(`granted`), shown as clickable chips in the addon's detail pane in the
+**Addons view** (also its **Settings** tab; green = granted, struck-through =
+revoked), and enforced at the API boundary for every entry point.
 
 | Scope | Grants access to |
 |---|---|
@@ -217,7 +233,7 @@ three entry points.
 | `schedules` | `schedules.add/toggle/remove` |
 | `agent` | `agent.wake` (runs the addon's own LLM agent — spends API tokens) |
 | `master:prompt` | lets `masterPromptAppend` inject into Master's system prompt |
-| `ui` | `flash`, `notify`, `logEvent`, `focusSession` |
+| `ui` | `flash`, `notify`, `logEvent`, `focusSession`, `focusTask`; also required for `contributes` |
 | `storage` | `storage.get/set/list/remove` |
 | `http` | `http.request` against the manifest's `hosts` allowlist (https only) |
 | `secrets` | `secrets.list` + `{{secret:NAME}}` templating inside `http.request` |
@@ -232,7 +248,7 @@ Grant lifecycle:
 
 - **Fresh install** (file/URL/registry): only the low-risk scopes are
   auto-granted; dangerous scopes start **off** and must be enabled per-addon in
-  Settings → Addons. The install toast names what was withheld.
+  the Addons view. The install toast names what was withheld.
 - **Upgrade** (same name): the user's existing grant choices are kept
   (intersected with the new request set) — an update can't silently gain
   scopes the user revoked.
@@ -291,7 +307,8 @@ window.addEventListener('message', e => {
 parent.postMessage({ type: 'yaam:getState' }, '*')  // request once at boot
 ```
 
-Pushed on iframe load and every ~3 s. Shape:
+Pushed on iframe load and every ~3 s while the window is visible. Without
+`state:read` the push carries `state: null` and `denied: 'state:read'`. Shape:
 
 ```ts
 {
@@ -346,6 +363,7 @@ Method reference (permission in brackets):
 | `yaam('sendToSession', id, text)` | — | [sessions:send] types text, presses Enter separately (TUI-safe) |
 | `yaam('launchSession', cmd, cwd?, name?)` | session id \| null | [sessions:launch] spawns in the active workspace |
 | `yaam('focusSession', id)` | — | [ui] brings the session's pane into view |
+| `yaam('focusTask', id)` | — | [ui] opens the board with this task's detail |
 | `yaam('flash', text)` | — | [ui] toast |
 | `yaam('notify', title, detail)` | — | [ui] bell notification |
 | `yaam('logEvent', text)` | — | [ui] Activity-timeline entry, prefixed `[addon]` |
@@ -364,7 +382,7 @@ Method reference (permission in brackets):
 | `yaam('tasks.reject', id, feedback)` | — | [tasks] send a review task back; the watcher relaunches with the feedback |
 | `yaam('templates.list')` | `{id,name,mode,typeId}[]` | [state:read] |
 | `yaam('templates.run', idOrName, task?)` | session id \| null | [sessions:launch] |
-| `yaam('schedules.add', spec)` | status string | [schedules] `{ name, schedule?/at?, cmd?, task? }` — task specs land on the board |
+| `yaam('schedules.add', spec)` | status string | [schedules] `{ name, schedule?/at?, cmd?, cwd?, task? }`; task specs (`title` plus the task spec, optional `startNow`) land on the board |
 | `yaam('schedules.toggle', name, on?)` | — | [schedules] |
 | `yaam('schedules.remove', name)` | — | [schedules] |
 | `yaam('agent.wake', note)` | agent's reply | [agent] chat with / poke the addon's own agent |
@@ -374,14 +392,17 @@ Method reference (permission in brackets):
 | `yaam('storage.remove', key)` | — | [storage] |
 | `yaam('http.request', method, url, {headers?, body?})` | `{status, contentType, text}` | [http] host must match the manifest `hosts`; `{{secret:NAME}}` allowed in headers/body (§3.1) |
 | `yaam('secrets.list')` | `{name, label, set}[]` | [secrets] names/set-state only; values are only substituted into allowed HTTP headers/bodies |
+| `yaam('exec', cmd, cwd?)` | `{code, output}` | [exec] runs a shell command on this machine; used by imported Claude plugin hooks |
 
 ### 4.3 Theme & the toolkit
 
-Match the app: background `#0A0B0F`, panel `#0D0F14`, panel-2 `#12151C`,
-border `#23272F`, text `#E7E9F0`, muted `#8B93A1`, dim `#626B79`, accent
-`#F5C451`, green `#3DDC97`, amber `#FFB020`, red `#FF5C5C`. Fonts:
-`'IBM Plex Sans'` (UI) and `'JetBrains Mono'` (code/numbers) — both are loaded
-in the host but **not** inside the iframe, so declare fallbacks:
+Use the addon palette (the dark tokens in `toolkit/ui.css` and
+`sdk/addon-sdk/ui.css`, close to the app's dark theme): background `#0A0B0F`,
+panel `#12151C`, panel-2 `#0D0F14`, border `#23272F`, text `#E7E9F0`, muted
+`#8B93A1`, dim `#5a6170`, accent `#F5C451`, green `#3DDC97`, amber `#FFB020`,
+red `#FF5C5C`. Fonts: `'IBM Plex Sans'` (UI) and `'JetBrains Mono'`
+(code/numbers) are loaded in the host but **not** inside the iframe, so declare
+fallbacks:
 `font-family:'IBM Plex Sans',system-ui,sans-serif`.
 
 Don't hand-roll this: **[`toolkit/`](../toolkit)** ships `ui.css` (these tokens
@@ -433,13 +454,18 @@ contributes:
       open: panel                # ⌘/Ctrl-click such a link in a terminal
 ```
 
-- **panel**: the session pane toolbar gets a puzzle button. The panel docks
-  left, right or bottom like Files and Git, and is bound to that session.
-- **commands** appear in the command palette (⌘K). `key` must be
-  `mod+alt+<key>` or `mod+shift+<key>`, and cannot take a shortcut the app
-  already uses. Install fails with a precise message otherwise.
-- **links** are regexes tested against URLs ⌘/Ctrl-clicked in a terminal; the
-  first matching enabled addon claims the link. Holding ⌥/Alt as well always
+- **panel**: the addon appears under PANELS in the session pane's More (⋯)
+  menu. The panel docks left, right or bottom like Files and Git (or shows as a
+  side-rail view), and is bound to that session.
+- **commands** (at most 12) appear in the command palette (⌘K). Each needs
+  `run` (one of this addon's tools) or `open` (`popup`, `panel` or `tab`; any
+  `open` needs a view). `key` must be `mod+alt+<key>` or `mod+shift+<key>`, and
+  cannot take a shortcut the app already uses. Install fails with a precise
+  message otherwise.
+- **links** (at most 8, patterns up to 300 characters) are regexes tested
+  against URLs ⌘/Ctrl-clicked in a terminal; a link can `run` a tool or `open`
+  a popup or panel (not a tab). The first matching enabled addon claims the
+  link. Holding ⌥/Alt as well always
   opens the browser instead. The YAML parser keeps backslashes as written
   (write `\.` as above); in JSON (`addon.json`, `addon.config.ts`) escape them
   as usual (`"\\."`).
@@ -544,10 +570,12 @@ within exactly what the user granted.
   and tool handlers wake it with `agent.wake(note)` — the promise resolves to
   its reply, so a view can render a real chat UI around it (see QA Gate,
   Dev Kitchen Sink).
+- **Brain**: it uses the monitor LLM config (`buildMonitorCfg`), so it runs on
+  the local provider when Settings → Master Brain → Monitor provider is Local.
 - **Memory**: per-addon private history (in-memory, capped), like a watcher's.
-- **Cost**: each wake is an LLM turn — that's why `agent` is its own
-  permission. One turn runs at a time per addon; concurrent wakes are politely
-  refused.
+- **Cost**: each wake is an LLM turn, which is why `agent` is its own
+  permission. One turn runs at a time per addon; wakes that arrive mid-turn are
+  queued (up to 8) and handled together in one follow-up turn.
 - **Layering**: Master orchestrates the app, each task's watcher owns one
   task, and an addon agent owns its addon's domain — they interact through
   the same surfaces you do (board, chats, sessions).
@@ -567,14 +595,14 @@ within exactly what the user granted.
 1. **Ask Master** (fastest): *"build me a tab that shows cost per session as
    bars"* → Master calls `create_addon`; the tab opens immediately. Master
    knows the full bridge/permission docs from its tool description.
-2. **Customize chat** (iterate): every addon tab has **Preview / Source /
-   Customize**. Customize is a dedicated LLM chat that knows only that
+2. **Customize chat** (iterate): every addon tab has **View / Source /
+   Customize / Settings** (View only when the addon has a view). Customize is a dedicated LLM chat that knows only that
    package and edits it via a validated `update_addon` tool (full-package
    replacement, auto version bump, iframe reload). *"make the bars green"*,
    *"add a tool that restarts idle sessions"*.
 3. **By hand, no build step**: write a folder-format addon (section 2.1) and
-   install via **Settings → Addons → Install folder…**, or write the JSON and
-   use **Install from file…**. Iterate by re-installing (same name
+   install via **Addons view → Install folder…**, or write the JSON and
+   use **Install file…**. Iterate by re-installing (same name
    replaces, grants preserved) or by editing in Customize. Use the **Source**
    tab (manifest form + code-editor blocks with copy buttons) to inspect any
    installed addon.
@@ -594,10 +622,11 @@ package browsing, and **✦ Generate** (describe an addon in plain language;
 an LLM with the complete authoring context builds, validates, and installs
 it — see `app/src/domains/addons/addon-gen.ts`).
 
-- **Export** — the addon's detail pane writes the shareable
+- **Export**: the addon's detail pane writes the shareable
   `<name>.yaam.json` (includes permissions).
-- **Install** — from a registry, a file, a folder (section 2.1), or a pasted
-  URL.
+- **Install**: from a registry, a file, a folder (section 2.1), or a pasted
+  URL. **Dev install…** installs a folder and watches it, reinstalling on every
+  change (`Addon.devPath`, `domains/addons/dev-watch.ts`).
 - **Registries** — configure any number in the Addons view sidebar. Each is
   an index of the shape below, served over http(s) **or a local folder /
   index.json path** (package `url`s may then be relative to the index —
@@ -633,20 +662,20 @@ seed.
 - **Install-time grants**: fresh installs auto-grant only the low-risk scopes
   (`state:read`, `ui`, `storage`). Scopes that act on the machine or steer
   LLMs or the network (`sessions:send`, `sessions:launch`, `tasks`,
-  `schedules`, `agent`, `master:prompt`, `http`, `secrets`) start **off** and
-  must be enabled per-addon in Settings → Addons. Appending to Master's system
+  `schedules`, `agent`, `master:prompt`, `http`, `secrets`, `exec`) start
+  **off** and must be enabled per-addon in the Addons view. Appending to Master's system
   prompt requires the dedicated `master:prompt` scope.
 - **Network & secrets**: `http.request` can only reach hosts the package
   declares, over https, without following redirects. Secret values live in the
   OS keychain and are injected host-side via `{{secret:NAME}}` in headers/body
   (refused in URLs). They have no direct read API, but the destination receives
   them and can echo them in its response. Uninstall deletes keychain entries.
-- **Tools/hooks**: run in a separate opaque-origin, network-denied iframe, not
-  the main webview. Their only app authority is the permission-checked API.
+- **Tools/hooks**: run in a per-addon opaque-origin, network-denied iframe,
+  not the main webview. Their only app authority is the permission-checked API.
   Treat grants like browser-extension permissions: read the Source tab and
   revoke scopes you are not comfortable with.
-- **Grants are yours**: requested ≠ granted. Chips in Settings are the source
-  of truth; upgrades can't re-acquire revoked scopes.
+- **Grants are yours**: requested ≠ granted. The grant chips in the Addons
+  view are the source of truth; upgrades can't re-acquire revoked scopes.
 
 ## 10. Examples (in [`registry/packages/`](../registry/packages))
 
@@ -659,6 +688,8 @@ seed.
 | `workflows` | **State machines over tasks**: drag-and-drop step editor, on-done/on-fail transitions with visit-capped loops, cron triggers via `wf-<id>` schedules, `onTaskMoved` advancing runs, per-run path history |
 | `github-issues` | **External integration**: `hosts`-allowlisted `http.request`, keychain `secrets` (`{{secret:GITHUB_TOKEN}}`), scheduled sync via `onCronFired`, review queue in storage, agent-driven auto-triage with a user-customizable policy |
 | `usage-limit-rescheduler` | **Event-driven monitor agent**: `on: [onTaskMoved]` wake, failure diagnosis via `get_task`/`read_output`, one-time `at:` schedules, `tasks.restart` on `onCronFired`, attempt caps |
+| `github-link-preview` | **`contributes` links + panel**: claims GitHub PR/issue URLs ⌘/Ctrl-clicked in a terminal and previews them in a session panel over allowlisted `http.request` with an optional token secret |
+| `phone-alerts` | **Hooks + external push**: `onNeedsInput`/`onSessionExit` sending ntfy.sh or Telegram alerts, palette commands (`run` tool and `open: popup`), settings in storage |
 | `dev-kitchen-sink` | **The whole surface, live** — one section per capability (state, sessions, tasks incl. review verbs, templates, schedules + run history, storage, HTTP + secrets, agent chat, UI calls, hook log) |
 
 All of these are built from toolchain source projects in

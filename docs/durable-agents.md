@@ -12,7 +12,8 @@ workspace-scoped.
 The built-in generic assistant is a non-deletable durable identity. It may have
 no home folder, in which case lessons fall back to workspace chat memory. A
 custom agent normally receives a home folder that becomes both its working
-directory and its file brain.
+directory and its file brain. When none is chosen at creation, the desktop app
+creates one under `~/YaamAgents/<name>` (best effort).
 
 ## File brain
 
@@ -40,11 +41,13 @@ prompt/retrieval costs bounded.
 
 ## Reflection and feedback
 
-Reflection is an explicit post-conversation action. It sends a bounded recent
-transcript, user ratings, and failed-turn signals to the configured provider
-with a single `submit_reflection` tool. The result is a short journal entry and
-up to three durable lessons. The runner appends them to the file brain and
-updates the agent's reflection timestamp. Agents without a home folder write
+Reflection runs in the background after a chat turn, once at least eight new
+user/assistant messages have accumulated since the last reflection. It sends a
+bounded recent transcript, user ratings, and failed-turn signals to the
+conversation's chat provider with a single `submit_reflection` tool. The
+result is a short journal entry and up to three durable lessons. The runner
+appends them to the file brain and updates the conversation's reflection
+timestamp. Agents without a home folder write
 lessons to workspace chat memory instead.
 
 When the home folder is a Git repository, `commitBrain()` stages only
@@ -56,10 +59,11 @@ repository automatically.
 
 The durable-agent tool surface includes:
 
-- `update_my_profile` for charter/settings evolution;
+- `update_my_profile` for charter/settings evolution (always shown to the
+  user for approval, even in Auto mode);
 - `learn_lesson` and `knowledge_search` for continuity;
 - `update_dashboard` for the markdown home page;
-- `save_app` for self-contained HTML mini apps;
+- `save_app` and `delete_app` for self-contained HTML mini apps;
 - normal chat file/exec/skill/MCP tools, subject to chat policy.
 
 Mini apps run only when opened in opaque-origin, network-denied iframes with no
@@ -70,11 +74,14 @@ the identity, brain, dashboard, and apps remain global.
 ## Loops and scheduling
 
 Each recurring loop is a normal five-field cron record associated with a
-`durableAgentId`. Hiring a template seeds a charter and optional loops; loop
-execution creates a chat conversation and sends the configured prompt through
-the ordinary chat runner. The scheduler is the single owner of due collection,
-deduplication, and firing, so loops use the same 15-second scheduler tick as
-other schedules. Archiving an agent stops its loops while preserving its
+`durableAgentId`. Hiring a template seeds a charter and optional loops. When a
+loop fires, its prompt goes to the agent's dedicated "scheduled" conversation
+(created on first use) through the ordinary chat runner. The scheduler is the
+single owner of due collection, deduplication, and firing, so loops use the
+same 15-second scheduler tick as other schedules. Every agent that gets a home
+folder at creation is also seeded with a weekly `consolidate-lessons` loop
+(Sunday 18:00) that rewrites `LESSONS.md` to merge duplicates and drop stale
+items. Archiving an agent stops its loops while preserving its
 conversations and files.
 
 Loops spend provider tokens and can edit the brain/project, so imported profiles

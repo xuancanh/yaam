@@ -1,5 +1,12 @@
 # Session sandbox implementation audit (2026-07)
 
+> **Historical record.** This is a point-in-time audit; its findings and test
+> counts are not kept current. The current sandbox behavior is documented in
+> [security.md, Session write sandbox](security.md#session-write-sandbox-opt-in).
+> Since this audit, local GUI threads (ACP agents and Codex app-server) also run
+> inside the wrapper, with a short write check in the same sandbox before each
+> local launch and resume. GUI threads on SSH machines run without it.
+
 Scope: the opt-in OS write sandbox introduced in `6a36bb3`, including local,
 remote, detached, resume, template, scheduled-task, and worktree launch paths.
 The review assessed security, correctness, reliability, performance, and

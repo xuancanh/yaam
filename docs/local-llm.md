@@ -1,8 +1,9 @@
 # On-device LLM for session monitors
 
-Status: **design + spike (2026-11-08)**. Nothing here ships yet except the
-external local-server provider (`local`, see below). This document records the
-benchmark that decides how the built-in engine is shaped.
+Status: **design + spike (2026-11-08)**. The built-in engine described here has
+not shipped; only the external local-server provider (`local`, see below) has.
+This document records the benchmark that decides how the built-in engine is
+shaped.
 
 ## Goal
 
@@ -15,8 +16,13 @@ Two ways to get there:
 1. **External local server (shipped as the `local` provider).** Ollama, LM
    Studio, or llama-server on loopback via the OpenAI-compatible adapter. No
    key, no build change. Settings → Master Brain → Monitor provider → Local.
-   Ollama must be started with `OLLAMA_CONTEXT_LENGTH=8192` or it silently
-   truncates long screens.
+   `buildMonitorCfg` routes per-session monitors, task watchers, addon agents
+   and board task-spec drafting to it while Master stays remote. The Local
+   server row takes a base URL (default `http://localhost:11434/v1`) and a Test
+   button that lists the server's models from `GET /models`. For Qwen3 models
+   the adapter appends `/no_think` to the system prompt so the model skips
+   reasoning. Ollama must be started with `OLLAMA_CONTEXT_LENGTH=8192` or it
+   silently truncates long screens.
 2. **Built-in engine (this design).** llama.cpp embedded in the Rust backend,
    model downloaded on first use. Nothing for the user to install.
 

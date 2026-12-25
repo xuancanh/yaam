@@ -2,9 +2,11 @@
 
 ## Scope and status
 
-This document describes the implementation on 2026-07-18. YAAM is a Tauri 2
-desktop application that coordinates live coding-agent CLI processes, in-app
-LLM chat agents, task watchers, schedules, MCP servers, and installable addons.
+This document describes the implementation on 2026-12-25 (v0.25.0). YAAM is a
+Tauri 2 desktop application that coordinates live coding-agent CLI processes,
+GUI threads (coding agents driven over ACP or the Codex app-server protocol),
+in-app LLM chat agents, task watchers, schedules, MCP servers, and installable
+addons.
 
 The former monolithic React provider has been replaced by a plain application
 runtime. `store.tsx` is now lifecycle glue: it constructs the runtime once,
@@ -17,9 +19,10 @@ YAAM has two cooperating processes:
 1. The webview frontend owns product state, UI rendering, orchestration logic,
    LLM protocol adapters, and domain runtimes.
 2. The Rust host owns privileged OS capabilities: PTYs and child processes,
-   filesystem and git operations, state files, the OS keychain, stdio MCP
-   processes, chat search, AWS Bedrock invocation, and the phone-remote LAN
-   server.
+   GUI thread agents over stdio, filesystem and git operations, state files,
+   the OS keychain, stdio MCP processes, the loopback hook listener and local
+   agent API, CLI transcript tailing, chat search, AWS Bedrock invocation, and
+   the phone-remote LAN server.
 
 External systems include agent CLIs, LLM provider APIs, HTTP or stdio MCP
 servers, addon registries, skill/plugin registries, the local filesystem, and
@@ -34,6 +37,8 @@ flowchart LR
   AR --> IPC[Typed native.ts adapters]
   IPC --> R[Rust/Tauri host]
   R --> PTY[Agent CLIs and shells]
+  R --> GUI["GUI thread agents over ACP or Codex app-server"]
+  PTY -. hooks and yaam CLI over loopback .-> R
   R --> FS[Filesystem, git, state files]
   R --> KC[OS keychain]
   R --> MCP[MCP child processes]
@@ -56,10 +61,12 @@ app/src/
                           addon contract, MCP client, skills, static data
   domains/                feature ownership: UI + actions + runtime/domain logic
   infrastructure/
+    native/               typed Tauri invoke/event adapters per capability
     persistence/          schema, hydration, subscriptions, save runtime
   llm/client.ts           providers, credentials, protocols, SSE streaming
+  mobile/                 phone companion app (separate code-split build)
   shared/                 small domain-neutral helpers
-  store.tsx               32-line React lifecycle/action provider
+  store.tsx               small React lifecycle/action provider
 
 app/src-tauri/src/
   lib.rs                  Tauri composition root and command registration
@@ -112,15 +119,18 @@ as settle events calling monitors while monitors can call Master. Domain state
 is not stored in React refs merely for rendering.
 
 `createAppRuntime` also constructs the actor-aware command registry and default
-capability policy. Migration is incremental: UI and addon `send_to_session`
-calls are registered and active in this snapshot. Addon calls carry the addon
-id into policy evaluation and the audit ring. Master, watcher, chat, and other
-use cases still largely use their existing domain adapters and policy gates.
+capability policy. Migration is incremental: session send/answer/interrupt/stop,
+board add/move/remove, and schedule remove/toggle commands are registered.
+Master's session controls, addon calls, and the board tools of the `yaam` agent
+API (a `session` actor) go through it, carrying their actor into policy
+evaluation and the audit ring. Other Master, watcher, and chat use cases still
+largely use their existing domain adapters and policy gates. See
+[Command authorization](command-authorization.md).
 
 ## React composition
 
-`App.tsx` renders a persistent shell—title bar, icon rail, Master sidebar,
-active main view, overlays, drawer, command palette, and toast. Components read
+`App.tsx` renders a persistent shell: title bar, icon rail, workspace sidebar,
+Master sidebar, active main view, overlays, drawer, command palette, and toast. Components read
 narrow state slices through `useConductorSelector`; actions come from the stable
 `ActionsCtx` through `useActions`.
 
@@ -134,8 +144,10 @@ rerendering the provider and makes runtime logic testable without React.
 
 - Global configuration: settings, provider and agent types, templates, MCP
   servers, skills, personas, registries, addons, and Master tool policy.
-- Sessions: one global `agents` array containing real PTY sessions and in-app
-  chat sessions, distinguished by `kind` and tagged with `workspaceId`.
+- Sessions: one global `agents` array containing PTY sessions, GUI threads
+  (`acp: true`, no PTY), and in-app chat sessions, distinguished by `kind` and
+  tagged with `workspaceId`. Each session record also keeps a bounded run
+  ledger (`runs`) of what it was asked and how each ask ended.
 - Active workspace data: groups/layout, Master messages, tasks, schedules,
   activity events, notifications, and minimized sessions.
 - Inactive workspace data: the same scoped fields stored under
@@ -153,6 +165,8 @@ Runtime-only data is deliberately outside `AppState`:
 - LLM API histories, busy sets, queues, and abort controllers;
 - live MCP sessions and fetched skill catalogs;
 - task-to-session fast bindings;
+- the per-session flow ring (`session-flow.ts`), structured-signal coverage,
+  and OSC-reported progress;
 - keychain-ready secret identifiers and persistence timers.
 
 ## Boot and persistence flow
@@ -184,6 +198,7 @@ Persistence is split into a low-churn main file and one file per session:
 <Tauri app-data>/conductor-state.json.bak
 <Tauri app-data>/sessions/<session-id>.json
 <Tauri app-data>/sessions/<session-id>.json.bak
+<Tauri app-data>/sessions/<session-id>.history.jsonl   (GUI thread items beyond the live window)
 ```
 
 Frontend subscriptions debounce main and per-session writes independently.
@@ -232,6 +247,30 @@ or emit an exit for a newly resumed process. Reusing a live id kills the old
 child before replacing its handle. On Unix, stop/replacement first sends SIGTERM
 to the child and process group, then forces SIGKILL after a two-second grace
 period so CLIs can flush resume data.
+
+## GUI thread data flow
+
+A GUI thread runs a coding agent without a PTY. `acp_start` (Rust
+`domains/acp.rs`) runs the agent command through the login shell with piped
+stdio and speaks newline-delimited JSON-RPC: ACP for most agents, the Codex
+app-server protocol for direct Codex. Rust answers the handshake, normalizes
+both protocols into `acp-event` payloads (ready, update, permission, question,
+response, and so on), and emits the shared `session-exit` when the child ends.
+
+`acp-events.ts` applies those events to the session even when no pane is
+mounted: the conversation goes to `acpFeed`, process state to the runtime-only
+`acpLive`, and permission requests and questions go through the same attention
+path as terminal prompts. State keeps the newest 200 feed items; older items
+are appended to the thread's history file by the main window and paged back in
+on scroll. Turn start and end take git working-tree snapshots so the review
+surfaces can show what one turn changed.
+
+Threads can run on a saved machine through an `ssh` pipe. An idle thread that
+can resume sleeps (its agent is stopped) and wakes on its next message. With
+the "Keep GUI turns running" beta, a local ACP thread's agent runs under a
+separate host process that survives a quit. Threads that were connected at quit
+reconnect on the next launch. See [Coding in Work](desktop-coding.md) and
+[Agents driving YAAM](agent-api.md).
 
 ## Detachable sessions
 
@@ -288,7 +327,8 @@ satellite pinned to one workspace. `store.tsx` passes the role into
   off the global `session-data` broadcast) and its own workspace's watchers, but
   **does not start** persistence, Master/scheduler, addon hooks, or integrations
   (`chat.ts` gates these on `role.kind === 'main'`; `conductor-runtime.ts` skips
-  `master.start()`/`addon.start()`). Once the agent listener and hydration
+  `master.start()`/`addon.start()`; the session runtime skips thread-history
+  archiving, PR watching, GUI sleep, and OSC report handling). Once the agent listener and hydration
   are ready, the satellite requests a live snapshot from main. It displays the
   workspace only after receiving the snapshot, then forwards its workspace slice
   (`scopedFromState`) plus that workspace's sessions to main via a `ws:sync`
@@ -346,17 +386,22 @@ runs on the host. By default it behaves like a local session (`ssh -tt … sh -c
 <cmd>` — dies with the connection, resume restarts it). Checking **Detached**
 opts into the "lifecycle one process further out" model on the remote:
 `ssh -tt … tmux new-session -A -s <id> …`, so a disconnect or app restart just
-re-runs the wrap to reattach and stop kills the tmux session over SSH. No backend
-changes — the connection is snapshotted onto the session so a later machine
-edit/removal can't strand it, and remote Files/Git run `ls`/`cat`/`git` through
-`exec_command` over the shared SSH `ControlMaster` connection.
+re-runs the wrap to reattach and stop kills the tmux session over SSH. The
+connection is snapshotted onto the session so a later machine edit/removal
+can't strand it, and remote Files/Git run `ls`/`cat`/`git` through
+`exec_command` over the shared SSH `ControlMaster` connection (text search
+uses `grep` there; locally it is the Rust `search_text` command). GUI threads
+on a machine pipe the agent's stdio through `ssh` into the remote login shell;
+worktrees, the sandbox, MCP servers, turn snapshots, previews and pull requests
+stay local and are skipped for them.
 
 ## Settle, prompt, monitor, and watcher flow
 
 Raw PTY activity resets a three-second quiet timer. On settle, YAAM examines the
 rendered alternate screen for TUIs or new plain-output lines otherwise. It
-detects prompt/dialog patterns, extracts numbered options, and deduplicates
-repeat detections.
+detects prompt/dialog patterns (named rules in `detection-rules.ts`, which the
+registry can update), extracts numbered options, and deduplicates repeat
+detections.
 
 User keystrokes are reconstructed in a bounded, per-terminal input buffer, but
 are recorded and routed only when Enter submits them. This captures direct
@@ -381,6 +426,42 @@ Per-session monitor LLMs keep capped private histories. They can update status,
 flag input, and send a short digest to Master. Task-bound sessions are instead
 owned by per-task watchers, which may inspect output, update the card, ask the
 user, send input, or spawn up to three workers.
+
+`attention.setNeedsInput` is the single gate for flagging a session. A session
+the user set to ignore needs-action (`ignoreNeeds`) is not flagged, notified, or
+escalated to Master or its monitor (a board task's watcher still sees the
+prompt); a GUI thread still shows that it is waiting. Dismiss clears a flag
+without answering.
+
+## Structured session signals
+
+Screen scanning is the fallback. While a session keeps sending one of these
+structured sources, the regex prompt rules stand down for it
+(`signal-sources.ts`; coverage decays after ten minutes without events):
+
+- Claude Code (and Kiro) lifecycle hooks POST to the loopback hook listener,
+  arrive as `agent-hook`, and map to turn start (with the prompt), tool
+  activity, needs-input, turn end (with the last reply), and session end
+  (`hook-signals.ts`, `hook-events.ts`);
+- OpenCode sessions stream state from their own server (`opencode-event`);
+- agents report state themselves through the `yaam` CLI or MCP tools, or
+  OSC 7501 in their terminal output (handled by the main window; signed OSC
+  7577 reports name the resume command).
+
+GUI threads have no screen to scan. Claude Code transcripts and Codex rollouts
+are also tailed (`transcript-lines`) for prompts, steps, and replies.
+
+The session-flow ring merges hook and transcript steps (by call id, or text
+for prompts and replies) into a capped per-session timeline outside the store.
+The run tracker (`run-tracker.ts`, `runs.ts`) writes the persisted run ledger
+from it: GUI threads get one run per protocol turn; hooked terminal sessions run
+from prompt submit to Stop (120 s of quiet ends one whose Stop never came);
+other terminal sessions close a run after 8 s of quiet output. Session progress
+(`session-progress.ts`) combines the latest plan (TodoWrite, `update_plan`, or
+a GUI plan), an OSC-reported percentage, the live step, and running subagents
+for tabs, Sidebar rows, and notifications. The session pane's Activity panel
+shows the runs with their steps, results, and changed files, beside the
+durable event log.
 
 ## Master orchestration flow
 
@@ -521,10 +602,11 @@ pane uses — while keeping the host-supplied review actions.
 ## Mobile companion flow
 
 An opt-in companion (Settings → Remote Control) serves a full mobile web app for
-tasks, chats, and sessions. The Rust `remote` domain runs an **axum** server
-(default port 8712) that embeds the single-file mobile bundle
-(`npm run build:mobile` → Vite + `vite-plugin-singlefile` →
-`remote-app.html`, `include_str!`-ed into the binary) plus a JSON API.
+tasks, chats, terminal sessions, and GUI threads. The Rust `remote` domain
+runs an **axum** server (default port 8712) that embeds the code-split mobile
+bundle (`npm run build:mobile` builds `vite.mobile.config.ts`; `remote-app.html`
+is `include_str!`-ed and `build.rs` embeds `remote-dist/assets`) plus a JSON
+API.
 
 Access needs two secrets: the per-start URL token (possession of the connect
 link) AND a per-device token minted only by an explicit pairing approval on
@@ -544,42 +626,54 @@ sequenceDiagram
   RC->>RC: confirmAction dialog — explicit approval
   RC->>Rust: remote_approve_pair → device token (persisted in settings)
   Phone->>Rust: GET /api/pair/status?t&device → token (stored locally)
-  Phone->>Rust: GET /api/state?t&d (poll)
-  Rust-->>Phone: sessions+screens, tasks+chats, chats, approvals
-  Phone->>Rust: POST /api/command?t&d {kind, id, text, ok}
+  Phone->>Rust: GET /api/ws?t&d (WebSocket; SSE/HTTP fallback)
+  Rust-->>Phone: snapshot, then section patches
+  Phone->>Rust: cmd {kind, id, text, ok}
   RC->>Rust: remote_take_commands (poll)
   RC->>Act: sendChatMessage / sendTaskChat / startTask / sendInput / stop / resume / approvals
 ```
 
-The server never executes anything and holds no credentials — it stores the
-latest published snapshot string, a command queue, and an rpc response store.
+The server holds no provider credentials and runs no commands. It stores the
+latest published snapshot, a command queue, an RPC response store, push
+subscriptions, and uploaded photos. The one shortcut is that fixed-byte key
+presses (`session_key`) for a session in the published snapshot are written to
+its PTY directly.
 The desktop `RemoteCompanion` builds capped snapshots from `AppState` (scoped
 to the active workspace) and applies drained commands through the same
 conductor actions the desktop buttons use, so a paired phone can never do
 anything the UI cannot.
 
 **Sync model.** Terminals sync at the Rust layer: the session domain's PTY
-reader tees raw bytes into a per-session bounded ring + broadcast tap, and
-`GET /api/term` streams backlog-then-live bytes over SSE into the companion's
-own xterm.js — every device's terminal stays live without a desktop-webview
-round trip (the serialized xterm buffer in the snapshot is the fallback).
+reader tees raw bytes into a per-session bounded ring + broadcast tap, and a
+terminal subscription (binary WebSocket frames, or `/api/term` SSE) streams
+backlog-then-live bytes into the companion's own xterm.js, so every device's
+terminal stays live without a desktop-webview round trip (the serialized xterm
+buffer in the snapshot is the fallback).
 Terminal focus is exclusive: the viewing device claims the PTY size
 (`session_focus` → `remoteResize` resizes the real PTY and the desktop xterm
 together, clamped), so TUIs reflow natively for whichever screen is watching;
 leaving or any desktop pane interaction steals the size back.
+The phone keeps one multiplexed WebSocket (`/api/ws`) for snapshots, commands,
+RPC answers, presence, and terminal bytes; SSE and plain HTTP remain as
+fallbacks.
 Chats and the board stay frontend-authoritative but stream: `remote_publish`
-bumps a watch channel and `GET /api/stream` pushes the snapshot to every
-paired device the moment it changes (chat deltas land in the store per
-animation frame; the publish debounce is 300ms). File and git browsing rides
-a request/response bridge — the phone queues `rpc_*` commands, the desktop
-answers via its native adapters (path-scoped to session working folders)
-through `remote_respond`, and the phone polls `/api/rpc` for the consumed-on-
-read answer.
+bumps a watch channel and the server pushes the snapshot, or only its changed
+sections, to every paired device the moment it changes (chat deltas land in the
+store per animation frame; the publish debounce is 300ms). File, git, and GUI
+thread requests ride a request/response bridge: the phone queues `rpc_*`
+commands, the desktop answers via its native adapters (path-scoped to session
+working folders) through `remote_respond`, and the answer reaches the phone on
+its socket or through a consumed-on-read `/api/rpc` pickup.
 
 The URL token persists in settings so connect links survive restarts, with
 optional auto-rotation after a user-chosen number of hours; paired-device
 tokens are independent, so a rotated link never unpairs a device (the phone
 double-checks before ever dropping its pairing).
+
+Photos from the phone upload to a fixed desktop folder and are handed to agents
+by path. Lock-screen alerts use standard Web Push (VAPID, end-to-end encrypted
+payloads) when the companion is opened over HTTPS; subscriptions live in
+`~/.yaam/remote-push.json`. See [Communication protocols](communication-protocol.md).
 
 Network reach: connect URLs are enumerated per interface and classified (LAN,
 Tailscale CGNAT, WireGuard, VPN), and the mobile app uses relative API paths
@@ -608,8 +702,8 @@ See [Addon architecture](addons.md) and [Security model](security.md).
 - OpenAI-compatible chat completions.
 
 Declared providers are Anthropic, OpenAI, DeepSeek, Kimi, Gemini's OpenAI
-compatibility endpoint, GLM, AWS Bedrock, and custom OpenAI-/Anthropic-compatible
-endpoints. Streaming parsers normalize text, thinking, tool calls, stop reason,
+compatibility endpoint, GLM, AWS Bedrock, keyless local servers (Ollama, LM
+Studio, llama-server), and custom OpenAI-/Anthropic-compatible endpoints. Streaming parsers normalize text, thinking, tool calls, stop reason,
 and truncated argument state.
 
 Credentials may come from a static key, an expiring credential command, or the
@@ -620,11 +714,11 @@ and refresh.
 
 | Area | Implementation |
 | --- | --- |
-| Desktop shell | Tauri 2.11, native dialogs, HTTP and log plugins |
+| Desktop shell | Tauri 2.11, dialog, notification, HTTP, updater, process and log plugins |
 | Frontend | React 19, TypeScript 6, Vite 8 |
 | State | Zustand 5 plus `useSyncExternalStore` selector hooks |
 | Terminal | xterm.js 6, FitAddon, Rust `portable-pty` 0.9 |
-| Backend | Rust 2021, minimum Rust 1.77.2 |
+| Backend | Rust 2021, minimum Rust 1.77.2; axum 0.8 for the remote server and hook listener |
 | LLM | Anthropic Messages, OpenAI-compatible APIs, AWS Bedrock SDK |
 | Search | Tantivy 0.22 in-memory index |
 | Secrets | `keyring` 3.6 using OS-native credential stores |

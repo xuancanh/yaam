@@ -64,7 +64,10 @@ Agents that support Herdr's protocols light up without YAAM-specific work:
 
 - **OSC 7501** `ESC ] 7501 ; state=…:id=…:kind=…:progress=…:app=…:title=<b64>:msg=<b64> ST`
   (states `idle`, `working`, `done`, `blocked`, `error`, `clear`). Root reports
-  drive the session's state; a child record (`id`) only counts when it blocks.
+  drive the session's state, and a root `progress` (0 to 100) shows as the
+  session's progress while its run is live; a child record (`id`) only counts
+  when it blocks. Reports are not signed, so they can change displayed state
+  but nothing YAAM runs.
 - **OSC 7577** `ESC ] 7577 ; pid=…:time=…:argv=<b64>,…:cwd=<b64>:mac=<hex> ST`
   names the command that resumes the program. Because YAAM may run it later,
   the report must be signed: `mac = sha256(body ":" OSC7577_TOKEN)`, with a time
