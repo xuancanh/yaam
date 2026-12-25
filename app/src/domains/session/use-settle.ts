@@ -16,6 +16,7 @@ import { dispatch } from '../../core/store'
 import { browserClock, type ClockPort, type Disposable, type StatePort } from '../../core/ports'
 import { activeGroupOf } from './layout-state'
 import { finishedLine } from './runs'
+import { progressCount, progressOf, progressOutcome } from './session-progress'
 import { flowFor } from './session-flow'
 import { isDetachedAgent } from '../workspace/state'
 import {
@@ -320,12 +321,17 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
           // card silently instead of ringing the bell at every quiet point.
           if (!arm.continuation) {
             const last = agent.acp && agent.acpFeed?.at(-1)
+            // how far the plan got says more than "finished": all done, or where it stopped
+            const now = state.get().agents.find(a => a.id === id) ?? agent
+            const prog = progressOf(now, flowFor(id))
+            const outcome = progressOutcome(prog)
+            const count = progressCount(prog)
             if (last && last.kind === 'error') {
-              notify('done', 'YAAM · Session needs attention',
-                last.authRequired ? 'Check the agent sign-in on desktop.' : 'Open the session to review the failed turn.', id)
+              notify('done', `${agent.name} needs attention`,
+                [outcome, last.authRequired ? 'Check the agent sign-in on desktop.' : 'Open the session to review the failed turn.'].filter(Boolean).join(' · '), id)
             } else {
-              notify('done', `${agent.name} finished`,
-                finishedLine(agent, flowFor(id)) || (llm ? 'Watcher is preparing a status summary' : 'Open the session to review its output'), id)
+              notify('done', `${agent.name} finished${count ? ' · ' + count : ''}`,
+                [outcome, finishedLine(now, flowFor(id))].filter(Boolean).join(' · ') || (llm ? 'Watcher is preparing a status summary' : 'Open the session to review its output'), id)
             }
           }
         }

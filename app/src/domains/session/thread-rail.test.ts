@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { diffStats, latestPlan } from './ThreadRail'
+import { diffStats } from './ThreadRail'
+import { latestPlan } from './plan'
 import { guiLook, guiSurfaceProps } from './gui-look'
 
 describe('thread rail', () => {

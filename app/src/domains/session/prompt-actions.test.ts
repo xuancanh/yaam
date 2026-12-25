@@ -101,6 +101,16 @@ describe('createSessionPromptActions', () => {
     expect(useAppStore.getState().notifications[0].read).toBe(true)
   })
 
+  it('setIgnoreNeeds dismisses a raised flag and remembers the choice', () => {
+    const c = { ...ctx(fakePort()), dismissFlagged: vi.fn() }
+    const actions = createSessionPromptActions(c)
+    actions.setIgnoreNeeds('a1', true)
+    expect(c.dismissFlagged).toHaveBeenCalledWith('a1')
+    expect(get('a1')).toMatchObject({ status: 'running', ignoreNeeds: true })
+    actions.setIgnoreNeeds('a1', false)
+    expect(get('a1')?.ignoreNeeds).toBeUndefined()
+  })
+
   it('dismissNeeds on an attention-only session keeps its status', () => {
     useAppStore.setState({ agents: [agent({ status: 'idle', attention: true })], notifications: [] } as unknown as Partial<AppState>)
     createSessionPromptActions(ctx(fakePort())).dismissNeeds('a1')

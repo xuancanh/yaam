@@ -46,4 +46,12 @@ describe('createSessionAttention.setNeedsInput', () => {
     expect(h.ctx.logEvent).toHaveBeenCalledWith('escalate', 'a1', expect.any(String))
     expect(h.ctx.fireAddonHook).toHaveBeenCalledWith('onNeedsInput', expect.objectContaining({ sessionId: 'a1' }))
   })
+
+  it('raises nothing for a session whose needs alerts are ignored', () => {
+    const h = harness([agent({ ignoreNeeds: true })])
+    h.att.setNeedsInput('a1', 'Allow this command?')
+    expect(h.ctx.notify).not.toHaveBeenCalled()
+    expect(h.ctx.fireAddonHook).not.toHaveBeenCalled()
+    expect(h.stateRef.current.agents[0].status).toBe('running')
+  })
 })

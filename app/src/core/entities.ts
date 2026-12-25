@@ -398,6 +398,10 @@ export interface SessionRecord {
   /** the command the agent reported for resuming this conversation (OSC 7577,
    *  `yaam report --resume`); preferred over the agent type's resume command */
   reportedResume?: string
+  /** the user chose to ignore needs-action alerts from this session: a
+   *  detected prompt no longer flags it, notifies or escalates (a GUI thread's
+   *  approval still shows in the thread, quietly) */
+  ignoreNeeds?: boolean
   /** a GUI thread put to sleep while idle: its agent stopped, the next message wakes it */
   acpHibernated?: { at: number }
   /** the session's task_done report: once per board task */
@@ -1000,6 +1004,10 @@ export interface OrchestrationSettings {
   workMode?: 'tabs' | 'runs'
   /** Width of the Sidebar layout's run list (px, drag-resizable) */
   runListWidth?: number
+  /** Where a session's panels (Files, Changes, Terminal, ...) open: docked
+   *  beside the session (default), or as views in the pane's side rail that
+   *  replace the session's content while selected */
+  paneViews?: 'dock' | 'rail'
   /** How much of a GUI turn's tool work to show: folded recaps (default), every step, or none. */
   guiSteps?: 'summary' | 'all' | 'hidden'
   /** Show the session details rail beside GUI threads (hidden in narrow panes) */

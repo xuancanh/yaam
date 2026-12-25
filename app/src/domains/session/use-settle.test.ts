@@ -43,7 +43,7 @@ describe('createSessionSettle', () => {
     h.state.update(s => ({ ...s, agents: [agent({ acp: true, log: [{ t: 'err', x: 'private' }],
       acpFeed: [{ kind: 'error', id: 'failure', text: 'private', authRequired: true }] })] }))
     h.rt.finishGuiTurn('a1', 'private')
-    expect(h.deps.notify).toHaveBeenCalledExactlyOnceWith('done', 'YAAM · Session needs attention', 'Check the agent sign-in on desktop.', 'a1')
+    expect(h.deps.notify).toHaveBeenCalledExactlyOnceWith('done', expect.stringMatching(/needs attention$/), 'Check the agent sign-in on desktop.', 'a1')
   })
 
   it('bumpSettle schedules a quiet-period check that clears a resolved scanner-set "needs" prompt', () => {

@@ -7,6 +7,7 @@ import { PrCard } from './PrCard'
 import { BackgroundCard } from './BackgroundCard'
 import { detectServers } from './dev-servers'
 import { setPreview } from './preview-state'
+import { latestPlan } from './plan'
 import type { GuiChild } from '../../core/types'
 import { acpChildStop } from '../../core/native'
 import { childRunning, childStep, childTokens, childTree } from './child-sessions'
@@ -25,15 +26,6 @@ export function diffStats(diff: string) {
 }
 
 /** The latest plan as steps, from the feed's ✓ / → / ○ lines. */
-export function latestPlan(feed: AcpItem[]) {
-  const plan = feed.findLast(i => i.kind === 'plan')
-  if (!plan) return undefined
-  const steps = plan.text.split('\n').filter(Boolean).map(line => {
-    const mark = line.slice(0, 2)
-    return { text: line.slice(2), state: mark === '✓ ' ? 'done' : mark === '→ ' ? 'active' : 'todo' } as const
-  })
-  return steps.length ? steps : undefined
-}
 
 function useChanges(cwd: string | undefined, busy: boolean) {
   const [state, setState] = useState<{ cwd: string; branch: string; files: { path: string; status: string }[]; add: number; del: number }>()
@@ -114,7 +106,7 @@ function ServersCard({ id, feed }: { id: string; feed: AcpItem[] }) {
 }
 
 /** One subagent: what it is, how long it has run, what it is doing now. */
-function ChildRow({ agentId, child, depth }: { agentId: string; child: GuiChild; depth: number }) {
+export function ChildRow({ agentId, child, depth }: { agentId: string; child: GuiChild; depth: number }) {
   const running = childRunning(child)
   const elapsed = useElapsed(child, running)
   const step = childStep(child)

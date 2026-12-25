@@ -38,6 +38,9 @@ export interface SessionPromptActions {
    *  stop the pulse, resolve its card, and keep the same prompt from
    *  re-flagging while it stays on screen */
   dismissNeeds: (aid: string) => void
+  /** stop (or resume) raising needs-action alerts for one session; turning
+   *  it on also dismisses a flag that is up now */
+  setIgnoreNeeds: (aid: string, on: boolean) => void
 }
 
 export function useSessionPromptActions(ctx: PromptActionsCtx): SessionPromptActions {
@@ -49,7 +52,7 @@ export function useSessionPromptActions(ctx: PromptActionsCtx): SessionPromptAct
 export function createSessionPromptActions(ctx: PromptActionsCtx): SessionPromptActions {
   const { stateRef, flash, logEvent, armResponseWatch, clearFlagged } = ctx
   const port = ctx.port ?? realSessionProcessPort
-  return {
+  const actions: SessionPromptActions = {
     answerPrompt: (aid, num) => {
       const st = stateRef.current
       const agent = st.agents.find(a => a.id === aid)
@@ -167,6 +170,21 @@ export function createSessionPromptActions(ctx: PromptActionsCtx): SessionPrompt
       }, event, { sessionId: aid, taskId: event.taskId }))
     },
 
+    setIgnoreNeeds: (aid, on) => {
+      const agent = stateRef.current.agents.find(a => a.id === aid)
+      if (!agent || !!agent.ignoreNeeds === on) return
+      if (on && (agent.status === 'needs' || agent.attention)) actions.dismissNeeds(aid)
+      const event = createSessionActivity(stateRef.current, aid, {
+        category: 'decision', actor: 'user', kind: 'dismiss',
+        text: on ? 'Ignoring needs-action alerts from this session' : 'Needs-action alerts back on',
+      })
+      dispatch(s => withActivityTargets({
+        ...s,
+        agents: s.agents.map(a => a.id === aid ? { ...a, ignoreNeeds: on || undefined } : a),
+      }, event, { sessionId: aid, taskId: event.taskId }))
+      flash(on ? `Ignoring needs action from ${agent.name}` : `${agent.name} can flag you again`)
+    },
+
     dismissSuggestions: aid => {
       const event = createSessionActivity(stateRef.current, aid, {
         category: 'decision', actor: 'user', kind: 'dismiss', text: 'Dismissed suggestions',
@@ -178,4 +196,5 @@ export function createSessionPromptActions(ctx: PromptActionsCtx): SessionPrompt
       }, event, { sessionId: aid, taskId: event.taskId }))
     },
   }
+  return actions
 }

@@ -15,6 +15,8 @@ import { estimateLogUsage, estimateOutputUsage } from '../../core/usage'
 import { findTaskForAgentInState } from '../board/task-state'
 import { isDetachedAgent } from '../workspace/state'
 import { createSessionActivity, withActivityTargets } from '../activity/history'
+import { progressLine, progressOf } from './session-progress'
+import { flowFor } from './session-flow'
 
 export interface SessionAttentionCtx {
   stateRef: MutableRefObject<AppState>
@@ -89,6 +91,12 @@ export function createSessionAttention(ctx: SessionAttentionCtx): SessionAttenti
       // a detached workspace's sessions are flagged in the satellite window —
       // flagging here writes state the next ws:sync merge would clobber
       if (isDetachedAgent(stateRef.current, agent)) return
+      // ignored: a terminal stays as it is (screen detection guesses); a GUI
+      // thread really waits, so it shows Waiting but raises nothing
+      if (agent.ignoreNeeds) {
+        if (agent.acp) dispatch(s => ({ ...s, agents: s.agents.map(a => a.id === id ? { ...a, status: 'needs' as const, escReason: question } : a) }))
+        return
+      }
       dispatch(s => {
         const msg = {
           id: mkId('m'), role: 'master' as const, kind: 'escalate' as const, escFor: id,
@@ -111,7 +119,9 @@ export function createSessionAttention(ctx: SessionAttentionCtx): SessionAttenti
         return { ...withStatus, workspaceData: { ...s.workspaceData, [wid]: { ...d, messages: d.messages.concat([msg]).slice(-200) } } }
       })
       logEvent('escalate', id, `${agent.name} is asking for input: ${question.slice(0, 64)}`)
-      notify('escalate', `${agent.name} needs your input`, question.slice(0, 80), id)
+      // where it got to helps decide whether to answer now
+      const at = progressLine(progressOf(agent, flowFor(id)))
+      notify('escalate', `${agent.name} needs your input`, question.slice(0, 80) + (at ? ` (${at.slice(0, 60)})` : ''), id)
       fireAddonHook('onNeedsInput', { sessionId: id, name: agent.name, question })
     },
 

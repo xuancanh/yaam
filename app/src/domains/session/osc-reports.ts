@@ -4,6 +4,7 @@
 // session it comes from, like Claude's hooks. 7577 names a command YAAM may run
 // later, so Rust checks its signature against the session's OSC7577_TOKEN.
 import { dispatch } from '../../core/store'
+import { reportProgress } from './session-progress'
 import type { Agent } from '../../core/types'
 import { reportState } from './worker-contract'
 import type { WorkerDeps } from './worker-contract'
@@ -53,6 +54,7 @@ const KIND: Record<string, string> = { permission: 'Waiting for your approval', 
  *  blocks (a trust dialog before the program reports for itself). */
 export function applyStatus(deps: WorkerDeps, agent: Agent, r: StatusReport) {
   if (r.state === 'clear') return
+  if (!r.id && r.progress != null) reportProgress(agent.id, r.progress)
   if (r.id && r.state !== 'blocked') return
   const note = r.msg || r.title || (r.state === 'blocked' ? KIND[r.kind ?? ''] : undefined)
   const state = r.state === 'error' ? 'idle' : r.state

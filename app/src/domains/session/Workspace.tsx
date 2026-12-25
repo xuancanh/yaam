@@ -6,6 +6,7 @@ import { useActions, useConductorSelector, shallowEqual, shallowEqualIgnoringOut
 import { ACCENT, hexToRgba, indicatorColor, TAB_COLORS, uiTint } from '../../core/data'
 import type { Agent, BoardTask, TabGroup } from '../../core/types'
 import { IC, Icon } from '../../components/ui'
+import { TabProgress } from './ProgressViews'
 import { ContextMenu } from '../../components/ContextMenu'
 import { ColorSwatches } from '../../components/ColorSwatches'
 import { WorkModeSwitch, NewWorkButtons } from './WorkModeSwitch'
@@ -53,7 +54,9 @@ function TabContextMenu({ menu, onClose }: { menu: TabMenuState; onClose: () => 
   // the color highlight tracks the live agent record, not the snapshot the
   // menu opened with
   const liveColor = useConductorSelector(x => x.agents.find(a => a.id === menu.agent.id)?.color)
-  const { moveSessionToWorkspace, setTabColor, runAddonContribution } = useActions()
+  const { moveSessionToWorkspace, setTabColor, runAddonContribution, dismissNeeds, setIgnoreNeeds } = useActions()
+  const live = useConductorSelector(x => x.agents.find(a => a.id === menu.agent.id))
+  const flagged = live?.status === 'needs' || !!live?.attention
   // addon commands that act on a session (context: session)
   const addonsList = useConductorSelector(x => x.addons)
   const sessionCmds = contributedCommands({ addons: addonsList }).filter(c => c.command.context === 'session')
@@ -74,6 +77,22 @@ function TabContextMenu({ menu, onClose }: { menu: TabMenuState; onClose: () => 
         </>
       )}
     >
+        <div className="mono" style={{ fontSize: 9, letterSpacing: .7, color: 'var(--dim)', padding: '6px 9px 0' }}>NEEDS ACTION</div>
+        {flagged && (
+          <button role="menuitem" className="context-menu-item" title="Clear the alert without answering; the same prompt won't flag again"
+            onClick={() => { onClose(); dismissNeeds(menu.agent.id) }}>
+            <Icon paths={['M5 12l4 4 10-10']} size={13} stroke={1.8} />
+            <span style={{ flex: 1 }}>{live?.status === 'needs' ? 'Dismiss needs action' : 'Mark as seen'}</span>
+          </button>
+        )}
+        <button role="menuitemcheckbox" aria-checked={!!live?.ignoreNeeds} className="context-menu-item"
+          title="A detected prompt no longer flags, notifies or escalates this session"
+          onClick={() => { onClose(); setIgnoreNeeds(menu.agent.id, !live?.ignoreNeeds) }}>
+          <Icon paths={IC.bellOff} size={13} stroke={1.7} />
+          <span style={{ flex: 1 }}>Ignore needs action</span>
+          {live?.ignoreNeeds && <span style={{ fontSize: 11 }}>✓</span>}
+        </button>
+        <div style={{ borderTop: '1px solid var(--line)', margin: '4px 0' }} />
         <div className="mono" style={{ fontSize: 9, letterSpacing: .7, color: 'var(--dim)', padding: '6px 9px 0' }}>TAB COLOR</div>
         <ColorSwatches colors={TAB_COLORS} current={liveColor} onPick={c => setTabColor(menu.agent.id, c)} />
         <div className="mono" style={{ fontSize: 9, letterSpacing: .7, color: 'var(--dim)', padding: '6px 9px 0' }}>THEME FOR THIS TAB</div>
@@ -449,7 +468,10 @@ export function Workspace() {
     e.preventDefault()
     dismissNeeds(a.id)
   }
-  const tabDot = (a: Agent) => {
+  const tabDot = (a: Agent) => <>{tabDotOnly(a)}{a.ignoreNeeds && (
+    <span title="Needs-action alerts ignored" style={{ display: 'inline-flex', color: 'var(--faint)', flexShrink: 0 }}><Icon paths={IC.bellOff} size={10} stroke={1.8} /></span>
+  )}</>
+  const tabDotOnly = (a: Agent) => {
     const flash = a.status === 'needs' || a.attention
     const state = sessionState(a)
     const active = state.pulse
@@ -515,6 +537,7 @@ export function Workspace() {
                     {a?.name ?? `empty · ${g.slots.length} pane${g.slots.length > 1 ? 's' : ''}`}
                   </span>
                   {a && <span className="mono" style={repoStyle}>{a.repo}</span>}
+                  {a && <TabProgress agent={a} />}
                 </button>
               )
               return a
@@ -548,12 +571,13 @@ export function Workspace() {
                       onContextMenu={e => openTabMenu(e, a)}
                       aria-label={`${a.name} · ${a.repo}`}
                       style={{
-                        display: 'flex', alignItems: 'center', gap: 6, padding: '4px 9px', borderRadius: 7,
+                        display: 'flex', alignItems: 'center', gap: 6, padding: '4px 9px', borderRadius: 7, position: 'relative',
                         background: active ? hexToRgba(uiTint(a.color), 0.16) : 'transparent', border: 'none',
                       }}
                     >
                       {tabDot(a)}
                       <span style={{ fontSize: 12, fontWeight: 600, color: active ? 'var(--text)' : 'var(--mut2)', whiteSpace: 'nowrap' }}>{a.name}</span>
+                      <TabProgress agent={a} />
                     </button>
                     </SessionHoverPreview>
                   )
@@ -581,6 +605,7 @@ export function Workspace() {
               {tabDot(a)}
               <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--mut2)', whiteSpace: 'nowrap' }}>{a.name}</span>
               <span className="mono" style={repoStyle}>{a.repo}</span>
+              <TabProgress agent={a} />
             </button>
             </SessionHoverPreview>
           ))}

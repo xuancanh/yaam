@@ -22,6 +22,8 @@ import { hasCreds } from '../../llm/client'
 import { createSessionActivity, withActivityTargets } from '../activity/history'
 import { captureSessionChanges } from './change-history'
 import { transcriptEventsFor } from './transcript-events'
+import { progressOf, progressOutcome } from './session-progress'
+import { flowFor } from './session-flow'
 import { formatUsage, usageFromTranscript } from './run-usage'
 import { untrustedBlock } from '../../llm/untrusted'
 
@@ -227,10 +229,12 @@ export function coordinateSessionExit(e: SessionExitEvent, p: SessionExitPorts):
       }
     } else {
       logEvent(failed ? 'escalate' : 'done', e.id, `${agent.name} ${failed ? guiFailure ?? 'failed · exit ' + code : 'finished'}`)
+      // where its plan got before the process ended
+      const outcome = progressOutcome(progressOf(agent, flowFor(e.id)))
       notify(
         failed ? 'escalate' : 'done',
         `${agent.name} ${failed ? 'exited with an error' : 'finished'}`,
-        failed ? guiFailure ?? 'exit code ' + code + ' · ' + agent.repo : `session ended · ${agent.repo}`,
+        [outcome, failed ? guiFailure ?? 'exit code ' + code + ' · ' + agent.repo : `session ended · ${agent.repo}`].filter(Boolean).join(' · '),
         e.id,
       )
       if (!taskFor) {

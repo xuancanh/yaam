@@ -1,3 +1,4 @@
+import { RowProgress } from '../session/ProgressViews'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { MouseEvent } from 'react'
 import { useActions, useConductorSelector, shallowEqual } from '../../store'
@@ -49,6 +50,7 @@ function runTitle(run: RunRef): string {
 
 /** One selectable run row: status dot, title, working folder, live diff stats,
  *  and an inline start for unstarted tasks (backlog). */
+
 function RunRow({ run, linkedTask, stats, selected, shortcut, showDetails, briefsOn, showFolder = true, showStatus = true, approval, onSelect }: {
   run: RunRef
   linkedTask?: BoardTask
@@ -66,7 +68,7 @@ function RunRow({ run, linkedTask, stats, selected, shortcut, showDetails, brief
   approval?: Escalation
   onSelect: () => void
 }) {
-  const { startTask, answerPrompt, approve, deny } = useActions()
+  const { startTask, answerPrompt, approve, deny, dismissNeeds, setIgnoreNeeds } = useActions()
   const agent = run.agent
   const task = run.kind === 'task' ? run.task : linkedTask
   const st = runStatusLabel(run)
@@ -108,6 +110,7 @@ function RunRow({ run, linkedTask, stats, selected, shortcut, showDetails, brief
             <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5l11 7-11 7z" /></svg>
           </span>
         )}
+        {agent?.ignoreNeeds && <span title="Needs-action alerts ignored for this session" style={{ display: 'flex', color: 'var(--faint)', flexShrink: 0 }}><Icon paths={IC.bellOff} size={11} stroke={1.8} /></span>}
         {shortcut != null && <span className="mono reveal-on-hover" style={{ fontSize: 9, color: 'var(--faint)', flexShrink: 0 }}>⌘{shortcut}</span>}
       </div>
       <div className="mono" style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', fontSize: 10, paddingLeft: 15, minWidth: 0 }}>
@@ -130,6 +133,7 @@ function RunRow({ run, linkedTask, stats, selected, shortcut, showDetails, brief
           </span>
         )}
       </div>
+      {agent && agent.status !== 'needs' && <RowProgress agent={agent} />}
       {agent?.status === 'needs' && (() => {
         const reason = approval?.reason || agent.escReason || agent.actionNeeded
         const options = approval?.options ?? []
@@ -164,6 +168,16 @@ function RunRow({ run, linkedTask, stats, selected, shortcut, showDetails, brief
                     </span>
                   </>
                 )}
+              <span role="button" title="Clear the alert without answering; the same prompt won't flag again" style={{ ...chip, color: 'var(--mut)', borderStyle: 'dashed' }}
+                onClick={e => act(e, () => dismissNeeds(agent.id))}>
+                Dismiss
+              </span>
+              {!agent.acp && (
+                <span role="button" title="Stop flagging this session as needing action (undo from its tab menu or the pane's More menu)" style={{ ...chip, color: 'var(--dim)', border: 'none', padding: '2px 4px' }}
+                  onClick={e => act(e, () => setIgnoreNeeds(agent.id, true))}>
+                  Ignore
+                </span>
+              )}
             </div>
           </div>
         )
