@@ -53,6 +53,7 @@ export function AppearanceSection() {
   const a = { ...APPEARANCE_DEFAULTS, ...s.appearance }
   const autoReview = useConductorSelector(x => x.settings.guiAutoReview) ?? true
   const restoreThreads = useConductorSelector(x => x.settings.guiRestore) ?? true
+  const paneViews = useConductorSelector(x => x.settings.paneViews) ?? 'dock'
   const patch = (p: AppearanceSettings) => updateSettings({ appearance: { ...s.appearance, ...p } })
   return (
     <>
@@ -102,6 +103,12 @@ export function AppearanceSection() {
         </AppearanceRow>
         <AppearanceRow label="Reopen threads on launch" detail="GUI threads that were connected when YAAM quit reconnect on the next launch and reload their conversation where the agent supports it. Threads you stopped stay stopped.">
           <Switch on={restoreThreads} onToggle={() => updateSettings({ guiRestore: !restoreThreads })} />
+        </AppearanceRow>
+        <AppearanceRow label="Session panels" detail="Docked: Files, Changes, Terminal and the other panels open beside the session. Side rail: they sit in a strip on the pane's left edge with the agent, and picking one replaces the pane's content. Any panel can still be docked by hand.">
+          <select value={paneViews} onChange={e => updateSettings({ paneViews: e.target.value === 'rail' ? 'rail' : undefined })} style={{ ...FIELD_STYLE, width: 160 }}>
+            <option value="dock">Docked beside</option>
+            <option value="rail">Side rail</option>
+          </select>
         </AppearanceRow>
         <AppearanceRow label="Open Changes after a turn" detail="When a GUI turn edits files, show what it changed. Skipped if you opened or closed Changes during the turn; closing it once stops it for that thread.">
           <Switch on={autoReview} onToggle={() => updateSettings({ guiAutoReview: !autoReview })} />

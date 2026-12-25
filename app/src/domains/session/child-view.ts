@@ -4,6 +4,7 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { AcpItem, Agent, GuiChild } from '../../core/types'
 import { childRunning } from './child-sessions'
+import { flowFor } from './session-flow'
 
 const open = new Map<string, string>()
 const listeners = new Set<() => void>()
@@ -38,6 +39,13 @@ export function threadChildren(agent: Agent): Record<string, GuiChild> {
   const all: Record<string, GuiChild> = { ...agent.acpLive?.children }
   for (const c of feedChildren(agent.acpFeed ?? [])) if (!all[c.id]) all[c.id] = c
   return all
+}
+
+/** Whether a session has subagents worth a panel entry: a thread's children,
+ *  or the subagent calls a terminal session's timeline recorded. */
+export function hasSubagents(agent: Agent): boolean {
+  if (agent.acp) return Object.keys(threadChildren(agent)).length > 0
+  return flowFor(agent.id).some(s => s.type === 'tool' && s.kind === 'agent')
 }
 
 export const anyRunning = (children: Record<string, GuiChild>) => Object.values(children).some(childRunning)

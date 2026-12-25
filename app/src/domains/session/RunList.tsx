@@ -1,21 +1,18 @@
-// The run ledger on screen: a live status line for the pane header, the
-// Tasks list in the Activity panel, and compact recent-run rows for the hover
-// card and Control Center. Same view for terminal sessions and GUI threads.
+// The run ledger on screen: a live status line for the pane header and
+// compact recent-run rows for the hover card and Control Center (the full
+// list with each run's actions is the Activity panel). Same view for terminal
+// sessions and GUI threads.
 import { useEffect, useState } from 'react'
 import type React from 'react'
 import type { Agent, SessionRun } from '../../core/types'
 import { useConductorSelector } from '../../store'
-import { Markdown } from '../../components/Markdown'
-import { resolveTermPath } from '../../core/terminal-links'
 import { flowFor, onFlow } from './session-flow'
-import { requestOpenFile } from './open-file-bus'
-import { RUN_STATUS, formatDuration, liveStepOf, runFacts } from './runs'
+import { RUN_STATUS, formatDuration, liveStepOf } from './runs'
 import { ago } from './time-ago'
 
 const firstLine = (s?: string) => (s ?? '').replace(/```[\s\S]*?```/g, ' ').replace(/[*_`#>]/g, '').split('\n').map(l => l.trim()).find(Boolean) ?? ''
 const plain = (s?: string) => (s ?? '').replace(/```[\s\S]*?```/g, '[code]').replace(/[*_`#>]/g, '').replace(/\s+/g, ' ').trim()
 const clamp = (n: number) => ({ display: '-webkit-box', WebkitLineClamp: n, WebkitBoxOrient: 'vertical' as const, overflow: 'hidden' })
-const stamp = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 
 /** Re-render each second while a run is live, and on each transcript step. */
 function useTick(id: string, live: boolean) {
@@ -73,81 +70,10 @@ export function RunTicker({ id, onOpen }: { id: string; onOpen: () => void }) {
   )
 }
 
-function RunRow({ agent, run, step, open, onToggle, onJump }: {
-  agent: Agent; run: SessionRun; step?: string; open: boolean; onToggle: () => void; onJump?: (item: string) => void
-}) {
-  const st = RUN_STATUS[run.status]
-  const live = run.status === 'running'
-  const facts = runFacts(run)
-  return (
-    <div style={{ borderBottom: '1px solid var(--line-soft)', background: live ? 'var(--accent-faint)' : undefined }}>
-      <button onClick={onToggle} aria-expanded={open} style={{ display: 'grid', gap: 4, width: '100%', textAlign: 'left', padding: '10px 12px', background: 'none', border: 'none', cursor: 'pointer', color: 'inherit' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 10.5 }}>
-          <Dot status={run.status} />
-          <span className="mono" style={{ fontSize: 9.5, fontWeight: 600, letterSpacing: .4, color: st.color }}>{st.label.toUpperCase()}</span>
-          <span className="mono" style={{ color: 'var(--dim)', whiteSpace: 'nowrap', marginLeft: 'auto' }}>{stamp(run.startedAt)}{run.endedAt || live ? ' · ' + elapsed(run) : ''}</span>
-        </div>
-        <div style={{ fontSize: 12.5, lineHeight: 1.4, color: run.ask ? 'var(--text)' : 'var(--dim)', ...(open ? { whiteSpace: 'pre-wrap', wordBreak: 'break-word' as const } : clamp(2)) }}>
-          {run.ask || 'Prompt not captured'}
-        </div>
-        {live && step && <div className="mono" style={{ fontSize: 11, color: 'var(--accent)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{step}</div>}
-        {!open && run.result && <div style={{ fontSize: 11.5, lineHeight: 1.45, color: 'var(--mut)', ...clamp(2) }}>{plain(run.result)}</div>}
-        {facts.length > 0 && <div className="mono" style={{ fontSize: 10, color: run.errors ? 'var(--mut)' : 'var(--dim)' }}>{facts.join(' · ')}</div>}
-      </button>
-      {open && (
-        <div style={{ padding: '0 12px 12px', display: 'grid', gap: 9 }}>
-          {run.result && <div className="gui-prose selectable" style={{ fontSize: 12, borderLeft: `2px solid ${st.color}`, paddingLeft: 10 }}><Markdown text={run.result} /></div>}
-          {!run.result && !live && <div style={{ fontSize: 11.5, color: 'var(--dim)' }}>No reply recorded for this ask.</div>}
-          {!!run.files?.length && (
-            <div style={{ display: 'grid', gap: 2 }}>
-              {run.files.map(f => (
-                <button key={f.path} className="mono" title={`Open ${f.path}`}
-                  onClick={() => requestOpenFile(agent.id, resolveTermPath(f.path, agent.cwd || ''))}
-                  style={{ display: 'flex', gap: 8, alignItems: 'baseline', background: 'none', border: 'none', padding: '1px 0', cursor: 'pointer', fontSize: 10.5, color: 'var(--text2)', textAlign: 'left', minWidth: 0 }}>
-                  <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.path}</span>
-                  {f.add != null && <span style={{ color: 'var(--green)' }}>+{f.add}</span>}
-                  {f.del != null && <span style={{ color: 'var(--red-soft)' }}>−{f.del}</span>}
-                </button>
-              ))}
-            </div>
-          )}
-          {onJump && run.item && <button className="link-btn" onClick={() => onJump(run.item!)} style={{ justifySelf: 'start', fontSize: 11, color: 'var(--accent)' }}>Show in thread ›</button>}
-        </div>
-      )}
-    </div>
-  )
-}
-
 /** Scroll a GUI thread to one of its messages. */
 export function jumpToFeedItem(item: string) {
   const el = document.querySelector(`[data-feed-item="${CSS.escape(item)}"]`)
   el?.scrollIntoView({ block: 'start', behavior: 'smooth' })
-}
-
-/** Every ask in a session, newest first, with what it did and how it ended. */
-export function RunList({ id }: { id: string }) {
-  const { agent, run: newest, step } = useRunNow(id)
-  const [open, setOpen] = useState<string | null>(null)
-  const runs = agent?.runs ?? []
-  if (!agent || !runs.length) {
-    return <div style={{ padding: '28px 16px', textAlign: 'center', color: 'var(--dim)', fontSize: 12, lineHeight: 1.5 }}>
-      No tasks yet. Each thing you ask this session shows here with what it did and how it ended.
-    </div>
-  }
-  const done = runs.filter(r => r.status === 'done').length
-  const time = runs.reduce((n, r) => n + (r.endedAt ? r.endedAt - r.startedAt : 0), 0)
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column' }}>
-      <div className="mono" style={{ padding: '7px 12px', fontSize: 10, color: 'var(--dim)', borderBottom: '1px solid var(--line)' }}>
-        {runs.length} ask{runs.length === 1 ? '' : 's'} · {done} done · {formatDuration(time)} working
-      </div>
-      {[...runs].reverse().map(r => (
-        <RunRow key={r.id} agent={agent} run={r} step={r === newest ? step : undefined}
-          open={open === r.id} onToggle={() => setOpen(o => o === r.id ? null : r.id)}
-          onJump={agent.acp ? jumpToFeedItem : undefined} />
-      ))}
-    </div>
-  )
 }
 
 /** A few recent runs as one-liners, for the hover card. */

@@ -13,9 +13,8 @@ import { QuestionCard } from './QuestionCard'
 import { ThreadFind } from './ThreadFind'
 import { PastConversations } from './PastConversations'
 import { onThreadFind } from './thread-find'
-import { PreviewPanel } from './PreviewPanel'
 import { detectServers } from './dev-servers'
-import { offerPreview, usePreview } from './preview-state'
+import { offerPreview } from './preview-state'
 import { requestTurnReview } from './turn-diff'
 import { guiSurfaceProps, useGuiLook } from './gui-look'
 import { GuiContext } from './GuiContext'
@@ -549,7 +548,6 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
   // The opening message of a new thread waits here until the agent is ready.
   const boot = !feed.length && !stopped ? live?.boot : undefined
   const empty = !feed.length && !stopped && !boot
-  const preview = usePreview(id)
   // A server the agent started in this turn opens once beside the thread.
   const fresh = useMemo(() => detectServers(feed.slice(feed.findLastIndex(i => i.kind === 'user') + 1)), [feed])
   // Only while the turn runs or just after, never for an old thread reopened.
@@ -751,7 +749,6 @@ export function GuiPane({ agent: initial, active, toggleChanges, changesOpen, op
         </div>
       </div>
     </div>
-    {preview && <PreviewPanel id={id} url={preview} />}
     {rail
       ? <ThreadRail agent={agent} onPast={() => setPast(true)} onSide={() => sideThread(id)} onFork={() => void forkThread(id)} onReview={() => { if (!changesOpen) toggleChanges() }} onReviewTurn={reviewTurn} onHide={() => updateSettings({ guiRail: false })} />
       : <button className="icon-btn gui-rail-toggle" aria-label="Show session details" title="Show session details"

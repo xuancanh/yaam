@@ -744,6 +744,14 @@ button {
 }
 .tab-btn > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .tab-btn > .tab-dot-dismiss { overflow: visible; }
+.tab-btn { position: relative; }
+/* plan / reported progress on a session tab and its Sidebar row */
+.tab-btn > .tab-progress-count { flex-shrink: 0; min-width: auto; font-size: 9.5px; color: var(--dim); }
+.tab-progress { position: absolute; left: 9px; right: 9px; bottom: 3px; height: 2px; border-radius: 2px; background: var(--line2); overflow: hidden; pointer-events: none; }
+.tab-progress > span, .row-progress-bar > span { display: block; height: 100%; border-radius: 2px; background: var(--mut); transition: width .3s ease; }
+.tab-progress[data-live] > span, .row-progress-bar[data-live] > span { background: var(--accent); }
+.row-progress { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; padding-left: 15px; font-size: 10px; }
+.row-progress-bar { width: 44px; height: 3px; border-radius: 2px; background: var(--line2); flex-shrink: 0; overflow: hidden; }
 .tab-dot-dismiss:hover { background: var(--line2); }
 .tab-btn:hover {
   background: var(--panel2);
@@ -1240,6 +1248,32 @@ span.gui-file { cursor: default; }
 .collapse-bar-btn { background: transparent; border: none; border-radius: 7px; cursor: pointer; color: var(--dim); width: 24px; }
 .collapse-bar-btn:hover { background: var(--panel2); color: var(--text2); }
 .collapse-bar-btn:focus-visible { outline: 2px solid var(--accent-border); outline-offset: 1px; }
+
+/* session pane side rail: the session plus panels shown as views */
+.pane-rail { width: 40px; flex-shrink: 0; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 6px 0; background: var(--panel); border-right: 1px solid var(--line); overflow-y: auto; scrollbar-width: none; }
+.pane-rail-sep { width: 18px; height: 1px; background: var(--line2); margin: 3px 0; flex-shrink: 0; }
+.pane-rail-btn { position: relative; width: 30px; height: 30px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; background: transparent; border: none; border-radius: 8px; cursor: pointer; color: var(--dim); }
+.pane-rail-btn:hover { background: var(--panel2); color: var(--text2); }
+.pane-rail-btn[data-open] { color: var(--mut2); }
+.pane-rail-btn[aria-selected="true"] { background: var(--accent-soft); color: var(--accent); }
+.pane-rail-btn[aria-selected="true"]::before { content: ''; position: absolute; left: -5px; top: 7px; bottom: 7px; width: 2px; border-radius: 2px; background: var(--accent); }
+.pane-rail-btn:focus-visible { outline: 2px solid var(--accent-border); outline-offset: 1px; }
+.pane-rail-badge { position: absolute; top: 1px; right: 0; min-width: 13px; height: 13px; padding: 0 3px; border-radius: 7px; background: var(--amber); color: var(--bg); font-size: 8.5px; font-weight: 700; line-height: 13px; text-align: center; }
+
+/* Activity panel: one card per ask, with its actions */
+.activity-entry { border-bottom: 1px solid var(--line-soft); }
+.activity-entry[data-live] { background: var(--accent-faint); }
+.activity-entry-head { display: grid; gap: 4px; width: 100%; text-align: left; padding: 10px 12px; background: none; border: none; cursor: pointer; color: inherit; }
+.activity-entry-head:hover { background: rgba(128,128,128,.05); }
+.activity-label { font-family: var(--font-mono); font-size: 9px; letter-spacing: .6px; color: var(--faint); margin: 0 0 4px; }
+.activity-step { display: flex; align-items: center; gap: 7px; padding: 2px 0; font-size: 11.5px; min-width: 0; }
+.activity-step-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--line2); }
+.activity-step[data-status="error"] .activity-step-dot { background: var(--red-soft); }
+.activity-step[data-status="running"] .activity-step-dot { background: var(--amber); animation: cpulse 1.4s ease-in-out infinite; }
+.activity-step-label { flex: 1; min-width: 0; text-align: left; background: none; border: none; padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }
+button.activity-step-label:hover { text-decoration: underline; }
+.preview-server { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg3); color: var(--text2); cursor: pointer; font-size: 12px; text-align: left; }
+.preview-server:hover { border-color: var(--line2); background: var(--panel2); }
 .ws-dot:hover > span { transform: scale(1.35); }
 .ws-dot > span { transition: transform .12s; }
 .ws-resize:hover, .ws-resize:focus-visible { background: linear-gradient(90deg, transparent 2px, var(--accent-border) 2px, var(--accent-border) 4px, transparent 4px); outline: none; }

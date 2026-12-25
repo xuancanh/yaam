@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useActions, useConductorSelector } from '../../store'
 import { ACCENT } from '../../core/data'
@@ -8,7 +8,6 @@ import { clearFocusedSession, setFocusedSession } from '../../core/focus-session
 import type { Agent } from '../../core/types'
 import { AgentAvatar, EditableName, IC, Icon, StatusPill } from '../../components/ui'
 import { confirmAction } from '../../components/Confirm'
-import { HistoryList } from '../../components/HistoryList'
 import { ContextMenu } from '../../components/ContextMenu'
 import { ChatPane } from '../chat/ChatPane'
 import { TaskReviewFooter, WatcherChat } from '../board/WatcherChat'
@@ -31,8 +30,14 @@ import { QuickShell, disposeQuickShell, onQuickShellToggle } from './QuickShell'
 import { WorktreeMergeBar } from './WorktreeMergeBar'
 import { AddonFrame } from '../addons/AddonFrame'
 import { QuickPromptsPanel } from './QuickPromptsPanel'
-import { FlowPanel } from './FlowPanel'
-import { RunList, RunTicker } from './RunList'
+import { ActivityPanel } from './ActivityPanel'
+import { SearchPanel } from './SearchPanel'
+import { SubagentsPanel } from './SubagentsPanel'
+import { PreviewPanel } from './PreviewPanel'
+import { onPreviewFocus, setPreview, showPreview, usePreview } from './preview-state'
+import { hasSubagents, useOpenChild } from './child-view'
+import { onPanelRequest } from './pane-panel-bus'
+import { RunTicker } from './RunList'
 import { onAddonPanel } from '../addons/addon-ui-bus'
 import { panelAddons } from '../addons/contributions'
 import type { AddonViewContext } from '../../core/entities'
@@ -46,29 +51,37 @@ const gitTouched = new Map<string, number>()
 const gitAutoOpened = new Set<string>()
 /** sessions whose user closed an auto-opened Changes: stop offering it */
 const gitDeclined = new Set<string>()
-// where each panel docks — left/right (beside) or bottom (below, full width
-// for split layouts where a side dock is too cramped)
-type PanelDock = 'left' | 'right' | 'bottom'
-const gitDockCache = new Map<string, PanelDock>()
-const filesDockCache = new Map<string, PanelDock>()
+// where each panel docks: left/right (beside), bottom (below, full width for
+// split layouts where a side dock is too cramped), or view (an entry in the
+// pane's side rail that replaces the session's content while selected)
+type PanelDock = 'left' | 'right' | 'bottom' | 'view'
+// 'history' is the Activity panel: runs with their actions, and the event log
+type PanelId = 'files' | 'search' | 'git' | 'shell' | 'preview' | 'history' | 'subagents' | 'watcher' | 'prompts' | 'addon'
+type ViewId = 'main' | PanelId
+type PaneViews = 'dock' | 'rail'
+const PANEL_ORDER: PanelId[] = ['files', 'search', 'git', 'shell', 'preview', 'history', 'subagents', 'watcher', 'prompts', 'addon']
+// search docks left so the file a hit opens shows in Files on the right
+const DEFAULT_DOCK: Record<PanelId, PanelDock> = {
+  files: 'right', search: 'left', git: 'right', shell: 'bottom', preview: 'right', history: 'right', subagents: 'right',
+  watcher: 'bottom', prompts: 'right', addon: 'right',
+}
+// docks chosen by hand, per session; a change of Settings → Session panels
+// drops them so every panel follows the new default
+const dockCache = new Map<string, { mode: PaneViews; docks: Partial<Record<PanelId, PanelDock>> }>()
+// which side-rail entry fills the pane: the session itself or a panel
+const viewCache = new Map<string, ViewId>()
 // the task-watcher conversation, docked beside the session when it works a task
 const watcherOpenCache = new Map<string, boolean>()
-const watcherDockCache = new Map<string, PanelDock>()
 // the session's durable activity (tasks, work evidence, and user actions)
 const historyOpenCache = new Map<string, boolean>()
-const historyDockCache = new Map<string, PanelDock>()
-const historyTabCache = new Map<string, 'tasks' | 'events'>()
+const searchOpenCache = new Map<string, boolean>()
+const subagentsOpenCache = new Map<string, boolean>()
 // the quick shell — a scratch terminal in the session's folder (⌘J)
 const shellOpenCache = new Map<string, boolean>()
-const shellDockCache = new Map<string, PanelDock>()
-// native panels: quick prompts and the session flow timeline
+// native panels: quick prompts
 const promptsOpenCache = new Map<string, boolean>()
-const promptsDockCache = new Map<string, PanelDock>()
-const flowOpenCache = new Map<string, boolean>()
-const flowDockCache = new Map<string, PanelDock>()
 // addon panel: which addon is docked (by id) and the context it was opened with
 const addonPanelCache = new Map<string, { addonId: string; context: AddonViewContext } | null>()
-const addonDockCache = new Map<string, PanelDock>()
 // drag-resizable split ratios: each dock area's share of the pane
 const splitCache = new Map<string, { left: number; right: number; bottom: number }>()
 // "full tab" mode: the docked panels take the whole pane, terminal hidden
@@ -116,7 +129,16 @@ function DockStrip({ label, dock, onDock, onPopup, onClose, full, onToggleFull, 
       >
         <Icon paths={['M4 5h16v14H4z', 'M4 13h16']} size={12} stroke={1.7} />
       </button>
-      {onToggleFull && (
+      <button
+        className="icon-btn"
+        title="Show in the pane's side rail: picking it replaces the session's content"
+        aria-label="Show in the side rail"
+        style={{ width: 22, height: 22, borderRadius: 6, color: dock === 'view' ? 'var(--accent)' : undefined }}
+        onClick={e => { e.stopPropagation(); onDock('view') }}
+      >
+        <Icon paths={['M4 5h16v14H4z', 'M8 5v14', 'M5.5 9h1', 'M5.5 12h1']} size={12} stroke={1.7} />
+      </button>
+      {onToggleFull && dock !== 'view' && (
         <button
           className="icon-btn"
           title={full ? 'Restore the terminal' : 'Expand to the full tab (hide the terminal)'}
@@ -156,7 +178,7 @@ function DockStrip({ label, dock, onDock, onPopup, onClose, full, onToggleFull, 
 // Memoized: Workspace re-renders on layout and status changes, and every pane's
 // docked panels (diffs, file tree) re-rendered with it.
 export const Pane = memo(function Pane({ agent, index, active, showRing, maximized, standalone }: { agent: Agent; index: number; active: boolean; showRing: boolean; maximized: boolean; standalone?: boolean }) {
-  const { setActivePane, openPanel, resume, stopSession, toggleMaximize, minimizePane, renameSession, refreshTerminal, archiveSession, deleteSession } = useActions()
+  const { updateSettings, dismissNeeds, setIgnoreNeeds, setActivePane, openPanel, resume, stopSession, toggleMaximize, minimizePane, renameSession, refreshTerminal, archiveSession, deleteSession } = useActions()
   // the board task this session is working (drives the review footer in Changes)
   const task = useConductorSelector(x => x.tasks.find(t =>
     !t.archived && (t.agentId === agent.id || (t.agentIds ?? []).includes(agent.id))))
@@ -189,35 +211,53 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
     setGitOpen(true)
   }), [agent.id, agent.acp, autoReview])
   const repo = useRepoStatus(agent)
-  const [gitDock, setGitDock] = useState<PanelDock>(gitDockCache.get(agent.id) ?? 'right')
-  const [filesDock, setFilesDock] = useState<PanelDock>(filesDockCache.get(agent.id) ?? 'right')
+  // panel docks: a hand-picked dock per panel, else the mode's default (the
+  // watcher chat and the shell read best full width, so they dock below)
+  const railMode = useConductorSelector(x => x.settings.paneViews === 'rail')
+  const mode: PaneViews = railMode ? 'rail' : 'dock'
+  const [dockState, setDockState] = useState(() => dockCache.get(agent.id) ?? { mode, docks: {} })
+  const docks = dockState.mode === mode ? dockState.docks : {}
+  const dockOf = (id: PanelId): PanelDock => docks[id] ?? (railMode ? 'view' : DEFAULT_DOCK[id])
+  const setDockOf = (id: PanelId) => (d: PanelDock) => {
+    const next = { mode, docks: { ...docks, [id]: d } }
+    dockCache.set(agent.id, next)
+    setDockState(next)
+    // sent to the rail by hand: show it there; docked back out: the session returns
+    if (d === 'view') setView(id)
+    else if (view === id) setView('main')
+  }
+  const gitDock = dockOf('git'), filesDock = dockOf('files'), watcherDock = dockOf('watcher'), historyDock = dockOf('history')
+  const shellDock = dockOf('shell'), promptsDock = dockOf('prompts'), addonDock = dockOf('addon')
+  const searchDock = dockOf('search'), previewDock = dockOf('preview'), subagentsDock = dockOf('subagents')
+  const setDock = setDockOf('git'), setFDock = setDockOf('files'), setWDock = setDockOf('watcher'), setHDock = setDockOf('history')
+  const setSDock = setDockOf('shell'), setPDock = setDockOf('prompts'), setADock = setDockOf('addon')
+  const setSrDock = setDockOf('search'), setPvDock = setDockOf('preview'), setSaDock = setDockOf('subagents')
+  const [view, setViewState] = useState<ViewId>(viewCache.get(agent.id) ?? 'main')
+  const setView = (v: ViewId) => { viewCache.set(agent.id, v); setViewState(v) }
+  /** a closed panel stops being the selected view */
+  const unview = (id: PanelId) => { if (view === id) setView('main') }
   const [gitPopup, setGitPopup] = useState(false)
-  // watcher conversation panel: dock defaults to the roomier bottom area (the
-  // chat reads better full-width than in a narrow side rail)
   const [watcherOpen, setWatcherOpen] = useState(watcherOpenCache.get(agent.id) ?? false)
-  const [watcherDock, setWatcherDock] = useState<PanelDock>(watcherDockCache.get(agent.id) ?? 'bottom')
-  const setDock = (d: PanelDock) => { gitDockCache.set(agent.id, d); setGitDock(d) }
-  const setFDock = (d: PanelDock) => { filesDockCache.set(agent.id, d); setFilesDock(d) }
-  const setWDock = (d: PanelDock) => { watcherDockCache.set(agent.id, d); setWatcherDock(d) }
+  const toggleWatcher = () => setWatcherOpen(v => { watcherOpenCache.set(agent.id, !v); return !v })
   // session activity: task/work evidence + user actions, newest first
-  const history = useConductorSelector(x => x.agents.find(a => a.id === agent.id)?.history)
   const [historyOpen, setHistoryOpen] = useState(historyOpenCache.get(agent.id) ?? false)
   const toggleHistory = () => setHistoryOpen(v => { historyOpenCache.set(agent.id, !v); return !v })
-  const [historyTab, setHistoryTabState] = useState(historyTabCache.get(agent.id) ?? 'tasks')
-  const setHistoryTab = (t: 'tasks' | 'events') => { historyTabCache.set(agent.id, t); setHistoryTabState(t) }
-  const openTasks = () => { setHistoryTab('tasks'); historyOpenCache.set(agent.id, true); setHistoryOpen(true) }
-  const [historyDock, setHistoryDock] = useState<PanelDock>(historyDockCache.get(agent.id) ?? 'right')
-  const setHDock = (d: PanelDock) => { historyDockCache.set(agent.id, d); setHistoryDock(d) }
-  // quick shell panel: docks bottom by default (a wide shell reads best);
-  // bumping shellGen remounts QuickShell after an explicit Restart
+  const openTasks = () => {
+    historyOpenCache.set(agent.id, true); setHistoryOpen(true)
+    if (historyDock === 'view') setView('history')
+  }
+  const [searchOpen, setSearchOpen] = useState(searchOpenCache.get(agent.id) ?? false)
+  const toggleSearch = () => setSearchOpen(v => { searchOpenCache.set(agent.id, !v); return !v })
+  const [subagentsOpen, setSubagentsOpen] = useState(subagentsOpenCache.get(agent.id) ?? false)
+  const toggleSubagents = () => setSubagentsOpen(v => { subagentsOpenCache.set(agent.id, !v); return !v })
+  const previewUrl = usePreview(agent.id)
+  const previewOpen = previewUrl !== undefined
+  const togglePreview = () => { if (previewOpen) setPreview(agent.id, undefined); else showPreview(agent.id) }
+  // quick shell panel; bumping shellGen remounts QuickShell after an explicit Restart
   const [shellOpen, setShellOpen] = useState(shellOpenCache.get(agent.id) ?? false)
-  const [shellDock, setShellDock] = useState<PanelDock>(shellDockCache.get(agent.id) ?? 'bottom')
   const [shellGen, setShellGen] = useState(0)
-  const setSDock = (d: PanelDock) => { shellDockCache.set(agent.id, d); setShellDock(d) }
   const toggleShell = () => setShellOpen(v => { shellOpenCache.set(agent.id, !v); return !v })
   const restartShell = () => { disposeQuickShell(agent.id); setShellGen(g => g + 1) }
-  // ⌘J / the palette toggle the panel for whichever pane hosts the session
-  useEffect(() => onQuickShellToggle(agent.id, toggleShell), [agent.id]) // eslint-disable-line react-hooks/exhaustive-deps
   // drag-resizable panel splits: each dock area's share of the pane
   const [split, setSplitState] = useState(() => splitCache.get(agent.id) ?? { left: 0.42, right: 0.45, bottom: 0.42 })
   const setSplit = (patch: Partial<{ left: number; right: number; bottom: number }>) =>
@@ -246,23 +286,56 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
     return () => clearFocusedSession(agent.id)
   }, [active, agent.id])
   const [promptsOpen, setPromptsOpen] = useState(promptsOpenCache.get(agent.id) ?? false)
-  const [promptsDock, setPromptsDockState] = useState<PanelDock>(promptsDockCache.get(agent.id) ?? 'right')
-  const setPDock = (d: PanelDock) => { promptsDockCache.set(agent.id, d); setPromptsDockState(d) }
   const togglePrompts = () => setPromptsOpen(v => { promptsOpenCache.set(agent.id, !v); return !v })
-  const [flowOpen, setFlowOpen] = useState(flowOpenCache.get(agent.id) ?? false)
-  const [flowDock, setFlowDockState] = useState<PanelDock>(flowDockCache.get(agent.id) ?? 'right')
-  const setFlDock = (d: PanelDock) => { flowDockCache.set(agent.id, d); setFlowDockState(d) }
-  const toggleFlow = () => setFlowOpen(v => { flowOpenCache.set(agent.id, !v); return !v })
   // addon panels: views that dock beside this session and receive it as context
   const panelCandidates = useConductorSelector(x => panelAddons(x).map(a => a.id).join('\n'))
   const panelIds = useMemo(() => (panelCandidates ? panelCandidates.split('\n') : []), [panelCandidates])
   const [addonPanel, setAddonPanelState] = useState(addonPanelCache.get(agent.id) ?? null)
-  const [addonDock, setAddonDockState] = useState<PanelDock>(addonDockCache.get(agent.id) ?? 'right')
-  const setAddonPanel = (v: { addonId: string; context: AddonViewContext } | null) => { addonPanelCache.set(agent.id, v); setAddonPanelState(v) }
-  const setADock = (d: PanelDock) => { addonDockCache.set(agent.id, d); setAddonDockState(d) }
+  const setAddonPanel = (v: { addonId: string; context: AddonViewContext } | null) => {
+    addonPanelCache.set(agent.id, v); setAddonPanelState(v)
+    if (!v) unview('addon')
+    else if (addonDock === 'view') setView('addon')
+  }
   const panelAddon = useConductorSelector(x => (addonPanel ? x.addons.find(a => a.id === addonPanel.addonId && a.enabled) : undefined))
   const openAddonPanelHere = (addonId: string) => setAddonPanel({ addonId, context: { placement: 'panel', sessionId: agent.id, cwd: agent.cwd } })
-  useEffect(() => onAddonPanel(agent.id, r => setAddonPanel({ addonId: r.addonId, context: { ...r.context, cwd: agent.cwd } })), [agent.id, agent.cwd]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Panels open, close and get picked through one path, so a panel shown as
+  // a rail view behaves the same from the toolbar, the menu, ⌘J or a link:
+  // opening selects it, toggling the selected one closes it, and toggling an
+  // open one that is not selected just selects it.
+  const openOf: Record<PanelId, boolean> = {
+    files: filesOpen, search: searchOpen && !!agent.cwd, git: gitOpen && !!agent.cwd, shell: shellOpen, preview: previewOpen,
+    history: historyOpen, subagents: subagentsOpen, watcher: watcherOpen && !!task, prompts: promptsOpen, addon: !!(addonPanel && panelAddon),
+  }
+  const flip: Record<PanelId, () => void> = {
+    files: toggleFiles, search: toggleSearch, git: toggleGit, shell: toggleShell, preview: togglePreview,
+    history: toggleHistory, subagents: toggleSubagents, watcher: toggleWatcher, prompts: togglePrompts, addon: () => setAddonPanel(null),
+  }
+  const shownView: ViewId = view !== 'main' && openOf[view] && dockOf(view) === 'view' ? view : 'main'
+  const togglePanel = (id: PanelId) => {
+    if (dockOf(id) !== 'view') { flip[id](); return }
+    if (!openOf[id]) { flip[id](); setView(id) }
+    else if (shownView === id) { flip[id](); setView('main') }
+    else setView(id)
+  }
+  const selectIfView = (id: PanelId) => { if (dockOf(id) === 'view') setView(id) }
+  // outside callers (⌘J, file links, addon requests) reach the latest closures
+  const showSearch = () => {
+    if (!agent.cwd) return
+    if (!searchOpen) { searchOpenCache.set(agent.id, true); setSearchOpen(true) }
+    selectIfView('search')
+  }
+  const live = useRef({ togglePanel, selectIfView, setAddonPanel, showSearch, view: shownView, setView })
+  live.current = { togglePanel, selectIfView, setAddonPanel, showSearch, view: shownView, setView }
+  useEffect(() => onPanelRequest(agent.id, () => live.current.showSearch()), [agent.id])
+  // an address picked by hand (a server card's Open) brings the preview into view
+  useEffect(() => onPreviewFocus(agent.id, () => live.current.selectIfView('preview')), [agent.id])
+  // a subagent opened from anywhere shows over the thread: bring the thread back
+  const openChildId = useOpenChild(agent.id)
+  useEffect(() => { if (openChildId && live.current.view !== 'main') live.current.setView('main') }, [openChildId])
+  // ⌘J / the palette toggle the panel for whichever pane hosts the session
+  useEffect(() => onQuickShellToggle(agent.id, () => live.current.togglePanel('shell')), [agent.id])
+  useEffect(() => onAddonPanel(agent.id, r => live.current.setAddonPanel({ addonId: r.addonId, context: { ...r.context, cwd: agent.cwd } })), [agent.id, agent.cwd])
   // A path in a reply opens in this session's Files panel, which browses the
   // session's own machine (over SSH for remote sessions) from its folder.
   const links = useMemo(() => ({ file: (path: string, line?: number) => requestOpenFile(agent.id, resolveTermPath(path, agent.cwd || ''), line) }), [agent.id, agent.cwd])
@@ -270,6 +343,7 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
   useEffect(() => onEnsureFilesPanel(agent.id, () => {
     filesOpenCache.set(agent.id, true)
     setFilesOpen(true)
+    live.current.selectIfView('files')
   }), [agent.id])
   return (
     <MarkdownLinks.Provider value={links}>
@@ -295,22 +369,45 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
         <div style={{ marginLeft: 6 }}>
           <StatusPill agent={agent} />
         </div>
-        {agent.acp && !!repo?.changed && <ChangedButton changed={repo.changed} open={gitOpen} onToggle={toggleGit} />}
+        {agent.status === 'needs' && (
+          <button className="icon-btn" title="Dismiss: clear the needs-action alert without answering (the same prompt won't flag again)"
+            aria-label="Dismiss needs action" style={{ width: 24, height: 24, borderRadius: 6, color: 'var(--mut)' }}
+            onClick={e => { e.stopPropagation(); dismissNeeds(agent.id) }}>
+            <Icon paths={['M5 12l4 4 10-10']} size={13} stroke={1.9} />
+          </button>
+        )}
+        {agent.ignoreNeeds && (
+          <span title="Needs-action alerts ignored for this session (More menu to undo)" style={{ display: 'inline-flex', color: 'var(--faint)' }}>
+            <Icon paths={IC.bellOff} size={12} stroke={1.8} />
+          </span>
+        )}
+        {agent.acp && !!repo?.changed && <ChangedButton changed={repo.changed} open={gitOpen} onToggle={() => togglePanel('git')} />}
         {agent.kind === 'chat' ? <div style={{ flex: 1 }} /> : <RunTicker id={agent.id} onOpen={openTasks} />}
+        {!railMode && <>
         <button
           className="icon-btn"
           title={filesOpen ? 'Hide the files panel' : 'Files — explorer & viewer beside the session'}
           style={{ width: 27, height: 27, borderRadius: 7, color: filesOpen ? 'var(--accent)' : undefined }}
-          onClick={e => { e.stopPropagation(); toggleFiles() }}
+          onClick={e => { e.stopPropagation(); togglePanel('files') }}
         >
           <Icon paths={['M3 7a2 2 0 012-2h4l2 2h9a1 1 0 011 1v10a2 2 0 01-2 2H5a2 2 0 01-2-2V7z']} size={15} stroke={1.6} />
         </button>
         {agent.cwd && (
           <button
             className="icon-btn"
+            title={searchOpen ? 'Hide search' : 'Search in files (⌘⇧F)'}
+            style={{ width: 27, height: 27, borderRadius: 7, color: searchOpen ? 'var(--accent)' : undefined }}
+            onClick={e => { e.stopPropagation(); togglePanel('search') }}
+          >
+            <Icon paths={SEARCH_ICON} size={14} stroke={1.7} />
+          </button>
+        )}
+        {agent.cwd && (
+          <button
+            className="icon-btn"
             title={gitOpen ? 'Hide the changes panel' : task?.col === 'review' ? 'Changes — review the task: diff, approve & merge, or request changes' : agent.worktree ? 'Changes — diff, stage, commit & merge the worktree back' : 'Changes — live diff, stage & commit beside the session'}
             style={{ width: 27, height: 27, borderRadius: 7, color: gitOpen ? 'var(--accent)' : task?.col === 'review' || agent.worktree ? 'var(--amber)' : undefined }}
-            onClick={e => { e.stopPropagation(); toggleGit() }}
+            onClick={e => { e.stopPropagation(); togglePanel('git') }}
           >
             <Icon paths={['M6 3v12', 'M6 15a3 3 0 103 3', 'M18 9a3 3 0 10-3-3', 'M18 9a9 9 0 01-9 9']} size={15} stroke={1.7} />
           </button>
@@ -319,7 +416,7 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
           className="icon-btn"
           title={shellOpen ? 'Hide the quick shell (⌘J)' : "Terminal — a quick shell in this session's folder (⌘J)"}
           style={{ width: 27, height: 27, borderRadius: 7, color: shellOpen ? 'var(--accent)' : undefined }}
-          onClick={e => { e.stopPropagation(); toggleShell() }}
+          onClick={e => { e.stopPropagation(); togglePanel('shell') }}
         >
           <Icon paths={['M4 5h16v14H4z', 'M7.5 9.5l3 2.5-3 2.5', 'M12.5 15h4']} size={15} stroke={1.6} />
         </button>
@@ -328,29 +425,35 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
             className="icon-btn"
             title={watcherOpen ? 'Hide the watcher chat' : "Watcher — the task's monitor conversation: progress notes, questions, and your replies"}
             style={{ width: 27, height: 27, borderRadius: 7, color: watcherOpen ? 'var(--accent)' : task.awaitingUser ? 'var(--amber)' : undefined }}
-            onClick={e => { e.stopPropagation(); setWatcherOpen(v => { watcherOpenCache.set(agent.id, !v); return !v }) }}
+            onClick={e => { e.stopPropagation(); togglePanel('watcher') }}
           >
             <Icon paths={['M4 5h16v10H9l-4 4z']} size={15} stroke={1.7} />
           </button>
         )}
+        </>}
         {/* panels that live in the More menu get a toolbar button while open, so
             the open ones stay visible and one click closes them */}
-        {promptsOpen && (
+        {promptsOpen && promptsDock !== 'view' && (
           <button className="icon-btn" title="Hide quick prompts" style={{ ...TB, color: 'var(--accent)' }} onClick={e => { e.stopPropagation(); togglePrompts() }}>
             <Icon paths={PROMPTS_ICON} size={14} stroke={1.6} />
           </button>
         )}
-        {flowOpen && (
-          <button className="icon-btn" title="Hide the flow" style={{ ...TB, color: 'var(--accent)' }} onClick={e => { e.stopPropagation(); toggleFlow() }}>
-            <Icon paths={FLOW_ICON} size={14} stroke={1.7} />
+        {previewOpen && previewDock !== 'view' && (
+          <button className="icon-btn" title="Hide the preview" style={{ ...TB, color: 'var(--accent)' }} onClick={e => { e.stopPropagation(); togglePreview() }}>
+            <Icon paths={PREVIEW_ICON} size={15} stroke={1.6} />
           </button>
         )}
-        {historyOpen && (
-          <button className="icon-btn" title="Hide activity" style={{ ...TB, color: 'var(--accent)' }} onClick={e => { e.stopPropagation(); toggleHistory() }}>
+        {subagentsOpen && subagentsDock !== 'view' && (
+          <button className="icon-btn" title="Hide subagents" style={{ ...TB, color: 'var(--accent)' }} onClick={e => { e.stopPropagation(); toggleSubagents() }}>
+            <Icon paths={SUBAGENTS_ICON} size={15} stroke={1.6} />
+          </button>
+        )}
+        {historyOpen && historyDock !== 'view' && (
+          <button className="icon-btn" title="Hide the activity panel" style={{ ...TB, color: 'var(--accent)' }} onClick={e => { e.stopPropagation(); toggleHistory() }}>
             <Icon paths={ACTIVITY_ICON} size={15} stroke={1.7} />
           </button>
         )}
-        {panelAddon && (
+        {panelAddon && addonDock !== 'view' && (
           <button className="icon-btn" title={`Hide ${panelAddon.contributes?.panel?.title ?? panelAddon.name}`} style={{ ...TB, color: 'var(--accent)', fontSize: 13 }} onClick={e => { e.stopPropagation(); setAddonPanel(null) }}>
             {panelAddon.icon || <Icon paths={ADDON_ICON} size={15} stroke={1.6} />}
           </button>
@@ -372,13 +475,17 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
         {moreMenu && (
           <ContextMenu x={moreMenu.x} y={moreMenu.y} width={236} label={`More for ${agent.name}`} onClose={() => setMoreMenu(null)}>
             <MenuSection label="PANELS" first />
-            {agent.kind !== 'chat' && <MenuToggle on={promptsOpen} icon={<Icon paths={PROMPTS_ICON} size={13} stroke={1.6} />} label="Quick prompts" onPick={() => { setMoreMenu(null); togglePrompts() }} />}
-            {agent.kind !== 'chat' && !agent.guiDraft && <MenuToggle on={flowOpen} icon={<Icon paths={FLOW_ICON} size={13} stroke={1.7} />} label="Flow timeline" onPick={() => { setMoreMenu(null); toggleFlow() }} />}
-            <MenuToggle on={historyOpen} icon={<Icon paths={ACTIVITY_ICON} size={14} stroke={1.7} />} label="Tasks & activity" onPick={() => { setMoreMenu(null); toggleHistory() }} />
+            {agent.kind !== 'chat' && <MenuToggle on={promptsOpen} icon={<Icon paths={PROMPTS_ICON} size={13} stroke={1.6} />} label="Quick prompts" onPick={() => { setMoreMenu(null); togglePanel('prompts') }} />}
+            <MenuToggle on={historyOpen} icon={<Icon paths={ACTIVITY_ICON} size={14} stroke={1.7} />} label="Activity" onPick={() => { setMoreMenu(null); togglePanel('history') }} />
+            {agent.cwd && <MenuToggle on={searchOpen} icon={<Icon paths={SEARCH_ICON} size={13} stroke={1.7} />} label="Search in files" hint="⌘⇧F" onPick={() => { setMoreMenu(null); togglePanel('search') }} />}
+            {agent.kind !== 'chat' && <MenuToggle on={previewOpen} icon={<Icon paths={PREVIEW_ICON} size={13} stroke={1.6} />} label="Preview" onPick={() => { setMoreMenu(null); togglePanel('preview') }} />}
+            {agent.kind !== 'chat' && !agent.guiDraft && <MenuToggle on={subagentsOpen} icon={<Icon paths={SUBAGENTS_ICON} size={13} stroke={1.6} />} label="Subagents" onPick={() => { setMoreMenu(null); togglePanel('subagents') }} />}
             {panelIds.map(id => (
               <AddonMenuItem key={id} addonId={id} on={addonPanel?.addonId === id && !!panelAddon}
-                onPick={() => { setMoreMenu(null); if (addonPanel?.addonId === id && panelAddon) setAddonPanel(null); else openAddonPanelHere(id) }} />
+                onPick={() => { setMoreMenu(null); if (addonPanel?.addonId === id && panelAddon) togglePanel('addon'); else openAddonPanelHere(id) }} />
             ))}
+            <MenuToggle on={railMode} icon={<Icon paths={RAIL_ICON} size={13} stroke={1.7} />} label="Panels in a side rail"
+              onPick={() => { setMoreMenu(null); updateSettings({ paneViews: railMode ? undefined : 'rail' }) }} />
             {agent.acp && !agent.guiDraft && (
               <button role="menuitem" className="context-menu-item" onClick={() => { setMoreMenu(null); openThreadFind(agent.id) }}>
                 <Icon paths={['M11 4a7 7 0 100 14 7 7 0 000-14z', 'M20 20l-4-4']} size={13} />
@@ -400,6 +507,8 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
               </button>
             )}
             <MenuSection label="SESSION" />
+            <MenuToggle on={!!agent.ignoreNeeds} icon={<Icon paths={IC.bellOff} size={13} stroke={1.7} />} label="Ignore needs action"
+              onPick={() => { setMoreMenu(null); setIgnoreNeeds(agent.id, !agent.ignoreNeeds) }} />
             <button role="menuitem" className="context-menu-item" onClick={() => { setMoreMenu(null); openPanel(agent.id, 'memory') }}>
               <Icon paths={['M7 7h10v10H7z', ...IC.chip]} size={13} />
               Memory & context
@@ -461,11 +570,15 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
       </div>
 
       {(() => {
-        const closeFiles = () => { filesOpenCache.set(agent.id, false); setFilesOpen(false) }
-        const closeGit = () => { if (gitOpen) toggleGit() }
-        const closeWatcher = () => { watcherOpenCache.set(agent.id, false); setWatcherOpen(false) }
-        const closeHistory = () => { historyOpenCache.set(agent.id, false); setHistoryOpen(false) }
-        const closeShell = () => { shellOpenCache.set(agent.id, false); setShellOpen(false) }
+        const closeFiles = () => { filesOpenCache.set(agent.id, false); setFilesOpen(false); unview('files') }
+        const closeGit = () => { if (gitOpen) toggleGit(); unview('git') }
+        const closeWatcher = () => { watcherOpenCache.set(agent.id, false); setWatcherOpen(false); unview('watcher') }
+        const closeHistory = () => { historyOpenCache.set(agent.id, false); setHistoryOpen(false); unview('history') }
+        const closeShell = () => { shellOpenCache.set(agent.id, false); setShellOpen(false); unview('shell') }
+        const closePrompts = () => { promptsOpenCache.set(agent.id, false); setPromptsOpen(false); unview('prompts') }
+        const closeSearch = () => { searchOpenCache.set(agent.id, false); setSearchOpen(false); unview('search') }
+        const closeSubagents = () => { subagentsOpenCache.set(agent.id, false); setSubagentsOpen(false); unview('subagents') }
+        const closePreview = () => { setPreview(agent.id, undefined); unview('preview') }
         const filesPanel = filesOpen && (
           <>
             <DockStrip label="FILES" dock={filesDock} onDock={setFDock} onClose={closeFiles} full={panelFull} onToggleFull={toggleFull} />
@@ -501,20 +614,26 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
         )
         const historyPanel = historyOpen && (
           <>
-            <DockStrip label="TASKS & ACTIVITY" dock={historyDock} onDock={setHDock} onClose={closeHistory} full={panelFull} onToggleFull={toggleFull} />
-            {agent.kind !== 'chat' && (
-              <div role="tablist" style={{ display: 'flex', gap: 3, padding: '6px 10px', borderBottom: '1px solid var(--line)' }}>
-                {([['tasks', 'Tasks'], ['events', 'Events']] as const).map(([id, label]) => (
-                  <button key={id} role="tab" aria-selected={historyTab === id} onClick={() => setHistoryTab(id)}
-                    style={{ border: 'none', borderRadius: 7, padding: '4px 10px', fontSize: 11, cursor: 'pointer', background: historyTab === id ? 'var(--bg3)' : 'transparent', color: historyTab === id ? 'var(--text)' : 'var(--dim)' }}>{label}</button>
-                ))}
-              </div>
-            )}
-            <div style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
-              {agent.kind !== 'chat' && historyTab === 'tasks'
-                ? <RunList id={agent.id} />
-                : <HistoryList entries={history} emptyHint="No activity yet — tasks, work milestones, file changes, and your actions will appear here." />}
-            </div>
+            <DockStrip label="ACTIVITY" dock={historyDock} onDock={setHDock} onClose={closeHistory} full={panelFull} onToggleFull={toggleFull} />
+            <ActivityPanel agent={agent} task={task} />
+          </>
+        )
+        const searchPanel = searchOpen && agent.cwd && (
+          <>
+            <DockStrip label="SEARCH" dock={searchDock} onDock={setSrDock} onClose={closeSearch} full={panelFull} onToggleFull={toggleFull} />
+            <SearchPanel agent={agent} />
+          </>
+        )
+        const subagentsPanel = subagentsOpen && (
+          <>
+            <DockStrip label="SUBAGENTS" dock={subagentsDock} onDock={setSaDock} onClose={closeSubagents} full={panelFull} onToggleFull={toggleFull} />
+            <SubagentsPanel agent={agent} />
+          </>
+        )
+        const previewPanel = previewOpen && (
+          <>
+            <DockStrip label="PREVIEW" dock={previewDock} onDock={setPvDock} onClose={closePreview} full={panelFull} onToggleFull={toggleFull} />
+            <PreviewPanel agent={agent} url={previewUrl ?? ''} />
           </>
         )
         const shellPanel = shellOpen && (
@@ -548,19 +667,15 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
         )
         const promptsPanel = promptsOpen && (
           <>
-            <DockStrip label="PROMPTS" dock={promptsDock} onDock={setPDock} onClose={togglePrompts} full={panelFull} onToggleFull={toggleFull} />
+            <DockStrip label="PROMPTS" dock={promptsDock} onDock={setPDock} onClose={closePrompts} full={panelFull} onToggleFull={toggleFull} />
             <QuickPromptsPanel agent={agent} />
-          </>
-        )
-        const flowPanel = flowOpen && (
-          <>
-            <DockStrip label="FLOW" dock={flowDock} onDock={setFlDock} onClose={toggleFlow} full={panelFull} onToggleFull={toggleFull} />
-            <FlowPanel agent={agent} />
           </>
         )
         const sidePanels = (side: PanelDock) => [
           ...(promptsPanel && promptsDock === side ? [promptsPanel] : []),
-          ...(flowPanel && flowDock === side ? [flowPanel] : []),
+          ...(searchPanel && searchDock === side ? [searchPanel] : []),
+          ...(previewPanel && previewDock === side ? [previewPanel] : []),
+          ...(subagentsPanel && subagentsDock === side ? [subagentsPanel] : []),
           ...(addonPanelEl && addonDock === side ? [addonPanelEl] : []),
           ...(filesPanel && filesDock === side ? [filesPanel] : []),
           ...(gitPanel && gitDock === side ? [gitPanel] : []),
@@ -568,6 +683,11 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
           ...(historyPanel && historyDock === side ? [historyPanel] : []),
           ...(shellPanel && shellDock === side ? [shellPanel] : []),
         ]
+        const viewPanels: Record<PanelId, ReactNode> = {
+          files: filesPanel, git: gitPanel, shell: shellPanel, watcher: watcherPanel,
+          history: historyPanel, prompts: promptsPanel, addon: addonPanelEl,
+          search: searchPanel, preview: previewPanel, subagents: subagentsPanel,
+        }
         const leftPanels = sidePanels('left')
         const rightPanels = sidePanels('right')
         const bottomPanels = sidePanels('bottom')
@@ -594,7 +714,38 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
         // in full mode the top row only exists if a left/right panel is docked
         // there — a lone bottom panel then owns the whole pane.
         const topRow = !full || leftPanels.length + rightPanels.length > 0
+        // the side rail: the session plus every open panel shown as a view. In
+        // rail mode the everyday panels are always listed (the header drops
+        // their buttons); one docked beside by hand toggles in place.
+        const terminalish = agent.kind !== 'chat' && !agent.guiDraft
+        const everyday = (id: PanelId) => id === 'files' || id === 'history' || id === 'shell'
+          || ((id === 'git' || id === 'search') && !!agent.cwd)
+          || (id === 'preview' && terminalish)
+          || (id === 'subagents' && terminalish && hasSubagents(agent))
+          || (id === 'watcher' && !!task && (watcherAvailable || (task.chat ?? []).some(m => m.role !== 'system')))
+        const railIds = PANEL_ORDER.filter(id => (openOf[id] && dockOf(id) === 'view') || (railMode && everyday(id)))
+        const showRail = railMode || railIds.length > 0
         return (
+          <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex' }}>
+          {showRail && (
+            <PaneRail
+              agent={agent}
+              selected={full ? null : shownView}
+              items={railIds.map(id => ({
+                id, open: openOf[id], docked: dockOf(id) !== 'view', ...railMeta(id, {
+                  changed: repo?.changed, worktree: !!agent.worktree, review: task?.col === 'review',
+                  awaiting: !!task?.awaitingUser, addon: panelAddon,
+                }),
+              }))}
+              onMain={() => { if (full) toggleFull(); setView('main') }}
+              onPick={id => {
+                if (dockOf(id) !== 'view') { flip[id](); return }
+                if (full) toggleFull()
+                if (!openOf[id]) flip[id]()
+                setView(id)
+              }}
+            />
+          )}
           <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
             {topRow && (
               <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex' }}>
@@ -606,15 +757,17 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
                   </>}
                 </>}
                 {!full && (
-                  <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-                    {agent.kind === 'chat'
+                  <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', background: shownView === 'main' ? undefined : 'var(--panel)' }}>
+                    {shownView !== 'main'
+                      ? viewPanels[shownView]
+                      : agent.kind === 'chat'
                       ? <ChatPane agent={agent} active={active} />
                       : agent.guiDraft
                         ? <GuiDraft key={agent.id} agent={agent} />
                       : agent.acp
                         ? <GuiPane key={agent.id} agent={agent} active={active} changesOpen={gitOpen}
-                            openShell={shellOpen ? undefined : toggleShell}
-                            toggleChanges={toggleGit} />
+                            openShell={shellOpen && shellDock !== 'view' ? undefined : () => togglePanel('shell')}
+                            toggleChanges={() => togglePanel('git')} />
                         : <TerminalPane agent={agent} active={active} />}
                   </div>
                 )}
@@ -638,6 +791,7 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
               {dockArea(bottomPanels, 'row', full ? undefined : split.bottom)}
             </>}
           </div>
+          </div>
         )
       })()}
 
@@ -654,19 +808,27 @@ export const Pane = memo(function Pane({ agent, index, active, showRing, maximiz
 const TB = { width: 27, height: 27, borderRadius: 7 } as const
 const SEP = { width: 1, height: 16, background: 'var(--line2)', margin: '0 2px', flexShrink: 0 } as const
 const PROMPTS_ICON = ['M13 2L4 14h7l-1 8 9-12h-7l1-8z']
-const FLOW_ICON = ['M5 4v16', 'M5 7h8', 'M5 12h12', 'M5 17h6']
+const SEARCH_ICON = ['M11 4a7 7 0 100 14 7 7 0 000-14z', 'M20 20l-4-4']
+const PREVIEW_ICON = ['M3 5h18v14H3z', 'M3 9h18', 'M6 7h.01', 'M8.5 7h.01']
+const SUBAGENTS_ICON = ['M12 4a2.5 2.5 0 100 5 2.5 2.5 0 000-5z', 'M5 15a2.5 2.5 0 100 5 2.5 2.5 0 000-5z', 'M19 15a2.5 2.5 0 100 5 2.5 2.5 0 000-5z', 'M12 9v3', 'M12 12l-6 3.5', 'M12 12l6 3.5']
 const ACTIVITY_ICON = ['M12 7v5l3 2', 'M12 3a9 9 0 100 18 9 9 0 000-18z']
+const RAIL_ICON = ['M4 5h16v14H4z', 'M8 5v14', 'M5.5 9h1', 'M5.5 12h1']
+const FILES_ICON = ['M3 7a2 2 0 012-2h4l2 2h9a1 1 0 011 1v10a2 2 0 01-2 2H5a2 2 0 01-2-2V7z']
+const GIT_ICON = ['M6 3v12', 'M6 15a3 3 0 103 3', 'M18 9a3 3 0 10-3-3', 'M18 9a9 9 0 01-9 9']
+const SHELL_ICON = ['M4 5h16v14H4z', 'M7.5 9.5l3 2.5-3 2.5', 'M12.5 15h4']
+const WATCHER_ICON = ['M4 5h16v10H9l-4 4z']
 const ADDON_ICON = ['M10 4h4v3a2 2 0 104 0V4h2v6h-3a2 2 0 100 4h3v6h-6v-3a2 2 0 10-4 0v3H4v-6h3a2 2 0 100-4H4V4h6z']
 
 function MenuSection({ label, first }: { label: string; first?: boolean }) {
   return <div className="mono" style={{ fontSize: 9, letterSpacing: .7, color: 'var(--dim)', padding: first ? '2px 9px 3px' : '8px 9px 3px', borderTop: first ? undefined : '1px solid var(--line)', marginTop: first ? 0 : 4 }}>{label}</div>
 }
 
-function MenuToggle({ on, icon, label, onPick }: { on: boolean; icon: ReactNode; label: string; onPick: () => void }) {
+function MenuToggle({ on, icon, label, hint, onPick }: { on: boolean; icon: ReactNode; label: string; hint?: string; onPick: () => void }) {
   return (
     <button role="menuitemcheckbox" aria-checked={on} className="context-menu-item" onClick={onPick} style={on ? { color: 'var(--accent)' } : undefined}>
       <span style={{ width: 14, display: 'inline-flex', justifyContent: 'center' }}>{icon}</span>
       <span style={{ flex: 1 }}>{label}</span>
+      {hint && !on && <span className="mono" style={{ fontSize: 10, color: 'var(--dim)' }}>{hint}</span>}
       {on && <span style={{ fontSize: 11 }}>✓</span>}
     </button>
   )
@@ -676,4 +838,59 @@ function AddonMenuItem({ addonId, on, onPick }: { addonId: string; on: boolean; 
   const a = useConductorSelector(x => x.addons.find(y => y.id === addonId))
   if (!a) return null
   return <MenuToggle on={on} icon={<span style={{ fontSize: 12 }}>{a.icon}</span>} label={a.contributes?.panel?.title ?? a.name} onPick={onPick} />
+}
+
+type RailItem = { id: PanelId; open: boolean; docked: boolean; label: string; icon: ReactNode; badge?: string; tone?: string }
+
+function railMeta(id: PanelId, c: { changed?: number; worktree: boolean; review: boolean; awaiting: boolean; addon?: { name: string; icon?: string; contributes?: { panel?: { title?: string } } } }): Omit<RailItem, 'id' | 'open' | 'docked'> {
+  switch (id) {
+    case 'files': return { label: 'Files', icon: <Icon paths={FILES_ICON} size={16} stroke={1.6} /> }
+    case 'git': return {
+      label: c.review ? 'Changes (task in review)' : c.worktree ? 'Worktree changes' : 'Changes',
+      icon: <Icon paths={GIT_ICON} size={16} stroke={1.7} />,
+      badge: c.changed ? (c.changed > 99 ? '99+' : String(c.changed)) : undefined,
+      tone: c.review || c.worktree ? 'var(--amber)' : undefined,
+    }
+    case 'shell': return { label: 'Terminal (⌘J)', icon: <Icon paths={SHELL_ICON} size={16} stroke={1.6} /> }
+    case 'watcher': return { label: 'Watcher', icon: <Icon paths={WATCHER_ICON} size={16} stroke={1.7} />, tone: c.awaiting ? 'var(--amber)' : undefined }
+    case 'history': return { label: 'Activity', icon: <Icon paths={ACTIVITY_ICON} size={16} stroke={1.7} /> }
+    case 'search': return { label: 'Search in files (⌘⇧F)', icon: <Icon paths={SEARCH_ICON} size={16} stroke={1.7} /> }
+    case 'preview': return { label: 'Preview', icon: <Icon paths={PREVIEW_ICON} size={16} stroke={1.6} /> }
+    case 'subagents': return { label: 'Subagents', icon: <Icon paths={SUBAGENTS_ICON} size={16} stroke={1.6} /> }
+    case 'prompts': return { label: 'Quick prompts', icon: <Icon paths={PROMPTS_ICON} size={15} stroke={1.6} /> }
+    case 'addon': return {
+      label: c.addon ? (c.addon.contributes?.panel?.title ?? c.addon.name) : 'Addon',
+      icon: c.addon?.icon ? <span style={{ fontSize: 14 }}>{c.addon.icon}</span> : <Icon paths={ADDON_ICON} size={16} stroke={1.6} />,
+    }
+  }
+}
+
+/** The pane's side rail: the session on top, then the panels shown as views.
+ *  Picking one fills the pane with it; the session's own process keeps running
+ *  underneath (terminals live in the registry and re-attach). */
+function PaneRail({ agent, selected, items, onMain, onPick }: {
+  agent: Agent
+  /** null while the docked panels fill the pane (full mode) */
+  selected: ViewId | null
+  items: RailItem[]
+  onMain: () => void
+  onPick: (id: PanelId) => void
+}) {
+  return (
+    <div className="pane-rail" role="tablist" aria-orientation="vertical" aria-label="Session views">
+      <button role="tab" aria-selected={selected === 'main'} className="pane-rail-btn" title={`${agent.name}: the session`} aria-label={`Session: ${agent.name}`} onClick={e => { e.stopPropagation(); onMain() }}>
+        <AgentAvatar agent={agent} size={20} />
+      </button>
+      <div className="pane-rail-sep" />
+      {items.map(it => (
+        <button key={it.id} role="tab" aria-selected={selected === it.id || (it.docked && it.open)} className="pane-rail-btn" data-open={it.open || undefined}
+          title={it.docked ? `${it.label}: docked beside the session, click to ${it.open ? 'hide' : 'show'}` : it.label} aria-label={it.label}
+          style={it.tone && selected !== it.id ? { color: it.tone } : undefined}
+          onClick={e => { e.stopPropagation(); onPick(it.id) }}>
+          {it.icon}
+          {it.badge && <span className="pane-rail-badge mono">{it.badge}</span>}
+        </button>
+      ))}
+    </div>
+  )
 }

@@ -6,6 +6,7 @@ import { dispatch, useAppStore } from '../core/store'
 import { setGithubTokenSource } from '../infrastructure/native/http'
 import { focusSessionIn, workspaceTabOrder, activeSessionId } from '../domains/session/layout-state'
 import { requestQuickShellToggle } from '../domains/session/QuickShell'
+import { requestPanel } from '../domains/session/pane-panel-bus'
 import { applyAppearance, steppedUiScale } from './appearance'
 import { checkAppUpdate } from '../infrastructure/native/app-update'
 import { driveKeepAwake } from './keep-awake'
@@ -192,6 +193,10 @@ export function useGlobalEffects(actions?: Pick<ConductorActions, 'jumpToAttenti
           e.preventDefault()
           requestQuickShellToggle(sid)
         }
+      } else if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f' && useAppStore.getState().view === 'workspace') {
+        // ⌘⇧F — search in the active session's files
+        const sid = activeSessionId(useAppStore.getState())
+        if (sid && requestPanel(sid, 'search')) e.preventDefault()
       } else if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'a' && actions) {
         e.preventDefault() // ⌘⇧A — next session that needs you (blocked first, then unseen)
         actions.jumpToAttention()
