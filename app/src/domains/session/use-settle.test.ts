@@ -159,6 +159,32 @@ describe('createSessionSettle', () => {
     tui.alt.delete('a1'); tui.screens.delete('a1')
   })
 
+  it('an ignored session is neither flagged nor reported, but its task watcher still hears the prompt', () => {
+    tui.alt.add('a1')
+    tui.screens.set('a1', ['Do you want to proceed?', '❯ 1. Yes', '  2. No'])
+    const monitor = vi.fn()
+    const h = harness([agent({ ignoreNeeds: true })])
+    h.deps.monitorEventRef.current = monitor
+    h.rt.start()
+    h.rt.bumpSettle('a1')
+    h.clock.advance(4000) // both the settle check and the TUI scan see the dialog
+    expect(h.deps.setNeedsInput).not.toHaveBeenCalled()
+    expect(monitor).not.toHaveBeenCalled()
+    h.rt.dispose()
+
+    const watcher = vi.fn()
+    const t = harness([agent({ ignoreNeeds: true })])
+    t.deps.taskForSession = () => ({ task: { id: 't1' } } as unknown as ReturnType<SettleDeps['taskForSession']>)
+    t.deps.runWatcherRef.current = watcher
+    const rt = createSessionSettle(t.deps)
+    rt.start()
+    t.clock.advance(4000)
+    expect(t.deps.setNeedsInput).not.toHaveBeenCalled()
+    expect(watcher).toHaveBeenCalledWith('t1', expect.stringContaining('waiting at this prompt'))
+    rt.dispose(); t.rt.dispose()
+    tui.alt.delete('a1'); tui.screens.delete('a1')
+  })
+
   it('the TUI scan leaves a monitor-set flag alone when no dialog matches', () => {
     tui.alt.add('a1')
     tui.screens.set('a1', ['some output', 'more output'])

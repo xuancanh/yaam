@@ -247,12 +247,15 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
       const already = (agent.status === 'needs' && lastFlagged.get(id) === question) || dismissed.get(id) === question
       if (!already) {
         lastFlagged.set(id, question)
+        // ignored needs: no flag and no Master note; a task's watcher still
+        // hears it below, since it drives the task and can unblock it itself
+        const quiet = !!agent.ignoreNeeds
         // take scanner ownership only when the flag will actually be applied —
         // an existing LLM-set 'needs' stays LLM-owned (setNeedsInput no-ops then)
-        if (agent.status === 'running') markScannerNeedsFlag(id)
+        if (agent.status === 'running' && !quiet) markScannerNeedsFlag(id)
         const { options, cursorNum } = extractOptions(content)
-        setNeedsInput(id, question, options, cursorNum)
-        if (llm) {
+        if (!quiet) setNeedsInput(id, question, options, cursorNum)
+        if (llm && !quiet) {
           masterEventRef.current(
             `[event] session "${agent.name}" (${id}) is showing a dialog (approval or selection menu) and has been flagged as needing input:\n` +
             `${untrustedBlock(content.slice(-14).join('\n'), agent.name)}\n\nTell the user what it is asking — include the options if it is a menu. Approve sends Enter (selects the highlighted option), Deny sends Escape; for other choices the user should click into the terminal.`,
@@ -416,11 +419,13 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
         explainState(a.id, { source: 'rule', verdict: 'blocked', ruleId: rule.id, note: rule.note, line: question.slice(0, 200) })
         if (lastFlagged.get(a.id) === question || dismissed.get(a.id) === question) continue
         lastFlagged.set(a.id, question)
-        // the scan runs only for status 'running' above, so this flag is
-        // always applied — record scanner ownership (see onSettle)
-        markScannerNeedsFlag(a.id)
         const { options, cursorNum } = extractOptions(screen)
-        setNeedsInput(a.id, question, options, cursorNum)
+        if (!a.ignoreNeeds) {
+          // the scan runs only for status 'running' above, so this flag is
+          // always applied: record scanner ownership (see onSettle)
+          markScannerNeedsFlag(a.id)
+          setNeedsInput(a.id, question, options, cursorNum)
+        }
         // A task's watcher is its session's monitor. This scan often wins the
         // race against the settle check, which then sees the prompt as already
         // flagged and skips its own watcher wake, so route it here too.
@@ -429,7 +434,7 @@ export function createSessionSettle(deps: SettleDeps): SettleRuntime {
           runWatcherRef.current(taskFor.task.id,
             `The task's session "${a.name}" is waiting at this prompt:\n${untrustedBlock(screen.slice(-14).join('\n'), a.name)}\n\n` +
             'Unblock it from the task spec when safe; otherwise ask the user one focused question and update the card note.')
-        } else {
+        } else if (!a.ignoreNeeds) {
           void monitorEventRef.current(a.id,
             `A dialog was detected on the session's screen (already flagged as needing input):\n${untrustedBlock(screen.slice(-14).join('\n'), a.name)}\n\n` +
             'This needs the user — report_to_master with what it is asking, including the options if it is a menu.')
