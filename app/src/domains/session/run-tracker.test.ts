@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AcpItem, Agent, AppState, HistoryEntry } from '../../core/types'
-import { CLOSE_AFTER_MS, createRunTracker } from './run-tracker'
+import { CLOSE_AFTER_MS, HOOK_CLOSE_AFTER_MS, createRunTracker } from './run-tracker'
 import type { FlowStep } from './session-flow'
 import { filesFromDiff, liveStepOf, summarizeGuiTurn, turnEndOf } from './runs'
 
@@ -126,6 +126,84 @@ describe('run tracker: terminal sessions', () => {
     const h = harness({ terminalShell: '/bin/zsh' })
     h.set({ responding: true })
     expect(h.agent.runs).toBeUndefined()
+  })
+})
+
+describe('run tracker: hooked terminal sessions', () => {
+  it('names each run by the hook prompt and ends it on Stop with the last reply', () => {
+    const h = harness({})
+    h.tracker.onHook('a', { kind: 'turn-start', prompt: 'add a dark mode toggle' })
+    h.set({ responding: true })
+    expect(h.agent.runs).toMatchObject([{ ask: 'add a dark mode toggle', status: 'running' }])
+    h.tick(4000)
+    h.tracker.onHook('a', { kind: 'turn-end', message: 'Added the toggle in Settings.' })
+    h.set({ responding: false })
+    expect(h.agent.runs).toMatchObject([{ status: 'done', result: 'Added the toggle in Settings.' }])
+    expect(h.agent.runs![0].endedAt! - h.agent.runs![0].startedAt).toBe(4000)
+  })
+
+  it('keeps a quick follow-up as its own run instead of merging it into the last', () => {
+    const h = harness({})
+    h.tracker.onHook('a', { kind: 'turn-start', prompt: 'first' })
+    h.set({ responding: true })
+    h.tick(5000)
+    h.tracker.onHook('a', { kind: 'turn-end' })
+    h.set({ responding: false })
+    h.tick(2000)
+    h.tracker.onHook('a', { kind: 'turn-start', prompt: 'second' })
+    h.set({ responding: true })
+    expect(h.agent.runs!.map(r => [r.ask, r.status])).toEqual([['first', 'done'], ['second', 'running']])
+  })
+
+  it('marks an interrupted turn stopped, from the transcript or the next prompt', () => {
+    const h = harness({})
+    h.tracker.onHook('a', { kind: 'turn-start', prompt: 'long job' })
+    h.set({ responding: true })
+    h.tick(5000)
+    h.tracker.onTranscript('a', [{ type: 'user', message: { content: [{ type: 'text', text: '[Request interrupted by user]' }] } }])
+    expect(h.agent.runs![0].status).toBe('stopped')
+    h.tick(5000)
+    h.tracker.onHook('a', { kind: 'turn-start', prompt: 'other job' })
+    h.tick(5000)
+    h.tracker.onHook('a', { kind: 'turn-start', prompt: 'third' })
+    expect(h.agent.runs!.map(r => [r.ask, r.status])).toEqual([['long job', 'stopped'], ['other job', 'stopped'], ['third', 'running']])
+  })
+
+  it('does not reopen a finished run when late output arrives', () => {
+    const h = harness({})
+    h.tracker.onHook('a', { kind: 'turn-start', prompt: 'go' })
+    h.set({ responding: true })
+    h.tracker.onHook('a', { kind: 'turn-end' })
+    h.set({ responding: false })
+    h.set({ responding: true })
+    h.set({ responding: false })
+    expect(h.agent.runs!.map(r => r.status)).toEqual(['done'])
+  })
+
+  it('closes a run whose Stop never came after a long quiet spell', () => {
+    const h = harness({})
+    h.tracker.onHook('a', { kind: 'turn-start', prompt: 'go' })
+    h.set({ responding: true })
+    h.set({ responding: false })
+    h.tick(HOOK_CLOSE_AFTER_MS)
+    h.fire()
+    expect(h.agent.runs![0].status).toBe('done')
+  })
+
+  it('names a run the screen started a moment before the hook', () => {
+    const h = harness({})
+    h.set({ responding: true })
+    h.tracker.onHook('a', { kind: 'turn-start', prompt: 'fix the tests' })
+    expect(h.agent.runs).toMatchObject([{ ask: 'fix the tests', status: 'running' }])
+  })
+})
+
+describe('run tracker: GUI turns back to back', () => {
+  it('starts a new run when a queued message goes out as the turn ends', () => {
+    const h = harness({ acp: true, acpFeed: [], acpLive: { busy: false } })
+    h.set({ acpFeed: [user('u1', 'one')], acpLive: { busy: true } })
+    h.set(a => ({ acpFeed: [...(a.acpFeed ?? []), { id: 'r1', kind: 'assistant', text: 'did one' }, user('u2', 'two')] }))
+    expect(h.agent.runs!.map(r => [r.ask, r.status, r.result])).toEqual([['one', 'done', 'did one'], ['two', 'running', undefined]])
   })
 })
 

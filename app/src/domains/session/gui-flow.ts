@@ -1,6 +1,7 @@
 // The flow timeline for a GUI thread, read from its own history: prompts,
-// tool calls by kind (with file paths where the title names one), and
-// subagents. Terminal sessions build theirs from the agent's transcript.
+// tool calls by kind (with file paths where the title names one), subagents,
+// replies and errors. Terminal sessions build theirs from the agent's
+// transcript and hooks.
 import type { AcpItem } from '../../core/types'
 import type { FlowKind, FlowStep } from './session-flow'
 
@@ -23,13 +24,21 @@ function pathOf(text: string): string | undefined {
   return m?.[1]
 }
 
+const oneLine = (s: string, n = 160) => {
+  const t = s.replace(/\s+/g, ' ').trim()
+  return t.length > n ? t.slice(0, n - 1) + '…' : t
+}
+
 export function guiFlow(feed: AcpItem[]): FlowStep[] {
   const parents = new Set(feed.map(i => i.parent).filter(Boolean) as string[])
   let at = 0
   const steps: FlowStep[] = []
   for (const item of feed) {
     if (item.at) at = item.at
-    if (item.kind === 'user') steps.push({ id: item.id, at, type: 'prompt', label: item.text.slice(0, 200) })
+    if (item.kind === 'user') steps.push({ id: item.id, at, type: 'prompt', label: oneLine(item.text), text: item.text.trim().slice(0, 2000) })
+    // a subagent's own words belong to its view, not the thread's timeline
+    else if (item.kind === 'assistant' && !item.parent && item.text.trim()) steps.push({ id: item.id, at, type: 'say', label: oneLine(item.text), text: item.text.trim().slice(0, 2000) })
+    else if (item.kind === 'error') steps.push({ id: item.id, at, type: 'tool', kind: 'other', tool: 'error', label: oneLine(item.text) || 'Error', status: 'error' })
     else if (item.kind === 'tool') {
       const kind = kindOf(item, parents)
       steps.push({ id: item.id, at, type: 'tool', kind, label: item.text || 'Tool call', callId: item.callId,

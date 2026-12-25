@@ -8,17 +8,27 @@ import type { Agent, AppState } from '../../core/types'
 describe('hookSignal', () => {
   it('maps lifecycle events to session signals', () => {
     expect(hookSignal({ hook_event_name: 'UserPromptSubmit' })).toEqual({ kind: 'turn-start' })
-    expect(hookSignal({ hook_event_name: 'PreToolUse', tool_name: 'Bash' })).toEqual({ kind: 'activity', tool: 'Bash' })
-    expect(hookSignal({ hook_event_name: 'PostToolUse', tool_name: 'Edit' })).toEqual({ kind: 'activity', tool: 'Edit' })
+    expect(hookSignal({ hook_event_name: 'PreToolUse', tool_name: 'Bash' })).toEqual({ kind: 'activity', tool: 'Bash', phase: 'pre' })
+    expect(hookSignal({ hook_event_name: 'PostToolUse', tool_name: 'Edit' })).toEqual({ kind: 'activity', tool: 'Edit', phase: 'post' })
     expect(hookSignal({ hook_event_name: 'Stop' })).toEqual({ kind: 'turn-end' })
     expect(hookSignal({ hook_event_name: 'SessionEnd' })).toEqual({ kind: 'session-end' })
     expect(hookSignal({ hook_event_name: 'ConfigChange' })).toBeNull()
   })
   it('understands the Kiro hook dialect (trigger / toolName)', () => {
-    expect(hookSignal({ trigger: 'PreToolUse', toolName: 'fs_write' })).toEqual({ kind: 'activity', tool: 'fs_write' })
+    expect(hookSignal({ trigger: 'PreToolUse', toolName: 'fs_write' })).toEqual({ kind: 'activity', tool: 'fs_write', phase: 'pre' })
     expect(hookSignal({ trigger: 'Stop' })).toEqual({ kind: 'turn-end' })
     expect(hookSignal({ trigger: 'UserPromptSubmit' })).toEqual({ kind: 'turn-start' })
     expect(hookSignal({ trigger: 'SessionStart' })).toBeNull()
+  })
+
+  it('carries the prompt, the tool call and the final reply', () => {
+    expect(hookSignal({ hook_event_name: 'UserPromptSubmit', prompt: 'fix the login bug' })).toEqual({ kind: 'turn-start', prompt: 'fix the login bug' })
+    expect(hookSignal({ hook_event_name: 'PreToolUse', tool_name: 'Edit', tool_use_id: 'toolu_1', tool_input: { file_path: '/w/a.ts' } }))
+      .toEqual({ kind: 'activity', tool: 'Edit', phase: 'pre', callId: 'toolu_1', input: { file_path: '/w/a.ts' } })
+    expect(hookSignal({ hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_use_id: 'toolu_2', error: 'exit 1' }))
+      .toMatchObject({ kind: 'activity', phase: 'post', callId: 'toolu_2', error: true })
+    expect(hookSignal({ hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_response: { success: false } })).toMatchObject({ error: true })
+    expect(hookSignal({ hook_event_name: 'Stop', last_assistant_message: 'Done: fixed it.' })).toEqual({ kind: 'turn-end', message: 'Done: fixed it.' })
   })
 
   it('describes permission requests with the tool and its target', () => {

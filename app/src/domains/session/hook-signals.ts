@@ -5,13 +5,38 @@
 // have hooks wired.
 
 export type HookSignal =
-  | { kind: 'turn-start' }
-  | { kind: 'activity'; tool?: string }
+  /** a prompt was submitted; `prompt` is its text when the CLI sends it */
+  | { kind: 'turn-start'; prompt?: string }
+  /** a tool is about to run (pre) or has finished (post) */
+  | { kind: 'activity'; tool?: string; phase?: 'pre' | 'post'; input?: Record<string, unknown>; callId?: string; error?: boolean }
   | { kind: 'needs'; question: string }
-  | { kind: 'turn-end' }
+  /** the turn finished; `message` is the agent's last reply when the CLI sends it */
+  | { kind: 'turn-end'; message?: string }
   | { kind: 'session-end' }
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined)
+
+const record = (v: unknown): Record<string, unknown> | undefined =>
+  v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined
+
+/** A tool result that reports failure. Claude sends failures as their own
+ *  event; other CLIs mark the result. */
+function failed(payload: Record<string, unknown>): boolean {
+  if (str(payload.hook_event_name) === 'PostToolUseFailure' || str(payload.error)) return true
+  const res = record(payload.tool_response) ?? record(payload.toolResponse)
+  return !!res && (res.is_error === true || res.success === false || !!str(res.error))
+}
+
+/** The fields of a tool event that describe the call. */
+function toolCall(payload: Record<string, unknown>, phase: 'pre' | 'post'): Extract<HookSignal, { kind: 'activity' }> {
+  const input = record(payload.tool_input) ?? record(payload.toolInput)
+  const callId = str(payload.tool_use_id) ?? str(payload.toolUseId)
+  return {
+    kind: 'activity', tool: toolNameOf(payload), phase,
+    ...(input && { input }), ...(callId && { callId }),
+    ...(phase === 'post' && failed(payload) && { error: true }),
+  }
+}
 
 const toolNameOf = (payload: Record<string, unknown>): string | undefined =>
   str(payload.tool_name) ?? str(payload.toolName)
@@ -29,11 +54,15 @@ function permissionQuestion(payload: Record<string, unknown>): string {
  *  cover both dialects: Claude Code (`hook_event_name`) and Kiro (`trigger`). */
 export function hookSignal(payload: Record<string, unknown>): HookSignal | null {
   switch (str(payload.hook_event_name) ?? str(payload.trigger)) {
-    case 'UserPromptSubmit':
-      return { kind: 'turn-start' }
+    case 'UserPromptSubmit': {
+      const prompt = str(payload.prompt) ?? str(payload.userPrompt)
+      return { kind: 'turn-start', ...(prompt?.trim() && { prompt }) }
+    }
     case 'PreToolUse':
+      return toolCall(payload, 'pre')
     case 'PostToolUse':
-      return { kind: 'activity', tool: toolNameOf(payload) }
+    case 'PostToolUseFailure':
+      return toolCall(payload, 'post')
     case 'PermissionRequest':
       return { kind: 'needs', question: permissionQuestion(payload) }
     case 'Notification': {
@@ -46,8 +75,10 @@ export function hookSignal(payload: Record<string, unknown>): HookSignal | null 
       }
       return null
     }
-    case 'Stop':
-      return { kind: 'turn-end' }
+    case 'Stop': {
+      const message = str(payload.last_assistant_message)
+      return { kind: 'turn-end', ...(message?.trim() && { message }) }
+    }
     case 'SessionEnd':
       return { kind: 'session-end' }
     default:

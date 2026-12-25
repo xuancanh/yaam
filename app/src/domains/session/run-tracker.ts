@@ -1,13 +1,18 @@
 // Keeps each session's run ledger (runs.ts) in step with what the agent is
-// doing. GUI threads: a run spans one protocol turn (acpLive.busy). Terminal
-// sessions: a run spans one responding stretch, named by the prompt from the
-// CLI transcript or the line the user typed, and summarized from the
-// transcript when there is one. Only start and end write to the store.
+// doing. GUI threads: a run spans one protocol turn (acpLive.busy, or the next
+// prompt when turns run back to back). Terminal sessions with lifecycle hooks
+// (Claude): a run spans prompt-submit to Stop, named by the hook's prompt and
+// ended with its last reply; an interrupt (no Stop) is read from the
+// transcript, or closed by the next prompt. Terminal sessions without hooks: a
+// run spans one responding stretch, named by the prompt from the CLI
+// transcript or the line the user typed, and summarized from the transcript
+// when there is one. Only start and end write to the store.
 import type { Agent, AppState, SessionRun } from '../../core/types'
 import { isDetachedAgent } from '../workspace/state'
 import type { FlowStep } from './session-flow'
 import { stepsFromRecord } from './session-flow'
-import { filesFromDiff, lastRun, openRun, patchLastRun, settleStaleRuns, startRun, summarizeFlow, summarizeGuiTurn, turnEndOf } from './runs'
+import type { HookSignal } from './hook-signals'
+import { filesFromDiff, interruptedOf, lastRun, openRun, patchLastRun, settleStaleRuns, startRun, summarizeFlow, summarizeGuiTurn, turnEndOf } from './runs'
 
 export interface RunTrackerDeps {
   get: () => AppState
@@ -25,15 +30,19 @@ export interface RunTracker {
   dispose(): void
   /** parsed transcript records, after the flow ring has taken them */
   onTranscript(id: string, records: Record<string, unknown>[]): void
+  /** a lifecycle-hook signal, before it changes the session's state */
+  onHook(id: string, sig: HookSignal): void
 }
 
-interface Seen { busy: boolean; status: string; top?: string; summary?: string; diff?: Agent['acpTurnDiff'] }
+interface Seen { busy: boolean; status: string; top?: string; summary?: string; diff?: Agent['acpTurnDiff']; ask?: string }
 
 /** Quiet output this long ends a terminal run; activity before then continues it. */
 export const CLOSE_AFTER_MS = 8000
 /** A run that ended this recently resumes, instead of a new untitled one, when
  *  the agent picks up again without a new ask. */
 const RESUME_WINDOW_MS = 60_000
+/** With hooks, Stop ends a run; this long a quiet spell ends one whose Stop never came. */
+export const HOOK_CLOSE_AFTER_MS = 120_000
 /** Short terminal answers (menu numbers, y/n) are replies, not asks. */
 const REPLY_RE = /^\s*(\d{1,2}|y|n|yes|no|ok)\s*$/i
 
@@ -51,6 +60,8 @@ export function createRunTracker(deps: RunTrackerDeps): RunTracker {
   const costAt = new Map<string, number>()
   const closing = new Map<string, () => void>()
   const namedByTranscript = new Set<string>()
+  /** sessions whose hooks report prompts: their runs follow the hooks */
+  const hooked = new Set<string>()
   let off: (() => void) | undefined
 
   const agent = (id: string) => deps.get().agents.find(a => a.id === id)
@@ -120,7 +131,7 @@ export function createRunTracker(deps: RunTrackerDeps): RunTracker {
     deps.snapshot?.begin(a)
     setRuns(a.id, runs => startRun(settleStaleRuns(runs), { ask: fresh?.text, at: now() }))
   }
-  const finishCli = (id: string, status: SessionRun['status'], endedAt: number) => {
+  const finishCli = (id: string, status: SessionRun['status'], endedAt: number, reply?: string) => {
     closing.get(id)?.()
     closing.delete(id)
     const a = agent(id)
@@ -130,16 +141,38 @@ export function createRunTracker(deps: RunTrackerDeps): RunTracker {
     const extra = spent(a)
     setRuns(id, runs => openRun({ runs }) ? patchLastRun(runs, {
       status, endedAt, steps: sum.steps || undefined, errors: sum.errors || undefined,
-      files: sum.files.length ? sum.files : undefined, result: sum.result ?? run.result, ...extra,
+      files: sum.files.length ? sum.files : undefined, result: reply ?? sum.result ?? run.result, ...extra,
     }) : runs)
     deps.snapshot?.end(id)
+  }
+
+  /** A hooked session submitted a prompt: it names a run that just began,
+   *  otherwise it closes the open run (no Stop came: interrupted) and starts one. */
+  const promptCli = (id: string, prompt: string | undefined) => {
+    const a = agent(id)
+    if (!a) return
+    const run = openRun(a)
+    if (run && now() - run.startedAt < 3000 && !namedByTranscript.has(run.id)) {
+      namedByTranscript.add(run.id)
+      if (prompt) setRuns(id, runs => patchLastRun(runs, { ask: prompt }))
+      return
+    }
+    if (run) finishCli(id, 'stopped', now())
+    asks.delete(id)
+    const cur = agent(id) ?? a
+    costAt.set(id, cur.cost)
+    deps.snapshot?.begin(cur)
+    setRuns(id, runs => startRun(settleStaleRuns(runs), { ask: prompt, at: now() }))
+    const started = lastRun(agent(id) ?? cur)
+    if (started) namedByTranscript.add(started.id)
   }
 
   const track = (a: Agent, s: AppState) => {
     const prev = seen.get(a.id)
     const busy = a.acp ? !!a.acpLive?.busy : cliBusy(a)
     const top = a.history?.[0]?.id
-    const cur: Seen = { busy, status: a.status, top, summary: a.summary, diff: a.acpTurnDiff }
+    const ask = a.acp ? a.acpFeed?.findLast(i => i.kind === 'user')?.id : undefined
+    const cur: Seen = { busy, status: a.status, top, summary: a.summary, diff: a.acpTurnDiff, ask }
     seen.set(a.id, cur)
     // first sighting (hydration, a new session): a run still marked running
     // from before a quit has an unknown outcome
@@ -158,6 +191,24 @@ export function createRunTracker(deps: RunTrackerDeps): RunTracker {
     if (a.acp) {
       if (busy && !prev.busy) startGui(a)
       else if (!busy && prev.busy) finishGui(a)
+      // a queued message sent as the turn ended: busy never dropped in between
+      else if (busy && ask && prev.ask && ask !== prev.ask && openRun(a)?.item !== ask) { finishGui(a); startGui(agent(a.id) ?? a) }
+      return
+    }
+
+    if (hooked.has(a.id)) {
+      const live = a.status === 'running' || a.status === 'needs'
+      if ((prev.status === 'running' || prev.status === 'needs') && !live) {
+        finishCli(a.id, a.status === 'error' ? 'failed' : a.ephemeral ? 'done' : 'stopped', now())
+        return
+      }
+      // runs start on a prompt and end on Stop; busy edges only guard a lost Stop
+      if (busy && !prev.busy) { closing.get(a.id)?.(); closing.delete(a.id) }
+      else if (!busy && prev.busy && openRun(a)) {
+        const endedAt = now()
+        closing.get(a.id)?.()
+        closing.set(a.id, later(() => { closing.delete(a.id); finishCli(a.id, 'done', endedAt) }, HOOK_CLOSE_AFTER_MS))
+      }
       return
     }
 
@@ -208,17 +259,30 @@ export function createRunTracker(deps: RunTrackerDeps): RunTracker {
     dispose() {
       off?.(); off = undefined
       for (const cancel of closing.values()) cancel()
-      closing.clear(); seen.clear(); refs.clear(); asks.clear(); costAt.clear(); namedByTranscript.clear()
+      closing.clear(); seen.clear(); refs.clear(); asks.clear(); costAt.clear(); namedByTranscript.clear(); hooked.clear()
+    },
+    onHook(id, sig) {
+      const a = agent(id)
+      if (!a || a.acp || !eligible(a, deps.get())) return
+      if (sig.kind === 'turn-start') {
+        hooked.add(id)
+        promptCli(id, sig.prompt)
+      } else if (sig.kind === 'turn-end' && hooked.has(id)) {
+        if (openRun(a)) finishCli(id, 'done', now(), sig.message)
+      } else if (sig.kind === 'activity' && hooked.has(id)) {
+        closing.get(id)?.(); closing.delete(id)
+      }
     },
     onTranscript(id, records) {
       const a = agent(id)
       if (!a || a.acp || !eligible(a, deps.get())) return
       let said = false
       for (const rec of records) {
-        const end = turnEndOf(rec)
+        const end = turnEndOf(rec) ?? (interruptedOf(rec) ? 'stopped' : undefined)
         if (end) { finishCli(id, end, now()); continue }
         for (const step of stepsFromRecord(rec).steps) {
-          if (step.type === 'prompt') { noteAsk(id, step.text ?? step.label, true); said = false }
+          // a hooked session's prompt already named its run
+          if (step.type === 'prompt') { if (!hooked.has(id)) noteAsk(id, step.text ?? step.label, true); said = false }
           else if (step.type === 'say') said = true
         }
       }

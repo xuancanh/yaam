@@ -1,7 +1,13 @@
 // Session flow: a compact timeline of what an agent did (prompts, tool calls,
-// replies) parsed from its tailed CLI transcript. Claude Code transcripts and
-// Codex rollouts are both understood. Kept per session in a capped ring with
-// subscribers, outside the store (it changes on every transcript line).
+// replies) from its tailed CLI transcript and its lifecycle hooks. Claude Code
+// transcripts and Codex rollouts are both understood; hooks fill in for CLIs
+// with no transcript tail and arrive first for those with one, so a step seen
+// by both is kept once (matched by call id, or by text for prompts and
+// replies). Kept per session in a capped ring with subscribers, outside the
+// store (it changes on every transcript line).
+import type { HookSignal } from './hook-signals'
+import { planFromTool, planProgress } from './plan'
+import type { PlanProgress } from './plan'
 
 export type FlowKind = 'read' | 'edit' | 'run' | 'search' | 'web' | 'agent' | 'plan' | 'mcp' | 'other'
 
@@ -19,12 +25,19 @@ export interface FlowStep {
   callId?: string
   /** a prompt's or reply's text, longer than the one-line label */
   text?: string
+  /** a plan tool's list as it stood after this call */
+  plan?: PlanProgress
 }
 
 const CAP = 400
 const rings = new Map<string, FlowStep[]>()
 const subs = new Map<string, Set<() => void>>()
+/** sessions with a transcript tail: hook tool events without a call id can't
+ *  be matched to the tail's copy there, so they are left to the tail */
+const tailed = new Set<string>()
 let seq = 0
+/** a prompt or reply seen again within this window is the same one */
+const SAME_TEXT_MS = 180_000
 
 export function flowFor(id: string): readonly FlowStep[] {
   return rings.get(id) ?? []
@@ -38,10 +51,48 @@ export function onFlow(id: string, cb: () => void): () => void {
 export function dropFlow(id: string): void {
   rings.delete(id)
   subs.delete(id)
+  tailed.delete(id)
 }
 export function resetFlows(): void {
   rings.clear()
   subs.clear()
+  tailed.clear()
+}
+
+const sameText = (a: string, b: string) => {
+  const norm = (t: string) => t.replace(/\s+/g, ' ').trim().slice(0, 160)
+  return norm(a) === norm(b)
+}
+
+/** Add a step unless the ring already has it: a call with the same id is
+ *  merged (its settled status wins), a prompt or reply with the same text
+ *  close in time is skipped. Returns whether the ring changed. */
+function addStep(ring: FlowStep[], s: Omit<FlowStep, 'id'>): boolean {
+  if (s.callId) {
+    const i = ring.findLastIndex(x => x.callId === s.callId)
+    if (i >= 0) {
+      const cur = ring[i]
+      const status = cur.status === 'running' ? s.status : cur.status
+      if (status === cur.status) return false
+      ring[i] = { ...cur, status }
+      return true
+    }
+  }
+  if (s.type === 'prompt' || s.type === 'say') {
+    const text = s.text ?? s.label
+    for (let i = ring.length - 1; i >= Math.max(0, ring.length - 40); i--) {
+      const x = ring[i]
+      if (x.type === s.type && Math.abs(x.at - s.at) < SAME_TEXT_MS && sameText(x.text ?? x.label, text)) return false
+    }
+  }
+  ring.push({ ...s, id: `f${++seq}` })
+  return true
+}
+
+function commit(id: string, ring: FlowStep[], changed: boolean) {
+  if (ring.length > CAP) ring.splice(0, ring.length - CAP)
+  rings.set(id, ring)
+  if (changed) for (const cb of subs.get(id) ?? []) cb()
 }
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '')
@@ -52,7 +103,7 @@ const oneLine = (s: string, n = 120) => {
 }
 
 /** Category + one-line label for a tool call. */
-export function describeTool(name: string, input: Record<string, unknown>): { kind: FlowKind; label: string; path?: string } {
+export function describeTool(name: string, input: Record<string, unknown>): { kind: FlowKind; label: string; path?: string; plan?: PlanProgress } {
   const n = name.toLowerCase()
   const path = str(input.file_path) || str(input.path) || str(input.notebook_path)
   if (n.startsWith('mcp__')) {
@@ -74,7 +125,11 @@ export function describeTool(name: string, input: Record<string, unknown>): { ki
   if (['grep', 'glob', 'search', 'find'].includes(n)) return { kind: 'search', label: oneLine(str(input.pattern) || str(input.query) || name) }
   if (['webfetch', 'websearch', 'web_search', 'fetch'].includes(n)) return { kind: 'web', label: oneLine(str(input.url) || str(input.query) || name) }
   if (['task', 'agent', 'subagent'].includes(n)) return { kind: 'agent', label: oneLine(str(input.description) || str(input.prompt) || 'subagent') }
-  if (['todowrite', 'update_plan', 'exitplanmode'].includes(n)) return { kind: 'plan', label: n === 'todowrite' ? 'updated the todo list' : 'updated the plan' }
+  if (['todowrite', 'update_plan', 'exitplanmode'].includes(n)) {
+    const plan = planProgress(planFromTool(name, input))
+    const label = n === 'todowrite' ? 'updated the todo list' : 'updated the plan'
+    return { kind: 'plan', label: plan ? `${label} · ${plan.done}/${plan.total}` : label, ...(plan && { plan }) }
+  }
   return { kind: 'other', label: name }
 }
 
@@ -129,20 +184,45 @@ export function stepsFromRecord(rec: Record<string, unknown>): { steps: Omit<Flo
 /** Fold parsed transcript records into a session's flow ring. */
 export function ingestFlow(id: string, records: Record<string, unknown>[]): void {
   if (!records.length) return
+  tailed.add(id)
   const ring = rings.get(id) ?? []
   let changed = false
   for (const rec of records) {
     const { steps, results } = stepsFromRecord(rec)
-    for (const s of steps) { ring.push({ ...s, id: `f${++seq}` }); changed = true }
+    for (const s of steps) if (addStep(ring, s)) changed = true
     for (const r of results) {
       for (let i = ring.length - 1; i >= 0; i--) {
         if (ring[i].callId === r.callId) { ring[i] = { ...ring[i], status: r.error ? 'error' : 'ok' }; changed = true; break }
       }
     }
   }
-  if (ring.length > CAP) ring.splice(0, ring.length - CAP)
-  rings.set(id, ring)
-  if (changed) for (const cb of subs.get(id) ?? []) cb()
+  commit(id, ring, changed)
+}
+
+/** Fold one lifecycle-hook signal into a session's flow ring: the prompt it
+ *  carries, the tool call it announces or settles, and the final reply. */
+export function ingestHookSignal(id: string, sig: HookSignal, at = Date.now()): void {
+  const ring = rings.get(id) ?? []
+  let changed = false
+  if (sig.kind === 'turn-start' && sig.prompt) {
+    changed = addStep(ring, { at, type: 'prompt', label: oneLine(sig.prompt, 160), text: sig.prompt.trim().slice(0, 2000) })
+  } else if (sig.kind === 'turn-end' && sig.message) {
+    changed = addStep(ring, { at, type: 'say', label: oneLine(sig.message, 160), text: sig.message.trim().slice(0, 2000) })
+  } else if (sig.kind === 'activity' && sig.tool) {
+    if (!sig.callId && tailed.has(id)) return
+    const call = { at, type: 'tool' as const, tool: sig.tool, callId: sig.callId, ...describeTool(sig.tool, sig.input ?? {}) }
+    if (sig.phase === 'post') {
+      // settle the call the pre event announced; record it whole if that was missed
+      const i = sig.callId
+        ? ring.findLastIndex(s => s.callId === sig.callId)
+        : ring.findLastIndex(s => s.type === 'tool' && s.tool === sig.tool && s.status === 'running')
+      if (i >= 0) {
+        const status = sig.error ? 'error' : 'ok'
+        if (ring[i].status !== status) { ring[i] = { ...ring[i], status }; changed = true }
+      } else changed = addStep(ring, { ...call, status: sig.error ? 'error' : 'ok' })
+    } else changed = addStep(ring, { ...call, status: 'running' })
+  }
+  commit(id, ring, changed)
 }
 
 /** Headline numbers for the flow header. */

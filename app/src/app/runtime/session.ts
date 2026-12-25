@@ -19,7 +19,7 @@ import { attachHookEvents } from '../../domains/session/hook-events'
 import { attachTranscriptEvents } from '../../domains/session/transcript-events'
 import { createRunTracker } from '../../domains/session/run-tracker'
 import { createThreadHistory } from '../../domains/session/thread-history'
-import { flowFor } from '../../domains/session/session-flow'
+import { flowFor, ingestHookSignal } from '../../domains/session/session-flow'
 import { attachOpencodeEvents } from '../../domains/session/opencode-events'
 import { attachAcpEvents, promptGui } from '../../domains/session/acp-events'
 import { attachMcpServe } from '../../domains/session/mcp-serve'
@@ -250,6 +250,7 @@ export function createSessionRuntime(k: ConductorKernel, refs: RuntimeRefs, isMa
         stateRef, setNeedsInput, clearNeeds,
         // re-point the structured transcript tail at the new conversation
         onCliSessionChange: (agentId, sid, cwd, fresh) => { void realSessionProcessPort.watchTranscript(agentId, 'claude', cwd, sid, fresh, !fresh).catch(() => {}) },
+        onSignal: (agentId, sig) => { ingestHookSignal(agentId, sig); runs.onHook(agentId, sig) },
       })
       runs.start()
       threadHistory?.start()

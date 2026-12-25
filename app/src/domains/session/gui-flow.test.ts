@@ -14,5 +14,6 @@ it('builds a GUI thread timeline from its history', () => {
     ['tool', 'agent', 'Explore', undefined, 'ok', 1000],
     ['tool', 'read', 'Read src/a.ts', 'src/a.ts', 'ok', 1000],
     ['tool', 'run', 'npm test', undefined, 'error', 1000],
+    ['say', undefined, 'Done', undefined, undefined, 1000],
   ])
 })

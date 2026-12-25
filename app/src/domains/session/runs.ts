@@ -54,9 +54,11 @@ export interface RunSummary {
   result?: string
 }
 
-/** What a GUI turn did: the feed after its prompt. */
+/** What a GUI turn did: the feed after its prompt, up to the next one. */
 export function summarizeGuiTurn(feed: AcpItem[], from: number): RunSummary & { status: SessionRun['status'] } {
-  const slice = feed.slice(Math.max(0, from + 1))
+  const rest = feed.slice(Math.max(0, from + 1))
+  const next = rest.findIndex(i => i.kind === 'user')
+  const slice = next < 0 ? rest : rest.slice(0, next)
   const tools = slice.filter(i => i.kind === 'tool')
   const files = new Set<string>()
   for (const t of tools) {
@@ -102,6 +104,15 @@ export function filesFromDiff(diff: string): { path: string; add: number; del: n
     }
     return { path: f.path, add, del }
   })
+}
+
+/** Claude writes this line when you interrupt a turn (Esc); no Stop hook fires then. */
+export function interruptedOf(rec: Record<string, unknown>): boolean {
+  if (rec.type !== 'user') return false
+  const content = (rec.message as { content?: unknown } | undefined)?.content
+  const texts = typeof content === 'string' ? [content]
+    : Array.isArray(content) ? (content as { type?: unknown; text?: unknown }[]).filter(b => b.type === 'text').map(b => String(b.text ?? '')) : []
+  return texts.some(t => t.trim().startsWith('[Request interrupted'))
 }
 
 /** Codex rollouts mark the end of a turn; Claude transcripts don't (hooks do). */

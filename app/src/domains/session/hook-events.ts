@@ -9,6 +9,7 @@ import { dispatch } from '../../core/store'
 import { onAgentHook } from '../../core/native'
 import type { AgentHookEvent } from '../../core/native'
 import { hookSignal } from './hook-signals'
+import type { HookSignal } from './hook-signals'
 import { isHookNeedsFlag, markHookNeedsFlag } from './needs-provenance'
 import { markStructuredSignal } from './signal-sources'
 
@@ -24,6 +25,9 @@ export interface HookEventsDeps extends SignalDeps {
   /** the CLI switched conversations in-process (/clear, /resume picker):
    *  re-point anything keyed by the old id, e.g. the transcript tail */
   onCliSessionChange?: (agentId: string, sessionId: string, cwd: string, fresh: boolean) => void
+  /** every signal, before it changes the session's state: the flow timeline
+   *  and the run ledger read the prompt, tool calls and reply it carries */
+  onSignal?: (agentId: string, sig: HookSignal) => void
 }
 
 const setResponding = (id: string, on: boolean) =>
@@ -108,6 +112,7 @@ export function applyHookEvent(deps: HookEventsDeps, e: AgentHookEvent): void {
   markStructuredSignal(agent.id, 'hooks')
   const sig = hookSignal(e.payload)
   if (!sig) return
+  deps.onSignal?.(agent.id, sig)
   applySessionSignal(deps, agent, sig)
 }
 
