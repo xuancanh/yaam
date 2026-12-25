@@ -2,7 +2,7 @@ import type { GuiMcpServer } from './gui-mcp'
 import type { Agent } from '../../core/types'
 import type { SessionProcessPort } from './ports'
 import { envPrefix } from './command'
-import { sandboxLocalWrap } from './sandbox'
+import { sandboxLocalWrap, sandboxRemoteWrap } from './sandbox'
 import { wrapAcpRemote } from './remote-machine'
 import { useAppStore } from '../../core/store'
 
@@ -16,8 +16,13 @@ export async function startGuiAgent(port: SessionProcessPort, agent: Agent, cwd:
   const prefix = envPrefix(env)
   const command = prefix ? 'env ' + prefix + agent.cmd : agent.cmd
   const sandbox = agent.sandbox
-  // On a machine the agent runs over an ssh pipe; the OS sandbox is local only.
-  const launch = machine ? wrapAcpRemote(machine, command, agent.id, cwd) : sandbox
+  // On a machine the agent runs over an ssh pipe, inside bwrap there when
+  // sandboxed (it refuses to start on a host without bwrap, never unsandboxed)
+  const launch = machine
+    ? sandbox
+      ? wrapAcpRemote(machine, sandboxRemoteWrap(command, cwd, sandbox), agent.id, cwd, true)
+      : wrapAcpRemote(machine, command, agent.id, cwd)
+    : sandbox
     ? sandboxLocalWrap(await port.sandboxWrapper(agent.id, cwd, sandbox.extraPaths ?? [], !!sandbox.denyNetwork, agent.typeId ?? 'custom-acp'), command)
     : command
   const codex = agent.typeId === 'codex-app-server'

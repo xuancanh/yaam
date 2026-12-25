@@ -117,8 +117,8 @@ export function GuiDraft({ agent: initial }: { agent: Agent }) {
           {machines.length > 0 && <Chip icon={SERVER_ICON} label={remote ? remote.label || remote.host : 'This Mac'} title="Run the agent here or on a saved machine over SSH" onClick={open('machine')} />}
           {!remote && <Chip icon={BRANCH_ICON} label="Worktree" pressed={!!guiDraft.isolate}
             title="Work in an isolated git worktree, so other sessions in this folder are untouched" onClick={() => choose(id, { isolate: !guiDraft.isolate })} />}
-          {!remote && <Chip icon={SHIELD_ICON} label="Sandbox" pressed={!!guiDraft.sandbox}
-            title="Limit file writes to this folder with the OS sandbox" onClick={() => choose(id, { sandbox: !guiDraft.sandbox })} />}
+          <Chip icon={SHIELD_ICON} label="Sandbox" pressed={!!guiDraft.sandbox}
+            title={remote ? 'Limit file writes to this folder with bwrap on the machine (it must have bubblewrap installed)' : 'Limit file writes to this folder with the OS sandbox'} onClick={() => choose(id, { sandbox: !guiDraft.sandbox })} />
           <span style={{ flex: 1 }} />
           <button type="button" className="icon-btn" aria-label="Start" title={blocked ?? 'Start (Enter)'} disabled={!!blocked || !draft.trim()} onClick={send}
             style={{ width: 32, height: 32, borderRadius: 16, display: 'grid', placeItems: 'center', padding: 0,
@@ -134,7 +134,7 @@ export function GuiDraft({ agent: initial }: { agent: Agent }) {
           Couldn’t find {executable} in the login shell.
           <InstallAdapter key={executable} executable={executable} shell={shell} onInstalled={() => setMissing('')} />
         </div>}
-        {remote && <div>Runs on {remote.host} over SSH. The agent and its sign-in must be set up there; worktree, sandbox, MCP servers, previews and pull requests are local only.</div>}
+        {remote && <div>Runs on {remote.host} over SSH. The agent and its sign-in must be set up there; worktree, MCP servers, previews and pull requests are local only, and the sandbox uses bwrap there.</div>}
         {agent.typeId !== 'codex-app-server' && !remote && <GuiMcpPicker selected={guiDraft.mcp ?? []} onChange={mcp => choose(id, { mcp })} />}
       </div>
     </div>

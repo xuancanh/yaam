@@ -138,8 +138,10 @@ fields from the same live ACP v1 call. The bridge clears this lookup on turn
 completion and discards it on process replacement.
 
 GUI threads on a saved machine run the agent over a plain `ssh` pipe into
-the remote login shell, with the remote account's authority. They never get
-the OS write sandbox (the option is hidden), local MCP servers, worktrees,
+the remote login shell, with the remote account's authority. A sandboxed one
+runs inside the same `bwrap` wrap as remote terminal sessions
+(`sandboxRemoteWrap`), which refuses to start when the host has no bwrap
+rather than run unsandboxed. They never get local MCP servers, worktrees,
 previews or pull requests.
 
 With Settings > Beta > "Keep GUI turns running when YAAM quits", a local ACP
@@ -322,8 +324,8 @@ copies reject symlinks. `delete_path` remains approval-gated in Ask mode.
 ### File search
 
 `search_text` (the session Search panel, `domains/fs.rs`) accepts the same
-optional root as the other file commands; the panel calls it without one, on
-the session's working folder. The walk never follows symlinks (they are
+optional root as the other file commands; the panel passes the session's
+working folder as both the root and the path, so the walk stays inside it. The walk never follows symlinks (they are
 neither descended nor read), skips `.git`, `node_modules`, `target`, `dist`,
 `build`, `.next`, `.venv` and `__pycache__`, considers at most 20,000 files,
 skips files over 2 MiB or with a NUL byte in the first 8 KiB, and returns at

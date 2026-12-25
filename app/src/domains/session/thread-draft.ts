@@ -52,7 +52,7 @@ export function withDraftFolder(agent: Agent, cwd: string): Agent {
 export function withDraftMachine(agent: Agent, machine: Machine | undefined, localCwd: string): Agent {
   const next = withDraftFolder(agent, machine ? machine.remoteDir || '~' : localCwd)
   return { ...next, machine: machine ? { ...machine } : undefined, machineId: machine?.id,
-    guiDraft: machine ? { ...agent.guiDraft, isolate: undefined, sandbox: undefined, mcp: undefined } : agent.guiDraft }
+    guiDraft: machine ? { ...agent.guiDraft, isolate: undefined, mcp: undefined } : agent.guiDraft }
 }
 
 /** Why a draft can't start yet, or undefined when it can. */

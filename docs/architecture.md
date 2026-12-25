@@ -391,9 +391,9 @@ connection is snapshotted onto the session so a later machine edit/removal
 can't strand it, and remote Files/Git run `ls`/`cat`/`git` through
 `exec_command` over the shared SSH `ControlMaster` connection (text search
 uses `grep` there; locally it is the Rust `search_text` command). GUI threads
-on a machine pipe the agent's stdio through `ssh` into the remote login shell;
-worktrees, the sandbox, MCP servers, turn snapshots, previews and pull requests
-stay local and are skipped for them.
+on a machine pipe the agent's stdio through `ssh` into the remote login shell,
+inside the remote `bwrap` wrap when sandboxed; worktrees, MCP servers, turn
+snapshots, previews and pull requests stay local and are skipped for them.
 
 ## Settle, prompt, monitor, and watcher flow
 

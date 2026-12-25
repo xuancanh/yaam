@@ -562,7 +562,7 @@ export function createSessionActions(ctx: SessionActionsCtx): SessionActions {
       const acpLive = { connection: crypto.randomUUID(), boot: prompt }
       const started: Agent = {
         ...draft, guiDraft: undefined, status: 'running', launchedAt: Date.now(), acpLive,
-        sandbox: sandbox && !draft.machine ? {} : undefined,
+        sandbox: sandbox ? {} : undefined,
         log: [{ t: 'sys', x: `spawning · ${draft.cmd} @ ${draft.machine ? draft.machine.host + ':' : ''}${draft.cwd}` }],
       }
       dispatch(s => ({

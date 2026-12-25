@@ -5,7 +5,7 @@
 > [security.md, Session write sandbox](security.md#session-write-sandbox-opt-in).
 > Since this audit, local GUI threads (ACP agents and Codex app-server) also run
 > inside the wrapper, with a short write check in the same sandbox before each
-> local launch and resume. GUI threads on SSH machines run without it.
+> local launch and resume. GUI threads on SSH machines use the remote bwrap wrap, like remote terminal sessions.
 
 Scope: the opt-in OS write sandbox introduced in `6a36bb3`, including local,
 remote, detached, resume, template, scheduled-task, and worktree launch paths.

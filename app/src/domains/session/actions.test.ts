@@ -502,7 +502,7 @@ describe('past conversations', () => {
 })
 
 describe('remote threads', () => {
-  it('starts a draft on a saved machine over ssh with no local-only extras', async () => {
+  it('starts a draft on a saved machine over ssh, sandboxed there and without local-only extras', async () => {
     const box = { id: 'box', label: 'Box', host: 'box.lan', user: 'dev', remoteDir: '~/proj' }
     seed([], { agentTypes: [], settings: { shell: 'zsh', machines: [box] }, notifications: [], mcpServers: [{ id: 'm1', name: 'local', enabled: true, transport: 'stdio', command: 'x' }] } as unknown as Partial<AppState>)
     const port = fakePort()
@@ -518,6 +518,9 @@ describe('remote threads', () => {
     expect(cwd).toBe('~/proj')
     expect(opts).toMatchObject({ remote: true })
     expect(opts).not.toHaveProperty('mcpServers')
-    expect(get(id)!.sandbox).toBeUndefined()
+    // the sandbox is kept and applied on the machine with bwrap, never dropped
+    expect(get(id)!.sandbox).toEqual({})
+    const inner = atob(/printf %s (\S+) \| base64 -d/.exec(command)![1])
+    expect(inner).toMatch(/^cd "\$HOME"\/'proj' && \{ command -v bwrap/)
   })
 })

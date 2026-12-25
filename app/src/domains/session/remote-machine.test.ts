@@ -133,4 +133,11 @@ describe('GUI agents over ssh', () => {
     expect(atob(b64)).toBe(`cd "$HOME"/'proj' && exec claude-agent-acp`)
     expect(cmd).toContain('${SHELL:-/bin/sh}" -lc')
   })
+
+  it('runs a sandbox wrap as a group, since the wrap execs the agent itself', () => {
+    const m = { id: 'm', label: 'box', host: 'box.lan', user: 'dev' } as Machine
+    const cmd = wrapAcpRemote(m, 'set -- bwrap; exec "$@" sh -c agent', 'a1', '/srv/app', true)
+    const b64 = /printf %s (\S+) \| base64 -d/.exec(cmd)![1]
+    expect(atob(b64)).toBe(`cd '/srv/app' && { set -- bwrap; exec "$@" sh -c agent; }`)
+  })
 })

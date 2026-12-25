@@ -86,10 +86,12 @@ export function wrapLaunch(m: Machine, innerCommand: string, id: string, cwd?: s
 
 /** Local command that runs a GUI agent (ACP over stdio) on the machine: a
  *  plain ssh pipe, no terminal, through the remote login shell so PATH
- *  matches an interactive login there. */
-export function wrapAcpRemote(m: Machine, innerCommand: string, id: string, cwd?: string): string {
+ *  matches an interactive login there. `script` marks a shell snippet that
+ *  execs the agent itself (the bwrap sandbox wrap), run as a group. */
+export function wrapAcpRemote(m: Machine, innerCommand: string, id: string, cwd?: string, script = false): string {
   const dir = (cwd || m.remoteDir || '').trim()
-  const inner = dir ? `cd ${remotePathExpr(dir)} && exec ${innerCommand}` : `exec ${innerCommand}`
+  const run = script ? `{ ${innerCommand}; }` : `exec ${innerCommand}`
+  const inner = dir ? `cd ${remotePathExpr(dir)} && ${run}` : run
   const remote = `exec "\${SHELL:-/bin/sh}" -lc "$(printf %s ${toB64(inner)} | base64 -d)"`
   return `${sshPrefix(m, { controlId: id })} ${shq(remote)}`
 }
